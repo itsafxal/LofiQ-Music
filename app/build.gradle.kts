@@ -118,8 +118,18 @@ android {
         unitTests {
             isReturnDefaultValues = true
             all {
-                it.maxHeapSize = "4096m"
-                it.jvmArgs("-XX:+EnableDynamicAgentLoading", "-Xmx4096m")
+                it.maxHeapSize = "2048m"
+                it.setForkEvery(15L)
+                it.jvmArgs(
+                    "-Xms512m",
+                    "-Xmx2048m",
+                    "-XX:MaxMetaspaceSize=1024m",
+                    "-XX:+UseG1GC"
+                )
+                it.testLogging {
+                    events("failed", "skipped")
+                    exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
+                }
             }
         }
     }

@@ -97,11 +97,11 @@ jobs:
         if: failure()
         run: |
           echo "::error::Release build/test failed. Displaying compilation & test errors:"
-          grep -E "e: |ERROR|FAILURE|Compilation error|Caused by:" gradle_test.log | head -n 40 | while read -r line; do
+          grep -E "e: |ERROR|FAILURE|FAILED|Compilation error|Caused by:|Exception" gradle_test.log | head -n 60 | while read -r line; do
             echo "::error::$line"
           done
           echo "::error::--- Tail of gradle_test.log ---"
-          tail -n 40 gradle_test.log | while read -r line; do
+          tail -n 60 gradle_test.log | while read -r line; do
             echo "::error::$line"
           done
 
