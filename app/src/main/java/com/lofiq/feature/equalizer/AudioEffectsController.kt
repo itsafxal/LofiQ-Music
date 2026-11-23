@@ -167,6 +167,11 @@ class AudioEffectsController @Inject constructor(
         }
     }
 
+    fun isEqualizerEnabled(): Boolean = isEnabled
+    fun isBassBoostEnabled(): Boolean = bassBoostStrength > 0f
+    fun isVirtualizerEnabled(): Boolean = virtualizerStrength > 0f
+    fun getCurrentPresetName(): String = presets.getOrNull(selectedPresetIndex)?.name ?: "Flat"
+
     fun release() {
         try {
             equalizer?.release()

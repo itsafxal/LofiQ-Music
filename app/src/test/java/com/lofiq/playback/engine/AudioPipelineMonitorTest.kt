@@ -66,7 +66,11 @@ class AudioPipelineMonitorTest {
         mockAudioRoutingManager = mockk(relaxed = true)
         every { mockAudioRoutingManager.currentRoute } returns audioRouteFlow
 
-        mockAudioEffectsController = mockk(relaxed = true)
+        mockAudioEffectsController = mockk<AudioEffectsController>(relaxed = true)
+        every { mockAudioEffectsController.isEnabled } returns true
+        every { mockAudioEffectsController.bassBoostStrength } returns 0f
+        every { mockAudioEffectsController.virtualizerStrength } returns 0f
+        every { mockAudioEffectsController.selectedPresetIndex } returns 0
         every { mockAudioEffectsController.isEqualizerEnabled() } returns true
         every { mockAudioEffectsController.isBassBoostEnabled() } returns false
         every { mockAudioEffectsController.isVirtualizerEnabled() } returns false
