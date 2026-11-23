@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.PowerManager
 import android.util.Log
 import com.lofiq.core.common.LofiQLogger
+import com.lofiq.core.model.PlaybackIntent
 import dagger.hilt.android.qualifiers.ApplicationContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -366,6 +367,16 @@ class PlaybackDiagnosticLogger @Inject constructor(
     fun logPlaybackIntent(event: String, intent: String, trackId: String? = null, details: String = "") {
         val extra = if (details.isNotBlank()) " | $details" else ""
         log(Log.INFO, "PLAYBACK_INTENT", "event=$event intent=$intent$extra", trackId = trackId)
+    }
+
+    fun logPlaybackIntent(intent: PlaybackIntent, details: String = "", trackId: String? = null) {
+        val extra = if (details.isNotBlank()) " | $details" else ""
+        log(Log.INFO, "PLAYBACK_INTENT", "intent=${intent.name}$extra", trackId = trackId)
+    }
+
+    fun logPlaybackIntent(event: String, intent: PlaybackIntent, trackId: String? = null, details: String = "") {
+        val extra = if (details.isNotBlank()) " | $details" else ""
+        log(Log.INFO, "PLAYBACK_INTENT", "event=$event intent=${intent.name}$extra", trackId = trackId)
     }
 
     fun logError(event: String, message: String, throwable: Throwable? = null) {
