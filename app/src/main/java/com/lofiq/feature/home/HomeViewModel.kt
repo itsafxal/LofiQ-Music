@@ -11,6 +11,7 @@ import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import javax.inject.Inject
 
@@ -2245,7 +2246,7 @@ class HomeViewModel @Inject constructor(
             val imageLoader = coil.Coil.imageLoader(context)
             val songsToPreload = shelves.take(4).flatMap { it.songs.take(3) }.distinctBy { it.id }
             for (song in songsToPreload) {
-                if (!kotlinx.coroutines.isActive) break
+                if (!isActive) break
                 val artworkUrl = com.lofiq.core.common.ArtworkUtils.getOptimalArtwork(song)
                 if (artworkUrl.isNotBlank()) {
                     runCatching {

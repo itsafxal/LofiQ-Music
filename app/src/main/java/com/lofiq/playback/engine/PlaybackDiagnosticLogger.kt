@@ -329,6 +329,21 @@ class PlaybackDiagnosticLogger @Inject constructor(
 
     fun logPlayWhenReadyChange(
         slot: String,
+        playWhenReady: Boolean,
+        reason: Int,
+        isActive: Boolean,
+        trackId: String? = null
+    ) {
+        log(
+            level = Log.INFO,
+            category = "PLAY_WHEN_READY",
+            message = "slot=$slot pwr=$playWhenReady reason=$reason isActive=$isActive",
+            trackId = trackId
+        )
+    }
+
+    fun logPlayWhenReadyChange(
+        slot: String,
         oldPwr: Boolean,
         newPwr: Boolean,
         reason: String,

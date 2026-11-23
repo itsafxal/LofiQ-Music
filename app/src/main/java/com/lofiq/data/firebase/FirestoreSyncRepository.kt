@@ -88,8 +88,8 @@ class FirestoreSyncRepository @Inject constructor(
                                 }
                             }
                             if (songsToInsert.isNotEmpty()) {
-                                songDao.insertAll(songsToInsert.map { it.toEntity() })
-                                favoriteDao.insertAll(favEntities)
+                                songDao.rawInsertOrUpdateAll(songsToInsert.map { it.toEntity() })
+                                favoriteDao.addFavorites(favEntities)
                                 LofiQLogger.i(LofiQLogger.Category.DATABASE, "Realtime sync updated ${favEntities.size} favorites in Room")
                             }
                         }

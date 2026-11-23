@@ -16,6 +16,7 @@ import com.lofiq.core.common.LocalAudioArtworkFetcher
 import com.lofiq.core.common.LofiQLogger
 import com.lofiq.core.update.AppUpdateManager
 import dagger.hilt.android.HiltAndroidApp
+import kotlinx.coroutines.flow.asStateFlow
 import javax.inject.Inject
 
 @HiltAndroidApp
