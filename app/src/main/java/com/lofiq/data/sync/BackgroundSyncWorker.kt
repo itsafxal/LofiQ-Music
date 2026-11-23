@@ -174,5 +174,4 @@ class BackgroundSyncWorker(
             Result.retry()
         }
     }
-    }
 }
