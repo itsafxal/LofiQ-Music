@@ -16,10 +16,10 @@ document.addEventListener('DOMContentLoaded', async () => {
       const data = versionManifest;
 
       // Extract Android Metadata
-      const androidVersion = data.android?.versionName || data.versionName || '1.0.8';
-      const androidCode = data.android?.versionCode || data.versionCode || 71;
+      const androidVersion = data.android?.versionName || data.versionName || '1.1.1';
+      const androidCode = data.android?.versionCode || data.versionCode || 72;
       const androidSize = data.android?.apkSize || data.apkSize || '21.9 MB';
-      const androidDate = data.android?.releaseDate || data.releaseDate || '2026-11-19';
+      const androidDate = data.android?.releaseDate || data.releaseDate || '2026-11-23';
       const androidApkUrl = data.android?.apkUrl || data.apkUrl || '/downloads/LofiQ.apk';
       const androidChecksum = data.android?.checksum || data.checksum || '0d99ea073cce8b14e56a1a8ae91e3dd3ba04ef6972c7a7124364c0d21ddc0e8d';
 

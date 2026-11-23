@@ -17,8 +17,8 @@ describe('LofiQ Dual Hosting Deployment & Synchronization Architecture', () => {
   });
 
   test('Authoritative release manifest web/version.json contains required release metadata', () => {
-    expect(manifest.versionCode).toBe(65);
-    expect(manifest.versionName).toBe('1.0.2');
+    expect(manifest.versionCode).toBe(72);
+    expect(manifest.versionName).toBe('1.1.1');
     expect(manifest.checksum).toMatch(/^[a-fA-F0-9]{64}$/);
     expect(manifest.apkUrl).toBe('/downloads/LofiQ.apk');
     expect(Array.isArray(manifest.releaseNotes)).toBe(true);
@@ -114,14 +114,14 @@ describe('LofiQ Dual Hosting Deployment & Synchronization Architecture', () => {
       const primary = {
         homeStatus: 200,
         manifestStatus: 200,
-        manifest: { versionCode: 65, versionName: '1.0.2', checksum: manifest.checksum },
+        manifest: { versionCode: manifest.versionCode, versionName: manifest.versionName, checksum: manifest.checksum },
         apkContentLength: 22647689,
         apkSha256: manifest.checksum.toLowerCase()
       };
       const secondary = {
         homeStatus: 200,
         manifestStatus: 200,
-        manifest: { versionCode: 65, versionName: '1.0.2', checksum: manifest.checksum },
+        manifest: { versionCode: manifest.versionCode, versionName: manifest.versionName, checksum: manifest.checksum },
         apkContentLength: 22647689,
         apkSha256: manifest.checksum.toLowerCase()
       };
@@ -137,14 +137,14 @@ describe('LofiQ Dual Hosting Deployment & Synchronization Architecture', () => {
       const primary = {
         homeStatus: 200,
         manifestStatus: 200,
-        manifest: { versionCode: 65, versionName: '1.0.2', checksum: manifest.checksum },
+        manifest: { versionCode: manifest.versionCode, versionName: manifest.versionName, checksum: manifest.checksum },
         apkContentLength: 22647689,
         apkSha256: manifest.checksum.toLowerCase()
       };
       const staleSecondary = {
         homeStatus: 200,
         manifestStatus: 200,
-        manifest: { versionCode: 64, versionName: '1.0.1', checksum: 'a4b05df41187a5f889e6e9bc01000261a4abd95ec70930f8d5ba0cb6c6a528ef' },
+        manifest: { versionCode: manifest.versionCode - 1, versionName: '1.0.7', checksum: 'a4b05df41187a5f889e6e9bc01000261a4abd95ec70930f8d5ba0cb6c6a528ef' },
         apkContentLength: 22646728,
         apkSha256: 'a4b05df41187a5f889e6e9bc01000261a4abd95ec70930f8d5ba0cb6c6a528ef'
       };
@@ -164,14 +164,14 @@ describe('LofiQ Dual Hosting Deployment & Synchronization Architecture', () => {
       const primary = {
         homeStatus: 200,
         manifestStatus: 200,
-        manifest: { versionCode: 65, versionName: '1.0.2', checksum: manifest.checksum },
+        manifest: { versionCode: manifest.versionCode, versionName: manifest.versionName, checksum: manifest.checksum },
         apkContentLength: 22647689,
         apkSha256: manifest.checksum.toLowerCase()
       };
       const corruptSecondary = {
         homeStatus: 200,
         manifestStatus: 200,
-        manifest: { versionCode: 65, versionName: '1.0.2', checksum: manifest.checksum },
+        manifest: { versionCode: manifest.versionCode, versionName: manifest.versionName, checksum: manifest.checksum },
         apkContentLength: 22647689,
         apkSha256: '0000000000000000000000000000000000000000000000000000000000000000'
       };

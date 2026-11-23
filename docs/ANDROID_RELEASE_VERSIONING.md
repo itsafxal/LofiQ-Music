@@ -18,7 +18,7 @@ LofiQ enforces a strict, single-source-of-truth versioning architecture:
 
 ## 2. Invariant Rules for Release Engineers & AI Agents
 
-- **Monotonic Progression**: Every published release must increment `versionCode` by at least 1 (e.g. V1.0.8 is Build 71).
+- **Monotonic Progression**: Every published release must increment `versionCode` by at least 1 (e.g. V1.0.8 is Build 71 -> V1.1.1 is Build 72).
 - **Never Hardcode About Version**: Settings → About must display the runtime `PackageManager` version (`LofiQ Music vX.Y.Z (Build N)`).
 - **Atomic Publishing & Closed-Loop CI**: A new version must never be advertised in `version.json` until the corresponding compiled, signed APK is present at `/downloads/LofiQ.apk`. The GitHub Actions release workflow automates this atomically: compiling `assembleRelease`, running `apksigner`, updating `web/downloads/LofiQ.apk`, computing its SHA-256, and committing the synchronized artifacts together.
 - **Pre-Install Archive Inspection**: Downloaded APKs must be verified using `PackageManager.getPackageArchiveInfo` before triggering the system installer. If `archiveVersionCode <= installedVersionCode`, the update MUST be aborted and deleted to prevent infinite update loops.
@@ -38,3 +38,11 @@ LofiQ enforces a strict, single-source-of-truth versioning architecture:
 1. **Automated Fallback CI Keystore**: In `android-release.yml`, CI automatically generates a valid release keystore when production secrets are absent, preventing workflow abortion.
 2. **Pre-flight AAPT Badging Audit**: `scripts/validate_release_artifacts.mjs` verifies via `aapt dump badging` that the physical APK's internal `versionCode` and `versionName` exactly match `version.json`.
 3. **Pre-Install Guard in AppUpdateManager**: `verifyApkPackage` validates that the downloaded archive's `versionCode` is strictly greater than the currently installed `versionCode`. If an equal or older binary is downloaded, it is automatically purged without invoking the installer.
+
+---
+
+## 4. Production Release V1.1.1 (Build 72)
+- **Version Code**: 72 (strictly monotonic progression over Build 71).
+- **Version Name**: 1.1.1.
+- **Scope**: Complete npm security remediation (0 remaining vulnerabilities across undici, @grpc/grpc-js, uuid, node-forge, fast-xml-parser), dual hosting deployment validation, and release infrastructure hardening.
+- **Build & Distribution Automation**: Closed-loop compilation executed via GitHub Actions release workflow on tag push `v1.1.1`. The runner compiles `assembleRelease`, generates/applies release signatures, packages the universal APK at `web/downloads/LofiQ.apk`, computes its SHA-256, and commits the release metadata atomically.
