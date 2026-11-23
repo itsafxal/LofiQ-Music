@@ -677,7 +677,6 @@ fun MainScreen(
                         }
                     }
 
-                    val isPlaying = playbackEngine?.playbackState?.collectAsState()?.value?.isPlaying == true
                     if (isPlaying) {
                         Spacer(modifier = Modifier.height(10.dp))
                         Row(

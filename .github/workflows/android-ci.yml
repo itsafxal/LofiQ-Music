@@ -48,7 +48,7 @@ jobs:
         run: node test/firestore_rules_test.js
 
       - name: Validate Release Artifacts Integrity
-        run: node scripts/validate_release_artifacts.mjs
+        run: EXPECT_PRODUCTION_KEY=false node scripts/validate_release_artifacts.mjs
 
       - name: Run Android Debug Unit Tests
         run: ./gradlew testDebugUnitTest --no-daemon --stacktrace
