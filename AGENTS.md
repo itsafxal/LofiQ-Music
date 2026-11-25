@@ -52,3 +52,13 @@
    - `playbackIntent` must be explicitly updated on all user controls (`play()`, `pause()`, `stop()`) and respected across automatic track handovers. Handover must never pause an incoming track unless intent is `USER_PAUSED` or `USER_STOPPED`.
    - Never observe high-frequency `playerState` (200ms ticks) in root composables (`HomeScreen`, `MainScreen`). Root UI must observe isolated `currentSongFlow` and `isPlayingFlow` to maintain a 60fps render budget.
    - All auxiliary coroutine jobs (smart recommendations, artwork fetches, shelf preloading) must be cancelled and debounced before launching new requests on track changes.
+
+9. **Strict Git Push & Production Release Authorization Invariants (MANDATORY)**:
+   - **No Intermediate Git Pushes During Development**: AI agents must NEVER push incremental commits to GitHub (`git push origin main` or any remote) while actively developing, fixing bugs, or running tests. All development steps and validations must be completed locally.
+   - **No Incomplete or Premature Releases**: AI agents must NEVER create or push release tags (`v*.*.*`) or trigger automated release pipelines until all development, bug fixes, and test suites are 100% completed and verified.
+   - **Zero-Divergence Manifest & APK Coupling**: `web/version.json` must NEVER be updated on `main` ahead of the signed APK binary. Prematurely advertising a new version in `version.json` while the hosted APK is still an older build causes Vercel to serve stale binaries to users, triggering catastrophic infinite update loops.
+   - **Mandatory User Permission Gate Before Release**: Before pushing any production release commits or release tags to GitHub, the AI agent MUST:
+     1. Verify all code changes, test suites, and pre-flight validations pass cleanly.
+     2. Verify cryptographic signatures (V1, V2, V3) and version code progression.
+     3. Formally present the completed release readiness report to the USER and wait for explicit user approval before executing `git push` or creating release tags.
+   - **Strict Development / Production Separation**: Development activities must never destabilize or trigger notifications on the production OTA update channel. Update notifications must only be served when a verified, approved, and fully tested stable build is live.

@@ -46,3 +46,21 @@ LofiQ enforces a strict, single-source-of-truth versioning architecture:
 - **Version Name**: 1.1.9.
 - **Scope**: Production release v1.1.9, complete npm security remediation (0 remaining vulnerabilities), dual hosting deployment validation, and release infrastructure hardening.
 - **Build & Distribution Automation**: Closed-loop compilation executed via GitHub Actions release workflow on tag push `v1.1.9`. The runner compiles `assembleRelease`, generates/applies release signatures, packages the universal APK at `web/downloads/LofiQ.apk`, computes its SHA-256, and commits the release metadata atomically.
+
+---
+
+## 5. Development Isolation & Release Authorization Rules
+
+To prevent premature release notifications and update loops during active development:
+
+1. **No Intermediate Git Pushes During Development**:
+   - Commits made while investigating, coding, or fixing tests must remain strictly local.
+   - Pushing intermediate commits to GitHub triggers deployment pipelines (e.g. Vercel auto-deploy) which prematurely advertise unverified builds.
+
+2. **Zero-Divergence Manifest & Binary Coupling**:
+   - `web/version.json` must NEVER be updated on `main` ahead of the signed binary.
+   - The production APK must be compiled, signed, and placed in `web/downloads/LofiQ.apk` before `version.json` advertises the new version code.
+
+3. **Mandatory User Permission Gate Before Release**:
+   - An AI agent must complete all local testing and build validation first.
+   - The agent must formally request and receive explicit user authorization before executing any production Git push or release tag.
