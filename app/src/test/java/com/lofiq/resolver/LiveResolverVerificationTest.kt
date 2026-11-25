@@ -19,9 +19,11 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import okhttp3.OkHttpClient
 import org.junit.Before
+import org.junit.Ignore
 import org.junit.Test
 import java.util.concurrent.TimeUnit
 
+@Ignore("Live network probe requiring unthrottled residential network")
 class LiveResolverVerificationTest {
 
     private val dispatchers = object : DispatcherProvider {

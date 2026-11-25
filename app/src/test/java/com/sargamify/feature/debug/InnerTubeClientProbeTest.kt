@@ -4,9 +4,11 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import org.junit.Ignore
 import org.junit.Test
 import java.util.concurrent.TimeUnit
 
+@Ignore("Live network probe requiring unthrottled residential network")
 class InnerTubeClientProbeTest {
 
     private val httpClient = OkHttpClient.Builder()

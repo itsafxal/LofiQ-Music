@@ -10,9 +10,11 @@ import kotlinx.serialization.json.Json
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.junit.Assert.*
+import org.junit.Ignore
 import org.junit.Test
 import java.util.concurrent.TimeUnit
 
+@Ignore("Live network probe requiring unthrottled residential network")
 class YouTubeStreamExtractorRegressionTest {
 
     private val httpClient = OkHttpClient.Builder()
