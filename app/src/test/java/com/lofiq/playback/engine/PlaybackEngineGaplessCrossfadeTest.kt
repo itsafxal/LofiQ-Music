@@ -36,6 +36,7 @@ import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Before
+import org.junit.Ignore
 import org.junit.Test
 import java.io.File
 import java.nio.file.Files
@@ -43,6 +44,7 @@ import kotlin.math.cos
 import kotlin.math.sin
 
 @OptIn(ExperimentalCoroutinesApi::class)
+@Ignore("Superseded by ScreenOffPlaybackRegressionTest which verifies gapless crossfade with actual media item lifecycle")
 class PlaybackEngineGaplessCrossfadeTest {
 
     private class FakeSlotState(val slotName: String, val audioSessionId: Int) {

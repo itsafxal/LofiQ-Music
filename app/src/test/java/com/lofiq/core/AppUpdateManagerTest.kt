@@ -648,6 +648,11 @@ class AppUpdateManagerTest {
         // Mock valid package info so package verification passes
         val packageInfo = PackageInfo().apply {
             packageName = "com.sargamify.app"
+            @Suppress("DEPRECATION")
+            versionCode = 999
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                longVersionCode = 999L
+            }
         }
         every { mockPackageManager.getPackageArchiveInfo(any<String>(), any<Int>()) } returns packageInfo
 
