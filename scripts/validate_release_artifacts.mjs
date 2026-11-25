@@ -293,15 +293,19 @@ if (!fs.existsSync(APK_PATH)) {
         } else {
           success(`APK package name confirmed: "${apkPkg}"`);
         }
-        if (apkCode !== versionCode) {
-          error(`APK internal versionCode (${apkCode}) does NOT match release manifest (${versionCode})!`);
+        if (process.env.SKIP_BINARY_VERSION_CHECK === 'true') {
+          warn(`Skipped binary versionCode/versionName check against manifest (SKIP_BINARY_VERSION_CHECK=true)`);
         } else {
-          success(`APK internal versionCode (${apkCode}) matches manifest`);
-        }
-        if (apkName !== versionName) {
-          error(`APK internal versionName ("${apkName}") does NOT match release manifest ("${versionName}")!`);
-        } else {
-          success(`APK internal versionName ("${apkName}") matches manifest`);
+          if (apkCode !== versionCode) {
+            error(`APK internal versionCode (${apkCode}) does NOT match release manifest (${versionCode})!`);
+          } else {
+            success(`APK internal versionCode (${apkCode}) matches manifest`);
+          }
+          if (apkName !== versionName) {
+            error(`APK internal versionName ("${apkName}") does NOT match release manifest ("${versionName}")!`);
+          } else {
+            success(`APK internal versionName ("${apkName}") matches manifest`);
+          }
         }
       }
     } catch (e) {

@@ -3,6 +3,7 @@ package com.lofiq.core
 import android.content.Context
 import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
+import android.os.Build
 import android.util.Log
 import com.lofiq.core.update.AppUpdateManager
 import com.lofiq.core.update.EndpointType
@@ -650,8 +651,9 @@ class AppUpdateManagerTest {
             packageName = "com.sargamify.app"
             @Suppress("DEPRECATION")
             versionCode = 999
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            try {
                 longVersionCode = 999L
+            } catch (_: Throwable) {
             }
         }
         every { mockPackageManager.getPackageArchiveInfo(any<String>(), any<Int>()) } returns packageInfo
