@@ -119,8 +119,8 @@ android {
             isReturnDefaultValues = true
             all {
                 it.maxHeapSize = "2048m"
-                it.setForkEvery(15L)
                 it.jvmArgs(
+                    "-XX:+EnableDynamicAgentLoading",
                     "-Xms512m",
                     "-Xmx2048m",
                     "-XX:MaxMetaspaceSize=1024m",
