@@ -17,8 +17,8 @@ describe('LofiQ Dual Hosting Deployment & Synchronization Architecture', () => {
   });
 
   test('Authoritative release manifest web/version.json contains required release metadata', () => {
-    expect(manifest.versionCode).toBe(72);
-    expect(manifest.versionName).toBe('1.1.1');
+    expect(manifest.versionCode).toBe(73);
+    expect(manifest.versionName).toBe('1.1.9');
     expect(manifest.checksum).toMatch(/^[a-fA-F0-9]{64}$/);
     expect(manifest.apkUrl).toBe('/downloads/LofiQ.apk');
     expect(Array.isArray(manifest.releaseNotes)).toBe(true);

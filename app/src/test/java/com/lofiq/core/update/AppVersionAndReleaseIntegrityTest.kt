@@ -37,83 +37,83 @@ class AppVersionAndReleaseIntegrityTest {
     @Test
     fun `test AppVersionProvider reads installed package info accurately`() {
         val packageInfo = PackageInfo().apply {
-            versionName = "1.1.1"
+            versionName = "1.1.9"
             @Suppress("DEPRECATION")
-            versionCode = 72
+            versionCode = 73
         }
         every { mockPackageManager.getPackageInfo("com.sargamify.app", any<Int>()) } returns packageInfo
 
         val version = AppVersionProvider.resolveVersion(mockContext)
-        assertEquals("1.1.1", version.versionName)
-        assertEquals(72L, version.versionCode)
-        assertEquals("v1.1.1", version.displayVersion)
-        assertEquals("Build 72", version.displayBuild)
+        assertEquals("1.1.9", version.versionName)
+        assertEquals(73L, version.versionCode)
+        assertEquals("v1.1.9", version.displayVersion)
+        assertEquals("Build 73", version.displayBuild)
     }
 
     @Test
     fun `test newer version detection returns update available`() {
-        // Installed: v1.0.8 (Build 71), Remote: v1.1.1 (Build 72)
+        // Installed: v1.1.1 (Build 72), Remote: v1.1.9 (Build 73)
+        val isAvailableFrom72 = appUpdateManager.isUpdateAvailable(
+            currentVersionCode = 72,
+            currentVersionName = "1.1.1",
+            remoteVersionCode = 73,
+            remoteVersionName = "1.1.9"
+        )
+        assertTrue("Newer remote versionCode (73) over 72 must trigger updateAvailable", isAvailableFrom72)
+
         val isAvailableFrom71 = appUpdateManager.isUpdateAvailable(
             currentVersionCode = 71,
             currentVersionName = "1.0.8",
-            remoteVersionCode = 72,
-            remoteVersionName = "1.1.1"
+            remoteVersionCode = 73,
+            remoteVersionName = "1.1.9"
         )
-        assertTrue("Newer remote versionCode (72) over 71 must trigger updateAvailable", isAvailableFrom71)
-
-        val isAvailableFrom70 = appUpdateManager.isUpdateAvailable(
-            currentVersionCode = 70,
-            currentVersionName = "1.0.7",
-            remoteVersionCode = 72,
-            remoteVersionName = "1.1.1"
-        )
-        assertTrue("Newer remote versionCode (72) over 70 must trigger updateAvailable", isAvailableFrom70)
+        assertTrue("Newer remote versionCode (73) over 71 must trigger updateAvailable", isAvailableFrom71)
     }
 
     @Test
     fun `test same version detection returns up to date`() {
-        // Installed: v1.1.1 (Build 72), Remote: v1.1.1 (Build 72)
+        // Installed: v1.1.9 (Build 73), Remote: v1.1.9 (Build 73)
         val isAvailable = appUpdateManager.isUpdateAvailable(
-            currentVersionCode = 72,
-            currentVersionName = "1.1.1",
-            remoteVersionCode = 72,
-            remoteVersionName = "1.1.1"
+            currentVersionCode = 73,
+            currentVersionName = "1.1.9",
+            remoteVersionCode = 73,
+            remoteVersionName = "1.1.9"
         )
         assertFalse("Same remote versionCode must report up to date (no update)", isAvailable)
     }
 
     @Test
     fun `test older version detection rejects downgrade`() {
-        // Installed: v1.1.1 (Build 72), Remote: v1.0.8 (Build 71)
+        // Installed: v1.1.9 (Build 73), Remote: v1.1.1 (Build 72)
         val isAvailable = appUpdateManager.isUpdateAvailable(
-            currentVersionCode = 72,
-            currentVersionName = "1.1.1",
-            remoteVersionCode = 71,
-            remoteVersionName = "1.0.8"
+            currentVersionCode = 73,
+            currentVersionName = "1.1.9",
+            remoteVersionCode = 72,
+            remoteVersionName = "1.1.1"
         )
         assertFalse("Older remote versionCode must be rejected as an update", isAvailable)
     }
 
     @Test
     fun `test stale downloaded APK matching installed version code is rejected`() {
-        // The downloaded APK has versionCode 71 (or 70), which is <= installed versionCode 72
+        // The downloaded APK has versionCode 72, which is <= installed versionCode 73
         val mockApkFile = mockk<File>(relaxed = true)
         every { mockApkFile.absolutePath } returns "/fake/cache/LofiQ.apk"
 
         val archivePackageInfo = PackageInfo().apply {
             packageName = "com.sargamify.app"
             @Suppress("DEPRECATION")
-            versionCode = 71
+            versionCode = 72
         }
         every { mockPackageManager.getPackageArchiveInfo("/fake/cache/LofiQ.apk", 0) } returns archivePackageInfo
 
-        // When installed version is 72, an APK with versionCode 71 MUST be rejected to prevent infinite loop
+        // When installed version is 73, an APK with versionCode 72 MUST be rejected to prevent infinite loop
         val isValid = appUpdateManager.verifyApkPackage(
             context = mockContext,
             apkFile = mockApkFile,
             expectedPackageName = "com.sargamify.app",
-            expectedVersionCode = 72,
-            minVersionCode = 72L
+            expectedVersionCode = 73,
+            minVersionCode = 73L
         )
         assertFalse("Downloaded APK with equal or lower version code must fail verification", isValid)
     }
@@ -126,7 +126,7 @@ class AppVersionAndReleaseIntegrityTest {
         val archivePackageInfo = PackageInfo().apply {
             packageName = "com.sargamify.app"
             @Suppress("DEPRECATION")
-            versionCode = 72
+            versionCode = 73
         }
         every { mockPackageManager.getPackageArchiveInfo("/fake/cache/LofiQ.apk", 0) } returns archivePackageInfo
 
@@ -134,8 +134,8 @@ class AppVersionAndReleaseIntegrityTest {
             context = mockContext,
             apkFile = mockApkFile,
             expectedPackageName = "com.sargamify.app",
-            expectedVersionCode = 72,
-            minVersionCode = 71L
+            expectedVersionCode = 73,
+            minVersionCode = 72L
         )
         assertTrue("Downloaded APK with higher version code matching expected must pass", isValid)
     }

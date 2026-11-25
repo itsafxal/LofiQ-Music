@@ -41,8 +41,8 @@ LofiQ enforces a strict, single-source-of-truth versioning architecture:
 
 ---
 
-## 4. Production Release V1.1.1 (Build 72)
-- **Version Code**: 72 (strictly monotonic progression over Build 71).
-- **Version Name**: 1.1.1.
-- **Scope**: Complete npm security remediation (0 remaining vulnerabilities across undici, @grpc/grpc-js, uuid, node-forge, fast-xml-parser), dual hosting deployment validation, and release infrastructure hardening.
-- **Build & Distribution Automation**: Closed-loop compilation executed via GitHub Actions release workflow on tag push `v1.1.1`. The runner compiles `assembleRelease`, generates/applies release signatures, packages the universal APK at `web/downloads/LofiQ.apk`, computes its SHA-256, and commits the release metadata atomically.
+## 4. Production Release V1.1.9 (Build 73)
+- **Version Code**: 73 (strictly monotonic progression over Build 72).
+- **Version Name**: 1.1.9.
+- **Scope**: Production release v1.1.9, complete npm security remediation (0 remaining vulnerabilities), dual hosting deployment validation, and release infrastructure hardening.
+- **Build & Distribution Automation**: Closed-loop compilation executed via GitHub Actions release workflow on tag push `v1.1.9`. The runner compiles `assembleRelease`, generates/applies release signatures, packages the universal APK at `web/downloads/LofiQ.apk`, computes its SHA-256, and commits the release metadata atomically.
