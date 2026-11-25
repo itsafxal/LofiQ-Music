@@ -21,7 +21,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       const androidSize = data.android?.apkSize || data.apkSize || '21.9 MB';
       const androidDate = data.android?.releaseDate || data.releaseDate || '2026-11-25';
       const androidApkUrl = data.android?.apkUrl || data.apkUrl || '/downloads/LofiQ.apk';
-      const androidChecksum = data.android?.checksum || data.checksum || '0d99ea073cce8b14e56a1a8ae91e3dd3ba04ef6972c7a7124364c0d21ddc0e8d';
+      const androidChecksum = data.android?.checksum || data.checksum || 'a98aa646e17eddd45685acf7ebe4b46f463cc833a73a703d2c0414f96dcb4a1b';
 
       // Update Android DOM Elements
       document.querySelectorAll('.dynamic-version').forEach(el => el.textContent = `v${androidVersion}`);
