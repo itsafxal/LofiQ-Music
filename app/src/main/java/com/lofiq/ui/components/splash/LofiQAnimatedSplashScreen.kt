@@ -53,18 +53,18 @@ fun LofiQAnimatedSplashScreen(
     var animationStage by remember { mutableIntStateOf(0) }
     var minAnimationFinished by remember { mutableStateOf(false) }
 
-    // Sequential timing trigger for the aesthetic logo unfold (~1100ms)
+    // Sequential timing trigger for the aesthetic logo unfold (~600ms)
     LaunchedEffect(Unit) {
         animationStage = 1 // Start inner wave
-        delay(160)
+        delay(90)
         animationStage = 2 // Start mid wave
-        delay(160)
+        delay(90)
         animationStage = 3 // Start outer wave
-        delay(180)
+        delay(100)
         animationStage = 4 // Music note enters
-        delay(220)
+        delay(120)
         animationStage = 5 // Glow & typography merge
-        delay(380)
+        delay(200)
         minAnimationFinished = true
     }
 
@@ -76,9 +76,9 @@ fun LofiQAnimatedSplashScreen(
         }
     }
 
-    // Safety timeout: never block the user for more than 1600ms even on empty/cold cache
+    // Safety timeout: never block the user for more than 950ms even on empty/cold cache
     LaunchedEffect(Unit) {
-        delay(1600)
+        delay(950)
         onSplashFinished()
     }
 

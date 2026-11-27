@@ -51,17 +51,22 @@ fun AudioPipelineBadge(
         label = "BadgePressScale"
     )
 
-    // Gentle live breathing glow effect
-    val infiniteTransition = rememberInfiniteTransition(label = "PipelineBadgeGlow")
-    val glowAlpha by infiniteTransition.animateFloat(
-        initialValue = 0.25f,
-        targetValue = 0.55f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(2200, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "GlowAlpha"
-    )
+    // Gentle live breathing glow effect (active only during live playback to release animation clock when paused)
+    val glowAlpha = if (isPlaying) {
+        val infiniteTransition = rememberInfiniteTransition(label = "PipelineBadgeGlow")
+        val alpha by infiniteTransition.animateFloat(
+            initialValue = 0.25f,
+            targetValue = 0.55f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(2200, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "GlowAlpha"
+        )
+        alpha
+    } else {
+        0.35f
+    }
 
     val borderBrush = Brush.horizontalGradient(
         colors = listOf(

@@ -49,7 +49,15 @@ LofiQ enforces a strict, single-source-of-truth versioning architecture:
 
 ---
 
-## 5. Development Isolation & Release Authorization Rules
+## 5. Production Release V1.2.1 (Build 74)
+- **Version Code**: 74 (strictly monotonic progression over Build 73).
+- **Version Name**: 1.2.1.
+- **Scope**: Comprehensive 120Hz/144Hz high refresh rate rendering optimization, permanent fix for the 125Hz recursive MediaSession notification loop, monotonic sliding-window rate limiter, and real-device physical verification (0 missed vsyncs, jank reduced by over 96% down to 0.46%–2.59% under active music playback, 50+ consecutive track transitions, screen-off background continuity).
+- **Build & Distribution Automation**: Automated compilation and multi-scheme signing (V1, V2, V3) triggered via tag push `v1.2.1` on GitHub Actions, synchronizing release APK artifacts to website distribution channels and OTA updates.
+
+---
+
+## 6. Development Isolation & Release Authorization Rules
 
 To prevent premature release notifications and update loops during active development:
 

@@ -1,6 +1,7 @@
 package com.lofiq.ui.components
 
 import androidx.compose.animation.core.*
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.border
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -19,6 +20,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
@@ -414,32 +418,24 @@ fun WaveformIndicator(
         label = "Bar3"
     )
 
-    Row(
-        modifier = modifier.height(18.dp),
-        horizontalArrangement = Arrangement.spacedBy(2.5.dp),
-        verticalAlignment = Alignment.Bottom
-    ) {
-        Box(
-            modifier = Modifier
-                .width(2.5.dp)
-                .height(height1.dp)
-                .clip(RoundedCornerShape(1.dp))
-                .background(AccentWhite)
-        )
-        Box(
-            modifier = Modifier
-                .width(2.5.dp)
-                .height(height2.dp)
-                .clip(RoundedCornerShape(1.dp))
-                .background(AccentWhite)
-        )
-        Box(
-            modifier = Modifier
-                .width(2.5.dp)
-                .height(height3.dp)
-                .clip(RoundedCornerShape(1.dp))
-                .background(AccentWhite)
-        )
+    // Render directly on Canvas to eliminate Compose layout/measure overhead on every frame
+    Canvas(modifier = modifier.size(width = 16.dp, height = 18.dp)) {
+        val barWidth = 2.5.dp.toPx()
+        val spacing = 2.5.dp.toPx()
+        val cornerRadius = CornerRadius(1.dp.toPx(), 1.dp.toPx())
+        val bottom = size.height
+
+        val heights = floatArrayOf(height1.dp.toPx(), height2.dp.toPx(), height3.dp.toPx())
+        for (i in heights.indices) {
+            val left = i * (barWidth + spacing)
+            val barH = heights[i]
+            drawRoundRect(
+                color = AccentWhite,
+                topLeft = Offset(left, bottom - barH),
+                size = Size(barWidth, barH),
+                cornerRadius = cornerRadius
+            )
+        }
     }
 }
 

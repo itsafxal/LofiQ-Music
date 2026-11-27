@@ -6,6 +6,7 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import androidx.media3.common.ForwardingPlayer
 import androidx.media3.common.Player
@@ -44,6 +45,11 @@ class LofiQMediaSessionService : MediaSessionService() {
 
     private var mediaSession: MediaSession? = null
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+
+    // Self-triggering loop detection safeguard for onStartCommand
+    // Uses monotonic clock (SystemClock.elapsedRealtime) with bounded capacity.
+    private val startCommandTimestamps = ArrayDeque<Long>(MAX_START_COMMANDS_PER_WINDOW + 2)
+    private var isLoopThrottled = false
 
     private fun createForwardingPlayer(targetPlayer: ExoPlayer): ForwardingPlayer {
         return object : ForwardingPlayer(targetPlayer) {
@@ -110,6 +116,8 @@ class LofiQMediaSessionService : MediaSessionService() {
     companion object {
         const val NOTIFICATION_ID = 1001
         const val CHANNEL_ID = "lofiq_playback_channel"
+        const val MAX_START_COMMANDS_PER_WINDOW = 15
+        const val START_COMMAND_WINDOW_MS = 1000L
     }
 
     override fun onCreate() {
@@ -216,7 +224,9 @@ class LofiQMediaSessionService : MediaSessionService() {
             return
         }
         session.player = createForwardingPlayer(nextActive)
-        onUpdateNotification(session, startInForegroundRequired = true)
+        // Media3 automatically attaches to the new player and dispatches notification update.
+        // Never call onUpdateNotification(..., startInForegroundRequired = true) manually here
+        // as that can trigger redundant foreground service start intents.
         diagnosticLogger.logServiceLifecycle(
             "SESSION_PLAYER_BOUND",
             "reason=$reason, slotSessionId=${nextActive.audioSessionId}, isPlaying=${nextActive.isPlaying}"
@@ -224,14 +234,41 @@ class LofiQMediaSessionService : MediaSessionService() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        super.onStartCommand(intent, flags, startId)
-        diagnosticLogger.logServiceLifecycle("ON_START_COMMAND", "flags=$flags, startId=$startId")
-        mediaSession?.let { session ->
-            if (playbackEngine.hasActivePlaybackSession()) {
-                onUpdateNotification(session, startInForegroundRequired = true)
+        val now = SystemClock.elapsedRealtime()
+        var shouldLogCommand = true
+        synchronized(startCommandTimestamps) {
+            while (startCommandTimestamps.isNotEmpty() && now - startCommandTimestamps.first() > START_COMMAND_WINDOW_MS) {
+                startCommandTimestamps.removeFirst()
+            }
+            if (startCommandTimestamps.size < MAX_START_COMMANDS_PER_WINDOW + 2) {
+                startCommandTimestamps.addLast(now)
+            }
+            if (startCommandTimestamps.size > MAX_START_COMMANDS_PER_WINDOW) {
+                shouldLogCommand = false
+                if (!isLoopThrottled) {
+                    isLoopThrottled = true
+                    diagnosticLogger.logServiceLifecycle(
+                        "CRITICAL_LOOP_DETECTED",
+                        "onStartCommand called ${startCommandTimestamps.size}+ times in ${START_COMMAND_WINDOW_MS}ms! Throttling logs."
+                    )
+                    LofiQLogger.e(
+                        LofiQLogger.Category.PLAYBACK,
+                        "[SERVICE] CRITICAL: Re-entrant onStartCommand loop detected. Throttling repetitive logging to protect UI message loop."
+                    )
+                }
+            } else if (isLoopThrottled) {
+                isLoopThrottled = false
+                diagnosticLogger.logServiceLifecycle(
+                    "LOOP_THROTTLE_RECOVERED",
+                    "onStartCommand frequency normalized to ${startCommandTimestamps.size} calls/s."
+                )
             }
         }
-        return START_STICKY
+
+        if (shouldLogCommand) {
+            diagnosticLogger.logServiceLifecycle("ON_START_COMMAND", "flags=$flags, startId=$startId, action=${intent?.action}")
+        }
+        return super.onStartCommand(intent, flags, startId)
     }
 
     override fun onUpdateNotification(session: MediaSession, startInForegroundRequired: Boolean) {

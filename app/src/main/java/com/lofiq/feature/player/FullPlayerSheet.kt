@@ -52,6 +52,7 @@ import coil.request.ImageRequest
 import com.lofiq.core.common.TimeFormatUtils
 import com.lofiq.core.common.rememberCurrentAudioDevice
 import com.lofiq.core.model.PlaybackRepeatMode
+import com.lofiq.core.model.SeekbarStyle
 import com.lofiq.data.lyrics.model.LyricsSyncType
 import com.lofiq.feature.lyrics.LyricsSheet
 import com.lofiq.feature.queue.QueueSheet
@@ -124,22 +125,22 @@ fun FullPlayerSheet(
             ).audioPipelineMonitor()
         }.getOrNull()
     }
-    val pipelineInfo by (activePipelineMonitor?.pipelineInfo ?: kotlinx.coroutines.flow.MutableStateFlow(com.lofiq.core.audio.pipeline.AudioPipelineInfo())).collectAsState()
+    val emptyPipelineInfoFlow = remember { kotlinx.coroutines.flow.MutableStateFlow(com.lofiq.core.audio.pipeline.AudioPipelineInfo()) }
+    val pipelineInfo by (activePipelineMonitor?.pipelineInfo ?: emptyPipelineInfoFlow).collectAsState()
     var showAudioPipelineDialog by remember { mutableStateOf(false) }
     val playerState by playbackEngine.playerState.collectAsState()
     val currentLyrics by playbackEngine.currentLyrics.collectAsState()
     val isLyricsLoading by playbackEngine.isLyricsLoading.collectAsState()
-    val timerState by (sleepTimerManager?.timerState ?: MutableStateFlow(com.lofiq.playback.timer.SleepTimerState())).collectAsState()
-    val downloadMap by (downloadManager?.downloads ?: MutableStateFlow(emptyMap())).collectAsState()
+    val emptyTimerStateFlow = remember { MutableStateFlow(com.lofiq.playback.timer.SleepTimerState()) }
+    val timerState by (sleepTimerManager?.timerState ?: emptyTimerStateFlow).collectAsState()
+    val emptyDownloadMapFlow = remember { MutableStateFlow<Map<String, com.lofiq.data.download.TrackDownloadInfo>>(emptyMap()) }
+    val downloadMap by (downloadManager?.downloads ?: emptyDownloadMapFlow).collectAsState()
 
     val (audioDevice, openAudioPicker) = rememberCurrentAudioDevice(playbackEngine.audioRoutingManager)
 
-    // Automatically sync active audio output device in real-time while FullPlayerSheet is open
+    // Sync active audio output device once on sheet open without continuous polling loop
     LaunchedEffect(Unit) {
-        while (isActive) {
-            playbackEngine.audioRoutingManager.refreshRoutes()
-            kotlinx.coroutines.delay(1500)
-        }
+        playbackEngine.audioRoutingManager.refreshRoutes()
     }
 
     val currentSong = playerState.currentSong ?: return
@@ -210,10 +211,6 @@ fun FullPlayerSheet(
             onDismiss()
         }
     }
-
-    // User seeking state
-    var isUserSeeking by remember { mutableStateOf(false) }
-    var seekPositionMs by remember { mutableFloatStateOf(0f) }
 
     // Gesture drag tracking
     var swipeOffsetX by remember { mutableFloatStateOf(0f) }
@@ -776,27 +773,7 @@ fun FullPlayerSheet(
                     }
                 }
 
-                // 3. Lyrics / Status Line (Dynamic Live Synced Lyrics)
-                val activeLyricText = remember(currentLyrics, playerState.currentPositionMs, isLyricsLoading) {
-                    val lines = currentLyrics?.lines
-                    if (!lines.isNullOrEmpty() && currentLyrics?.syncType == LyricsSyncType.LINE_SYNCED) {
-                        var foundText: String? = null
-                        for (i in lines.indices.reversed()) {
-                            if (playerState.currentPositionMs >= lines[i].timeMs) {
-                                foundText = lines[i].text
-                                break
-                            }
-                        }
-                        foundText ?: lines.firstOrNull()?.text ?: "Lyrics available"
-                    } else if (isLyricsLoading) {
-                        "Fetching synced lyrics..."
-                    } else if (!lines.isNullOrEmpty()) {
-                        lines.firstOrNull()?.text ?: "View lyrics"
-                    } else {
-                        "Tap for lyrics"
-                    }
-                }
-
+                // 3. Lyrics / Status Line (Dynamic Live Synced Lyrics - Isolated from FullPlayerSheet recomposition)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -804,33 +781,13 @@ fun FullPlayerSheet(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(
-                        modifier = Modifier
-                            .weight(1f, fill = false)
-                            .clip(RoundedCornerShape(8.dp))
-                            .clickable { showLyricsSheet = true }
-                            .padding(vertical = 2.dp, horizontal = 2.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.FormatQuote,
-                            contentDescription = null,
-                            tint = if (currentLyrics?.syncType == LyricsSyncType.LINE_SYNCED) Color(0xFFC084FC) else Color.White.copy(alpha = 0.5f),
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = activeLyricText,
-                            style = MaterialTheme.typography.bodySmall.copy(
-                                fontFamily = FontFamily.SansSerif,
-                                color = if (currentLyrics?.syncType == LyricsSyncType.LINE_SYNCED) AccentWhite else Color.White.copy(alpha = 0.70f),
-                                fontSize = 13.sp,
-                                fontWeight = if (currentLyrics?.syncType == LyricsSyncType.LINE_SYNCED) FontWeight.Medium else FontWeight.Normal
-                            ),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
+                    FullPlayerLyricLine(
+                        playbackEngine = playbackEngine,
+                        currentLyrics = currentLyrics,
+                        isLyricsLoading = isLyricsLoading,
+                        onShowLyrics = { showLyricsSheet = true },
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
 
                     Spacer(modifier = Modifier.width(10.dp))
 
@@ -867,65 +824,15 @@ fun FullPlayerSheet(
                     )
                 }
 
-                // 4. Progress Slider & Timestamps
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 1.dp)
-                ) {
-                    val currentPos = if (isUserSeeking) seekPositionMs.toLong() else playerState.currentPositionMs
-                    val duration = playerState.durationMs.coerceAtLeast(1L)
-                    val progressFraction = (currentPos.toFloat() / duration.toFloat()).coerceIn(0f, 1f)
-                    val remainingMs = (duration - currentPos).coerceAtLeast(0L)
-
-                    CustomPlayerSeekbar(
-                        progress = progressFraction,
-                        duration = duration,
-                        currentPosition = currentPos,
-                        isPlaying = playerState.isPlaying,
-                        style = seekbarStyle,
-                        primaryColor = extractedPalette?.vibrant?.takeIf { !extractedPalette!!.isGrayscale }
-                            ?: extractedPalette?.dominant?.takeIf { !extractedPalette!!.isGrayscale },
-                        secondaryColor = extractedPalette?.secondary?.takeIf { !extractedPalette!!.isGrayscale }
-                            ?: extractedPalette?.dominant?.takeIf { !extractedPalette!!.isGrayscale },
-                        onSeek = { targetMs ->
-                            playbackEngine.seekTo(targetMs)
-                            isUserSeeking = false
-                        },
-                        onSeeking = { isSeeking, fraction ->
-                            isUserSeeking = isSeeking
-                            seekPositionMs = fraction * duration
-                        },
-                        onLongPress = {
-                            showSeekbarStyleSheet = true
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    )
-
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(start = 16.dp, end = 16.dp, top = 2.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text(
-                            text = TimeFormatUtils.formatMs(currentPos),
-                            style = MaterialTheme.typography.labelSmall.copy(
-                                color = Color.White.copy(alpha = 0.70f),
-                                fontWeight = FontWeight.Medium,
-                                fontSize = 11.sp
-                            )
-                        )
-                        Text(
-                            text = "-${TimeFormatUtils.formatMs(remainingMs)}",
-                            style = MaterialTheme.typography.labelSmall.copy(
-                                color = Color.White.copy(alpha = 0.70f),
-                                fontWeight = FontWeight.Medium,
-                                fontSize = 11.sp
-                            )
-                        )
-                    }
-                }
+                // 4. Progress Slider & Timestamps (Isolated from FullPlayerSheet recomposition)
+                FullPlayerSeekbarSection(
+                    playbackEngine = playbackEngine,
+                    durationMs = playerState.durationMs,
+                    isPlaying = playerState.isPlaying,
+                    seekbarStyle = seekbarStyle,
+                    extractedPalette = extractedPalette,
+                    onSeekbarStyleClick = { showSeekbarStyleSheet = true }
+                )
 
                 // 5. Liquid Glass Transparency Box with Playback Controls (Previous, Play/Pause, Next)
                 Box(
@@ -1565,6 +1472,135 @@ private fun PlayerActionRow(
                 contentDescription = null,
                 tint = Color.White.copy(alpha = 0.3f),
                 modifier = Modifier.size(18.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun FullPlayerLyricLine(
+    playbackEngine: PlaybackEngine,
+    currentLyrics: com.lofiq.data.lyrics.model.Lyrics?,
+    isLyricsLoading: Boolean,
+    onShowLyrics: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val playbackProgress by playbackEngine.playbackProgress.collectAsState()
+    val activeLyricText = remember(currentLyrics, playbackProgress.positionMs, isLyricsLoading) {
+        val lines = currentLyrics?.lines
+        if (!lines.isNullOrEmpty() && currentLyrics.syncType == LyricsSyncType.LINE_SYNCED) {
+            var foundText: String? = null
+            for (i in lines.indices.reversed()) {
+                if (playbackProgress.positionMs >= lines[i].timeMs) {
+                    foundText = lines[i].text
+                    break
+                }
+            }
+            foundText ?: lines.firstOrNull()?.text ?: "Lyrics available"
+        } else if (isLyricsLoading) {
+            "Fetching synced lyrics..."
+        } else if (!lines.isNullOrEmpty()) {
+            lines.firstOrNull()?.text ?: "View lyrics"
+        } else {
+            "Tap for lyrics"
+        }
+    }
+
+    Row(
+        modifier = modifier
+            .clip(RoundedCornerShape(8.dp))
+            .clickable(onClick = onShowLyrics)
+            .padding(vertical = 2.dp, horizontal = 2.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(
+            imageVector = Icons.Rounded.FormatQuote,
+            contentDescription = null,
+            tint = if (currentLyrics?.syncType == LyricsSyncType.LINE_SYNCED) Color(0xFFC084FC) else Color.White.copy(alpha = 0.5f),
+            modifier = Modifier.size(16.dp)
+        )
+        Spacer(modifier = Modifier.width(6.dp))
+        Text(
+            text = activeLyricText,
+            style = MaterialTheme.typography.bodySmall.copy(
+                fontFamily = FontFamily.SansSerif,
+                color = if (currentLyrics?.syncType == LyricsSyncType.LINE_SYNCED) AccentWhite else Color.White.copy(alpha = 0.70f),
+                fontSize = 13.sp,
+                fontWeight = if (currentLyrics?.syncType == LyricsSyncType.LINE_SYNCED) FontWeight.Medium else FontWeight.Normal
+            ),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+private fun FullPlayerSeekbarSection(
+    playbackEngine: PlaybackEngine,
+    durationMs: Long,
+    isPlaying: Boolean,
+    seekbarStyle: SeekbarStyle,
+    extractedPalette: com.lofiq.ui.theme.ArtworkAtmospherePalette?,
+    onSeekbarStyleClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val playbackProgress by playbackEngine.playbackProgress.collectAsState()
+    var isUserSeeking by remember { mutableStateOf(false) }
+    var seekPositionMs by remember { mutableFloatStateOf(0f) }
+
+    val currentPos = if (isUserSeeking) seekPositionMs.toLong() else playbackProgress.positionMs
+    val duration = (if (durationMs > 0) durationMs else playbackProgress.durationMs).coerceAtLeast(1L)
+    val progressFraction = (currentPos.toFloat() / duration.toFloat()).coerceIn(0f, 1f)
+    val remainingMs = (duration - currentPos).coerceAtLeast(0L)
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(vertical = 1.dp)
+    ) {
+        CustomPlayerSeekbar(
+            progress = progressFraction,
+            duration = duration,
+            currentPosition = currentPos,
+            isPlaying = isPlaying,
+            style = seekbarStyle,
+            primaryColor = extractedPalette?.vibrant?.takeIf { !extractedPalette.isGrayscale }
+                ?: extractedPalette?.dominant?.takeIf { !extractedPalette.isGrayscale },
+            secondaryColor = extractedPalette?.secondary?.takeIf { !extractedPalette.isGrayscale }
+                ?: extractedPalette?.dominant?.takeIf { !extractedPalette.isGrayscale },
+            onSeek = { targetMs ->
+                playbackEngine.seekTo(targetMs)
+                isUserSeeking = false
+            },
+            onSeeking = { isSeeking, fraction ->
+                isUserSeeking = isSeeking
+                seekPositionMs = fraction * duration
+            },
+            onLongPress = onSeekbarStyleClick,
+            modifier = Modifier.fillMaxWidth()
+        )
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 16.dp, end = 16.dp, top = 2.dp),
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = TimeFormatUtils.formatMs(currentPos),
+                style = MaterialTheme.typography.labelSmall.copy(
+                    color = Color.White.copy(alpha = 0.70f),
+                    fontWeight = FontWeight.Medium,
+                    fontSize = 11.sp
+                )
+            )
+            Text(
+                text = "-${TimeFormatUtils.formatMs(remainingMs)}",
+                style = MaterialTheme.typography.labelSmall.copy(
+                    color = Color.White.copy(alpha = 0.70f),
+                    fontWeight = FontWeight.Medium,
+                    fontSize = 11.sp
+                )
             )
         }
     }

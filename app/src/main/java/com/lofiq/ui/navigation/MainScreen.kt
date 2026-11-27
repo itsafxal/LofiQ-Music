@@ -87,7 +87,7 @@ fun MainScreen(
     val navBackStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = navBackStackEntry?.destination?.route ?: NavScreen.HOME.route
 
-    val completedImport by (spotifyImportHelper?.lastCompletedImport ?: kotlinx.coroutines.flow.MutableStateFlow(null)).collectAsState()
+    val completedImport by (spotifyImportHelper?.lastCompletedImport ?: remember { kotlinx.coroutines.flow.flowOf(null) }).collectAsState(initial = null)
     val currentSong by playbackEngine.currentSongFlow.collectAsState()
     val isPlaying by playbackEngine.isPlayingFlow.collectAsState()
     val userAccount by profileViewModel.authRepository.userAccount.collectAsStateWithLifecycle(initialValue = UserAccount.GUEST)

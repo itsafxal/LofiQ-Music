@@ -158,6 +158,7 @@ class PlaybackEngine @Inject constructor(
     private val currentQueue = mutableListOf<QueueItem>()
     private var currentIndex = -1
     private var isExplicitQueue = false
+    private val prefetchedArtworkUrls = java.util.Collections.synchronizedSet(LinkedHashSet<String>())
     private var positionJob: Job? = null
     private var lyricsJob: Job? = null
     private var playbackJob: Job? = null
@@ -789,7 +790,10 @@ class PlaybackEngine @Inject constructor(
     private fun startPositionTracker() {
         positionJob?.cancel()
         positionJob = engineScope.launch {
-            var lastPrefetchPos = 0L
+            var lastPrefetchedTrackId: String? = null
+            var hasPrefetchedUpcomingForCurrentTrack = false
+            var hasPrefetchedNearEndForCurrentTrack = false
+
             while (isActive) {
                 var trackerDelay = 200L
                 runCatching {
@@ -804,18 +808,37 @@ class PlaybackEngine @Inject constructor(
                             else -> 0L
                         }
                         val buffered = active.bufferedPosition.coerceAtLeast(0L)
+
+                        // 1. Isolated high-frequency playback progress (used exclusively by seekbar, time labels & lyrics)
                         _playbackProgress.value = PlaybackProgress(pos, effectiveDur, buffered)
-                        _playerState.update {
-                            it.copy(
-                                currentPositionMs = pos,
-                                durationMs = if (effectiveDur > 0) effectiveDur else it.durationMs,
-                                bufferedPositionMs = buffered,
-                                activeAudioSessionId = active.audioSessionId
-                            )
+
+                        // 2. Coarse, low-frequency update for monolithic playerState to prevent whole-screen recomposition churn
+                        val currentSt = _playerState.value
+                        val shouldUpdateState = (effectiveDur > 0 && effectiveDur != currentSt.durationMs) ||
+                            (active.audioSessionId != 0 && active.audioSessionId != currentSt.activeAudioSessionId) ||
+                            (Math.abs(pos - currentSt.currentPositionMs) >= 5000L)
+
+                        if (shouldUpdateState) {
+                            _playerState.update {
+                                it.copy(
+                                    currentPositionMs = pos,
+                                    durationMs = if (effectiveDur > 0) effectiveDur else it.durationMs,
+                                    bufferedPositionMs = buffered,
+                                    activeAudioSessionId = if (active.audioSessionId != 0) active.audioSessionId else it.activeAudioSessionId
+                                )
+                            }
                         }
 
                         val effectiveCrossfadeMs = computeEffectiveCrossfadeMs(crossfadeSeconds, effectiveDur)
                         val preloadTriggerMs = computePreloadTriggerMs(effectiveDur, effectiveCrossfadeMs)
+
+                        // Reset per-track prefetch flags upon track change
+                        val curTrackId = currentSong?.id
+                        if (lastPrefetchedTrackId != curTrackId) {
+                            lastPrefetchedTrackId = curTrackId
+                            hasPrefetchedUpcomingForCurrentTrack = false
+                            hasPrefetchedNearEndForCurrentTrack = false
+                        }
 
                         // Stage 1: Early Preloading at ~10 seconds into active playback (both Crossfade & Gapless-Only)
                         if (!isTransitioning && pos >= preloadTriggerMs) {
@@ -833,9 +856,16 @@ class PlaybackEngine @Inject constructor(
                             }
                         }
 
-                        // Replenish queue / warm upcoming cache asynchronously
-                        if (pos >= PRELOAD_TARGET_MS && (pos - lastPrefetchPos > 30_000L || (effectiveDur > 0L && effectiveDur - pos < 45_000L))) {
-                            lastPrefetchPos = pos
+                        // Stage 2: Initial upcoming prefetch & queue replenish at 10s (EXACTLY ONCE per track)
+                        if (pos >= PRELOAD_TARGET_MS && !hasPrefetchedUpcomingForCurrentTrack) {
+                            hasPrefetchedUpcomingForCurrentTrack = true
+                            triggerUpcomingPrefetch()
+                            checkAndReplenishQueue()
+                        }
+
+                        // Stage 3: Secondary prefetch check as track approaches end (<45s remaining, EXACTLY ONCE per track)
+                        if (effectiveDur > 0L && (effectiveDur - pos) <= 45_000L && !hasPrefetchedNearEndForCurrentTrack) {
+                            hasPrefetchedNearEndForCurrentTrack = true
                             triggerUpcomingPrefetch()
                             checkAndReplenishQueue()
                         }
@@ -2122,14 +2152,16 @@ class PlaybackEngine @Inject constructor(
             val quality = networkQualityMonitor.getEffectiveQuality(userAudioQuality)
             prefetchManager.prefetchNextTracks(upcoming, quality)
 
-            // Warm up Coil image cache in background for smooth instant metadata rendering
+            // Warm up Coil image cache in background for smooth instant metadata rendering (deduplicated)
             engineScope.launch(dispatchers.io) {
                 for (nextSong in upcoming) {
                     val artworkUrl = nextSong.highResArtworkUrl.ifEmpty { nextSong.artworkUrl }
-                    if (artworkUrl.isNotBlank()) {
+                    if (artworkUrl.isNotBlank() && prefetchedArtworkUrls.add(artworkUrl)) {
                         runCatching {
                             val req = coil.request.ImageRequest.Builder(context)
                                 .data(artworkUrl)
+                                .size(400, 400)
+                                .allowHardware(true)
                                 .build()
                             coil.Coil.imageLoader(context).enqueue(req)
                         }

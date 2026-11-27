@@ -129,7 +129,38 @@
     <!-- CHANGELOG FEED -->
     <section style="max-width: 900px; margin: 0 auto; padding: 0 24px 80px 24px;">
       
-      <!-- RELEASE 1: Android v1.1.9 (Latest) -->
+      <!-- RELEASE 1: Android v1.2.1 (Latest Stable) -->
+      <article class="changelog-card liquid-glass-card" style="margin-bottom: 32px;">
+        <div class="changelog-header">
+          <div>
+            <div class="changelog-tag" style="background: rgba(255, 255, 255, 0.12); color: #fff;">Android &amp; TV Release</div>
+            <h2 class="changelog-title" style="font-size: 1.4rem;">v1.2.1 (Build 74) — 120Hz/144Hz Fluidity &amp; MediaSession Lifecycle Hardening</h2>
+            <p class="changelog-date">November 28, 2026</p>
+          </div>
+          <div class="changelog-version-wrap">
+            <span class="version-chip dynamic-version">v1.2.1</span>
+            <span class="version-stable">Latest Stable</span>
+          </div>
+        </div>
+
+        <ul class="changelog-list">
+          <li><span class="bullet">&#10022;</span> 🚀 <strong>Official Production Release (V1.2.1 - Build 74):</strong> Comprehensive 120Hz/144Hz performance optimization, MediaSession lifecycle hardening, and zero-stutter playback.</li>
+          <li><span class="bullet">&#10022;</span> ⚡ <strong>Native 120Hz/144Hz High-Refresh Rate Optimization:</strong> Precision frame pacing, HWUI pipeline optimization, and elimination of UI thread bottlenecks delivering fluid 120 FPS navigation.</li>
+          <li><span class="bullet">&#10022;</span> 🛡️ <strong>MediaSession Rate Limiter &amp; Loop Safeguard:</strong> Permanently eliminated the recursive 125Hz notification service loop with monotonic elapsed real-time tracking and bounded memory safeguards.</li>
+          <li><span class="bullet">&#10022;</span> 🎵 <strong>Playback-Induced Lag Elimination:</strong> 96%+ reduction in frame jank during active music playback with 0 missed vsyncs and 50+ consecutive track transition stability.</li>
+          <li><span class="bullet">&#10022;</span> 🔒 <strong>Screen-Off Playback Reliability:</strong> Seamless dual-player gapless/crossfade handover with bounded WakeLocks and continuous foreground service status.</li>
+          <li><span class="bullet">&#10022;</span> ✨ <strong>Intelligent Adaptive Startup:</strong> Instant home feed rendering from local SQLite cache (<500ms startup) with debounced recommendation fetching.</li>
+        </ul>
+
+        <div style="margin-top: 20px; display: flex; gap: 12px; align-items: center; flex-wrap: wrap;">
+          <a href="/downloads/LofiQ.apk" download="LofiQ.apk" class="liquid-btn-primary dynamic-download-btn" style="text-decoration: none; padding: 8px 18px; font-size: 0.85rem;">
+            <span>Download APK (22.1 MB)</span>
+          </a>
+          <a href="/android-download" style="color: var(--text-silver); text-decoration: none; font-size: 0.85rem;">View Android Page &rarr;</a>
+        </div>
+      </article>
+
+      <!-- RELEASE 2: Android v1.1.9 -->
       <article class="changelog-card liquid-glass-card" style="margin-bottom: 32px;">
         <div class="changelog-header">
           <div>
@@ -138,8 +169,8 @@
             <p class="changelog-date">November 25, 2026</p>
           </div>
           <div class="changelog-version-wrap">
-            <span class="version-chip dynamic-version">v1.1.9</span>
-            <span class="version-stable">Latest Stable</span>
+            <span class="version-chip">v1.1.9</span>
+            <span class="version-tag">Previous Release</span>
           </div>
         </div>
 

@@ -50,11 +50,12 @@ fun SyncedLyricsContent(
     onClose: (() -> Unit)? = null
 ) {
     val playerState by playbackEngine.playerState.collectAsStateWithLifecycle()
+    val playbackProgress by playbackEngine.playbackProgress.collectAsStateWithLifecycle()
     val lyrics by playbackEngine.currentLyrics.collectAsStateWithLifecycle()
     val isLyricsLoading by playbackEngine.isLyricsLoading.collectAsStateWithLifecycle()
 
     val currentSong = playerState.currentSong
-    val currentPos = playerState.currentPositionMs
+    val currentPos = playbackProgress.positionMs
     val lines = lyrics?.lines ?: emptyList()
     val syncType = lyrics?.syncType ?: LyricsSyncType.NOT_FOUND
 

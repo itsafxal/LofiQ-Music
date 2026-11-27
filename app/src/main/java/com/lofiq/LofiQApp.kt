@@ -16,7 +16,10 @@ import com.lofiq.core.common.LocalAudioArtworkFetcher
 import com.lofiq.core.common.LofiQLogger
 import com.lofiq.core.update.AppUpdateManager
 import dagger.hilt.android.HiltAndroidApp
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import javax.inject.Inject
 
 @HiltAndroidApp
@@ -43,26 +46,6 @@ class LofiQApp : Application(), ImageLoaderFactory {
     override fun onCreate() {
         super.onCreate()
 
-        // Initialize Firebase App Check with Play Integrity (Production) & Debug Provider (Development)
-        runCatching {
-            FirebaseApp.initializeApp(this)
-            val firebaseAppCheck = FirebaseAppCheck.getInstance()
-            val providerFactory: AppCheckProviderFactory = if (BuildConfig.DEBUG) {
-                try {
-                    val debugClass = Class.forName("com.google.firebase.appcheck.debug.DebugAppCheckProviderFactory")
-                    val method = debugClass.getMethod("getInstance")
-                    method.invoke(null) as AppCheckProviderFactory
-                } catch (_: Throwable) {
-                    PlayIntegrityAppCheckProviderFactory.getInstance()
-                }
-            } else {
-                PlayIntegrityAppCheckProviderFactory.getInstance()
-            }
-            firebaseAppCheck.installAppCheckProviderFactory(providerFactory)
-            LofiQLogger.i(LofiQLogger.Category.APP, "Firebase App Check initialized successfully")
-        }.onFailure { e ->
-            LofiQLogger.w(LofiQLogger.Category.APP, "Firebase App Check initialization deferred: ${e.message}")
-        }
         val defaultHandler = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
             android.util.Log.e("CRASH_LOFIQ", "FATAL CRASH in thread ${thread.name}: ${throwable.message}", throwable)
@@ -104,23 +87,47 @@ class LofiQApp : Application(), ImageLoaderFactory {
             override fun onActivityDestroyed(activity: Activity) {}
         })
 
-        // Ensure background periodic update check is always active via WorkManager
-        runCatching {
-            appUpdateManager.schedulePeriodicUpdateCheck(this)
-        }
+        // Initialize non-critical background components asynchronously to prevent blocking Application.onCreate()
+        CoroutineScope(Dispatchers.IO).launch {
+            // Initialize Firebase App Check with Play Integrity (Production) & Debug Provider (Development)
+            runCatching {
+                FirebaseApp.initializeApp(this@LofiQApp)
+                val firebaseAppCheck = FirebaseAppCheck.getInstance()
+                val providerFactory: AppCheckProviderFactory = if (BuildConfig.DEBUG) {
+                    try {
+                        val debugClass = Class.forName("com.google.firebase.appcheck.debug.DebugAppCheckProviderFactory")
+                        val method = debugClass.getMethod("getInstance")
+                        method.invoke(null) as AppCheckProviderFactory
+                    } catch (_: Throwable) {
+                        PlayIntegrityAppCheckProviderFactory.getInstance()
+                    }
+                } else {
+                    PlayIntegrityAppCheckProviderFactory.getInstance()
+                }
+                firebaseAppCheck.installAppCheckProviderFactory(providerFactory)
+                LofiQLogger.i(LofiQLogger.Category.APP, "Firebase App Check initialized successfully")
+            }.onFailure { e ->
+                LofiQLogger.w(LofiQLogger.Category.APP, "Firebase App Check initialization deferred: ${e.message}")
+            }
 
-        // Ensure periodic live data & image prefetch is active in background (1-2MB data)
-        runCatching {
-            com.lofiq.data.sync.BackgroundSyncWorker.schedulePeriodicSync(this)
-        }
+            // Ensure background periodic update check is always active via WorkManager
+            runCatching {
+                appUpdateManager.schedulePeriodicUpdateCheck(this@LofiQApp)
+            }
 
-        // Initialize Home Screen Music Widgets
-        runCatching {
-            com.lofiq.widget.MusicWidgetManager.init(
-                context = this,
-                playbackEngine = playbackEngine,
-                libraryRepository = libraryRepository
-            )
+            // Ensure periodic live data & image prefetch is active in background (1-2MB data)
+            runCatching {
+                com.lofiq.data.sync.BackgroundSyncWorker.schedulePeriodicSync(this@LofiQApp)
+            }
+
+            // Initialize Home Screen Music Widgets
+            runCatching {
+                com.lofiq.widget.MusicWidgetManager.init(
+                    context = this@LofiQApp,
+                    playbackEngine = playbackEngine,
+                    libraryRepository = libraryRepository
+                )
+            }
         }
 
         LofiQLogger.i(LofiQLogger.Category.APP, "LofiQ Application initialized")
