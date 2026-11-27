@@ -17,7 +17,6 @@ import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -38,6 +37,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lofiq.core.model.LofiQPlayerState
+import com.lofiq.playback.engine.PlaybackEngine
 import com.lofiq.ui.animation.LiquidPlayPauseButton
 import com.lofiq.ui.animation.liquidPressEffect
 import com.lofiq.ui.haptics.Haptic
@@ -51,21 +51,44 @@ import kotlin.math.roundToInt
  */
 @Composable
 fun MiniPlayer(
-    playerState: LofiQPlayerState,
+    playbackEngine: PlaybackEngine,
+    onClick: () -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val currentSong by playbackEngine.currentSongFlow.collectAsState()
+    val isPlaying by playbackEngine.isPlayingFlow.collectAsState()
+    val song = currentSong ?: return
+
+    MiniPlayer(
+        currentSong = song,
+        isPlaying = isPlaying,
+        playbackEngine = playbackEngine,
+        onPlayPauseClick = { playbackEngine.togglePlayPause() },
+        onNextClick = { playbackEngine.next() },
+        onClick = onClick,
+        onDismiss = onDismiss,
+        modifier = modifier
+    )
+}
+
+@Composable
+fun MiniPlayer(
+    currentSong: com.lofiq.core.model.Song,
+    isPlaying: Boolean,
+    playbackEngine: PlaybackEngine? = null,
     onPlayPauseClick: () -> Unit,
     onNextClick: () -> Unit,
     onClick: () -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val currentSong = playerState.currentSong ?: return
     val haptics = rememberHaptics()
     val isLiquidGlass = isLiquidGlassActive()
     val isPerfMode = LocalPerformanceModeEnabled.current
     val brandColor = LocalBrandColor.current
 
     val miniPlayerInteractionSource = remember { MutableInteractionSource() }
-    val isMiniPlayerFocused by miniPlayerInteractionSource.collectIsFocusedAsState()
 
     var dragOffsetY by remember { mutableFloatStateOf(0f) }
     var isDismissed by remember { mutableStateOf(false) }
@@ -83,7 +106,7 @@ fun MiniPlayer(
 
     // Artwork Playback Scale Animation (Subtle breathing scale when playing)
     val artworkScale by animateFloatAsState(
-        targetValue = if (playerState.isPlaying && !isPerfMode) 1.0f else 0.94f,
+        targetValue = if (isPlaying && !isPerfMode) 1.0f else 0.94f,
         animationSpec = spring(
             dampingRatio = Spring.DampingRatioLowBouncy,
             stiffness = Spring.StiffnessMediumLow
@@ -131,9 +154,8 @@ fun MiniPlayer(
                 }
             )
             .border(
-                width = if (isMiniPlayerFocused) 2.dp else 1.dp,
-                brush = if (isMiniPlayerFocused) Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.90f), Color.White.copy(alpha = 0.70f)))
-                else if (isLiquidGlass) LiquidGlassTokens.specularBorder(0.38f)
+                width = 1.dp,
+                brush = if (isLiquidGlass) LiquidGlassTokens.specularBorder(0.38f)
                 else Brush.verticalGradient(
                     colors = listOf(
                         Color.White.copy(alpha = 0.20f),
@@ -144,8 +166,7 @@ fun MiniPlayer(
             )
             .clip(RoundedCornerShape(18.dp))
             .background(
-                if (isMiniPlayerFocused) Color(0xFF20202C).copy(alpha = 0.95f)
-                else if (isLiquidGlass) Color(0xFF101016).copy(alpha = 0.60f)
+                if (isLiquidGlass) Color(0xFF101016).copy(alpha = 0.60f)
                 else Color(0xFF16161C).copy(alpha = 0.96f)
             )
             .clickable(
@@ -168,7 +189,7 @@ fun MiniPlayer(
                     modifier = Modifier
                         .scale(artworkScale)
                         .then(
-                            if (isLiquidGlass && playerState.isPlaying) {
+                            if (isLiquidGlass && isPlaying) {
                                 Modifier.shadow(
                                     elevation = 8.dp,
                                     shape = RoundedCornerShape(10.dp),
@@ -229,8 +250,8 @@ fun MiniPlayer(
 
                 // Smooth Liquid Play / Pause / Buffering Button
                 LiquidPlayPauseButton(
-                    isPlaying = playerState.isPlaying,
-                    isBuffering = playerState.isBuffering,
+                    isPlaying = isPlaying,
+                    isBuffering = false,
                     onClick = onPlayPauseClick,
                     size = 42.dp,
                     iconSize = 24.dp
@@ -257,19 +278,48 @@ fun MiniPlayer(
                 }
             }
 
-            // Hairline Animated Progress Indicator
-            val progress = if (playerState.durationMs > 0) {
-                (playerState.currentPositionMs.toFloat() / playerState.durationMs.toFloat()).coerceIn(0f, 1f)
-            } else 0f
-
-            LinearProgressIndicator(
-                progress = { progress },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(2.dp),
-                color = AccentWhite,
-                trackColor = Color.White.copy(alpha = 0.10f)
-            )
+            // Hairline Animated Progress Indicator - completely isolated recomposition
+            if (playbackEngine != null) {
+                MiniPlayerProgress(playbackEngine = playbackEngine)
+            }
         }
     }
+}
+
+@Composable
+private fun MiniPlayerProgress(
+    playbackEngine: PlaybackEngine,
+    modifier: Modifier = Modifier
+) {
+    val progressState by playbackEngine.playbackProgress.collectAsState()
+    LinearProgressIndicator(
+        progress = { progressState.progressFraction },
+        modifier = modifier
+            .fillMaxWidth()
+            .height(2.dp),
+        color = AccentWhite,
+        trackColor = Color.White.copy(alpha = 0.10f)
+    )
+}
+
+@Composable
+fun MiniPlayer(
+    playerState: LofiQPlayerState,
+    onPlayPauseClick: () -> Unit,
+    onNextClick: () -> Unit,
+    onClick: () -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val currentSong = playerState.currentSong ?: return
+    MiniPlayer(
+        currentSong = currentSong,
+        isPlaying = playerState.isPlaying,
+        playbackEngine = null,
+        onPlayPauseClick = onPlayPauseClick,
+        onNextClick = onNextClick,
+        onClick = onClick,
+        onDismiss = onDismiss,
+        modifier = modifier
+    )
 }

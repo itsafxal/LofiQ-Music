@@ -37,11 +37,11 @@ object ArtworkUtils {
                 .replace("150x150", "500x500")
         }
 
-        // 3. YouTube Music (Google User Content / GGPHT)
+        // 3. YouTube Music (Google User Content / GGPHT) - Optimal 400x400 for razor-sharp Retina cards without 800x800 network bloat
         if (httpsUrl.contains("googleusercontent.com") || httpsUrl.contains("ggpht.com")) {
             return httpsUrl
-                .replace(Regex("""=w\d+-h\d+.*"""), "=w800-h800-l90-rj")
-                .replace(Regex("""=s\d+.*"""), "=s800")
+                .replace(Regex("""=w\d+-h\d+.*"""), "=w400-h400-l90-rj")
+                .replace(Regex("""=s\d+.*"""), "=s400")
         }
 
         // 4. YouTube Video Thumbnails (i.ytimg.com)

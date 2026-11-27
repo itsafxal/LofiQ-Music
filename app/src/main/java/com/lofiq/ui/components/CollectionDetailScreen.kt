@@ -62,6 +62,7 @@ fun CollectionDetailScreen(
     modifier: Modifier = Modifier
 ) {
     val brandColor = LocalBrandColor.current
+    val isLiquidGlass = isLiquidGlassActive()
     val contextMenuTrigger = LocalSongContextMenu.current
     val haptics = rememberHaptics()
     var searchQuery by remember { mutableStateOf("") }
@@ -141,7 +142,15 @@ fun CollectionDetailScreen(
                             modifier = Modifier
                                 .size(42.dp)
                                 .clip(CircleShape)
-                                .background(Color.Black.copy(alpha = 0.40f))
+                                .then(
+                                    if (isLiquidGlass) {
+                                        Modifier
+                                            .background(LiquidGlassTokens.PillGlassFill)
+                                            .border(LiquidGlassTokens.specularBorderStroke(0.35f), CircleShape)
+                                    } else {
+                                        Modifier.background(Color.Black.copy(alpha = 0.40f))
+                                    }
+                                )
                         ) {
                             Icon(
                                 imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
@@ -160,7 +169,15 @@ fun CollectionDetailScreen(
                                 modifier = Modifier
                                     .size(42.dp)
                                     .clip(CircleShape)
-                                    .background(if (isSearchActive) Color.White.copy(alpha = 0.25f) else Color.Black.copy(alpha = 0.40f))
+                                    .then(
+                                        if (isLiquidGlass) {
+                                            Modifier
+                                                .background(if (isSearchActive) LiquidGlassTokens.GlassPillActive else LiquidGlassTokens.PillGlassFill)
+                                                .border(LiquidGlassTokens.specularBorderStroke(0.35f), CircleShape)
+                                        } else {
+                                            Modifier.background(if (isSearchActive) Color.White.copy(alpha = 0.25f) else Color.Black.copy(alpha = 0.40f))
+                                        }
+                                    )
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.Search,
@@ -176,7 +193,15 @@ fun CollectionDetailScreen(
                                     modifier = Modifier
                                         .size(42.dp)
                                         .clip(CircleShape)
-                                        .background(Color.Black.copy(alpha = 0.40f))
+                                        .then(
+                                            if (isLiquidGlass) {
+                                                Modifier
+                                                    .background(LiquidGlassTokens.PillGlassFill)
+                                                    .border(LiquidGlassTokens.specularBorderStroke(0.35f), CircleShape)
+                                            } else {
+                                                Modifier.background(Color.Black.copy(alpha = 0.40f))
+                                            }
+                                        )
                                 ) {
                                     Icon(
                                         imageVector = Icons.Rounded.MoreHoriz,
@@ -196,8 +221,17 @@ fun CollectionDetailScreen(
                         modifier = Modifier
                             .size(230.dp)
                             .clip(RoundedCornerShape(20.dp))
-                            .background(Color.Black.copy(alpha = 0.35f))
-                            .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(20.dp)),
+                            .then(
+                                if (isLiquidGlass) {
+                                    Modifier
+                                        .background(LiquidGlassTokens.GlassCard)
+                                        .border(LiquidGlassTokens.specularBorderStroke(0.35f), RoundedCornerShape(20.dp))
+                                } else {
+                                    Modifier
+                                        .background(Color.Black.copy(alpha = 0.35f))
+                                        .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(20.dp))
+                                }
+                            ),
                         contentAlignment = Alignment.Center
                     ) {
                         if (artworkUrl.isNotBlank()) {
@@ -302,7 +336,15 @@ fun CollectionDetailScreen(
                             modifier = Modifier
                                 .size(48.dp)
                                 .clip(CircleShape)
-                                .background(Color.White.copy(alpha = 0.12f))
+                                .then(
+                                    if (isLiquidGlass) {
+                                        Modifier
+                                            .background(LiquidGlassTokens.PillGlassFill)
+                                            .border(LiquidGlassTokens.specularBorderStroke(0.35f), CircleShape)
+                                    } else {
+                                        Modifier.background(Color.White.copy(alpha = 0.12f))
+                                    }
+                                )
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.Shuffle,
@@ -342,7 +384,15 @@ fun CollectionDetailScreen(
                             modifier = Modifier
                                 .size(48.dp)
                                 .clip(CircleShape)
-                                .background(if (isSearchActive) Color.White.copy(alpha = 0.25f) else Color.White.copy(alpha = 0.12f))
+                                .then(
+                                    if (isLiquidGlass) {
+                                        Modifier
+                                            .background(if (isSearchActive) LiquidGlassTokens.GlassPillActive else LiquidGlassTokens.PillGlassFill)
+                                            .border(LiquidGlassTokens.specularBorderStroke(0.35f), CircleShape)
+                                    } else {
+                                        Modifier.background(if (isSearchActive) Color.White.copy(alpha = 0.25f) else Color.White.copy(alpha = 0.12f))
+                                    }
+                                )
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.Search,

@@ -198,7 +198,7 @@ class HomeViewModel @Inject constructor(
     private var currentFeedBatch = 0
     private var isLoadingMoreShelves = false
 
-    private var lastLiveRefreshTime = 0L
+    private var lastLiveRefreshTime = System.currentTimeMillis()
     private var foregroundTimerJob: kotlinx.coroutines.Job? = null
     private var prefetchShelfArtworksJob: kotlinx.coroutines.Job? = null
 
@@ -448,41 +448,30 @@ class HomeViewModel @Inject constructor(
     private fun updateDynamicArtists(taste: UserTaste) {
         viewModelScope.launch {
             try {
-                val userTopArtists = taste.topArtists.map { it.artistName }.take(12)
+                val userTopArtists = taste.topArtists.map { it.artistName }.take(10)
                 val fallbackArtists = listOf(
                     "Sushin Shyam", "Anirudh Ravichander", "A.R. Rahman",
                     "K.S. Chithra", "K.J. Yesudas", "Arijit Singh",
-                    "Shreya Ghoshal", "Sid Sriram", "Yuvan Shankar Raja",
-                    "Harris Jayaraj", "Pritam", "Diljit Dosanjh"
+                    "Shreya Ghoshal", "Sid Sriram", "Yuvan Shankar Raja", "Harris Jayaraj"
                 )
-                val finalArtistNames = (userTopArtists + fallbackArtists).distinctBy { it.lowercase() }.take(12)
+                val finalArtistNames = (userTopArtists + fallbackArtists).distinctBy { it.lowercase() }.take(10)
 
-                val artistsDeferred = finalArtistNames.map { artistName ->
-                    async {
-                        val existingSample = taste.topArtists.firstOrNull { it.artistName.equals(artistName, ignoreCase = true) }?.sampleSongs ?: emptyList()
-                        val songs = if (existingSample.size >= 10) {
-                            existingSample
-                        } else {
-                            val fetched = musicRepository.searchSongs(artistName, limit = 20)
-                            (existingSample + fetched).distinctBy { it.id }
-                        }
-
-                        val portraitUrl = artistImageProvider.getArtistPortraitUrl(artistName)
-                        val finalArtwork = portraitUrl.ifEmpty {
-                            songs.firstOrNull()?.highResArtworkUrl?.ifEmpty { songs.firstOrNull()?.artworkUrl } ?: ""
-                        }
-
-                        ArtistCardData(
-                            id = "artist_${artistName.lowercase().replace(Regex("[^a-z0-9]"), "_")}",
-                            name = artistName,
-                            subtitle = if (userTopArtists.any { it.equals(artistName, ignoreCase = true) }) "From Your Taste" else "Artist",
-                            artworkUrl = finalArtwork,
-                            songs = songs
-                        )
+                val resolvedArtists = finalArtistNames.map { artistName ->
+                    val existingSample = taste.topArtists.firstOrNull { it.artistName.equals(artistName, ignoreCase = true) }?.sampleSongs ?: emptyList()
+                    val portraitUrl = artistImageProvider.getArtistPortraitUrl(artistName)
+                    val finalArtwork = portraitUrl.ifEmpty {
+                        existingSample.firstOrNull()?.highResArtworkUrl?.ifEmpty { existingSample.firstOrNull()?.artworkUrl } ?: ""
                     }
+
+                    ArtistCardData(
+                        id = "artist_${artistName.lowercase().replace(Regex("[^a-z0-9]"), "_")}",
+                        name = artistName,
+                        subtitle = if (userTopArtists.any { it.equals(artistName, ignoreCase = true) }) "From Your Taste" else "Artist",
+                        artworkUrl = finalArtwork,
+                        songs = existingSample
+                    )
                 }
 
-                val resolvedArtists = artistsDeferred.map { it.await() }.filter { it.songs.isNotEmpty() }
                 if (resolvedArtists.isNotEmpty()) {
                     artistCache.clear()
                     artistCache.addAll(resolvedArtists)
@@ -498,16 +487,16 @@ class HomeViewModel @Inject constructor(
     private fun updateDynamicTasteShelves(taste: UserTaste) {
         viewModelScope.launch {
             try {
-                val artistJobs = taste.topArtists.take(4).mapIndexed { index, artistScore ->
+                val artistJobs = taste.topArtists.take(2).mapIndexed { index, artistScore ->
                     async {
                         val key = "dynamic_artist_$index"
                         val artistName = artistScore.artistName
                         val existing = shelfCache[key]
-                        if (existing.isNullOrEmpty() || !existing.any { it.artist.contains(artistName, ignoreCase = true) }) {
-                            val tracks = if (artistScore.sampleSongs.size >= 14) {
+                        if (existing.isNullOrEmpty()) {
+                            val tracks = if (artistScore.sampleSongs.size >= 8) {
                                 artistScore.sampleSongs
                             } else {
-                                val fetched = musicRepository.searchSongs("$artistName hits songs", limit = 18)
+                                val fetched = musicRepository.searchSongs("$artistName hits songs", limit = 16)
                                 (artistScore.sampleSongs + fetched).distinctBy { it.id }
                             }
                             if (tracks.isNotEmpty()) {
@@ -768,7 +757,7 @@ class HomeViewModel @Inject constructor(
     }
 
     fun loadMoreShelves() {
-        if (isLoadingMoreShelves || _uiState.value.isInitialLoading) return
+        if (isLoadingMoreShelves || _uiState.value.isInitialLoading || currentFeedBatch >= 3) return
         viewModelScope.launch {
             isLoadingMoreShelves = true
             _uiState.update { it.copy(isLoadingMore = true) }
@@ -950,49 +939,37 @@ class HomeViewModel @Inject constructor(
             coroutineScope {
                 when (batch) {
                     0 -> {
-                        // Batch 1: Malayalam, Tamil, Hindi, Trending India & Top Artists with Language Purity
-                        val malayalamTrendingDeferred = async { fetchQuerySongs("malayalam_trending", "Malayalam latest hit songs $currentYear official audio", 18, "Malayalam", autoRebuild = false) }
-                        val tamilHitsDeferred = async { fetchQuerySongs("tamil_hits", "Tamil latest hit songs $currentYear official audio", 18, "Tamil", autoRebuild = false) }
+                        // Batch 1: Essential First-Screen Shelves (Lean & Instant: Trending, Malayalam, Tamil, Hindi, New Releases)
                         val trendingIndiaDeferred = async {
-                            val live = musicRepository.getTrendingSongs(18)
-                            if (live.isNotEmpty()) {
-                                shelfCache["trending_india"] = live
-                                homeFeedCacheManager.saveShelf("trending_india", live)
+                            val cached = shelfCache["trending_india"]
+                            if (!cached.isNullOrEmpty()) {
+                                cached
                             } else {
-                                fetchQuerySongs("trending_india", "Trending Songs India $currentYear", 18, autoRebuild = false)
+                                val live = musicRepository.getTrendingSongs(18)
+                                if (live.isNotEmpty()) {
+                                    shelfCache["trending_india"] = live
+                                    homeFeedCacheManager.saveShelf("trending_india", live)
+                                    live
+                                } else {
+                                    fetchQuerySongs("trending_india", "Trending Songs India $currentYear", 18, autoRebuild = false)
+                                }
                             }
                         }
+                        val malayalamTrendingDeferred = async { fetchQuerySongs("malayalam_trending", "Malayalam latest hit songs $currentYear official audio", 18, "Malayalam", autoRebuild = false) }
+                        val tamilHitsDeferred = async { fetchQuerySongs("tamil_hits", "Tamil latest hit songs $currentYear official audio", 18, "Tamil", autoRebuild = false) }
                         val bollywoodHitsDeferred = async { fetchQuerySongs("bollywood_hits", "Top Bollywood hit songs $currentYear official audio", 16, "Hindi", autoRebuild = false) }
-                        val suggestionsDeferred = async { fetchQuerySongs("suggestions_for_you", "Top Indian Hits Today $currentYear", 16, autoRebuild = false) }
-                        val malayalamMelodiesDeferred = async { fetchQuerySongs("malayalam_melodies", "Malayalam evergreen melody songs KJ Yesudas KS Chithra", 16, "Malayalam", autoRebuild = false) }
-                        val tamilRomanceDeferred = async { fetchQuerySongs("tamil_romance", "Tamil romantic melody songs", 16, "Tamil", autoRebuild = false) }
-                        val hindiMelodiesDeferred = async { fetchQuerySongs("hindi_melodies", "Bollywood romantic love songs Hindi", 16, "Hindi", autoRebuild = false) }
-                        val punjabiHitsDeferred = async { fetchQuerySongs("punjabi_hits", "Latest Punjabi Hits", 16, autoRebuild = false) }
-                        val sushinDeferred = async { fetchQuerySongs("malayalam_sushin", "Sushin Shyam hits Malayalam songs", 16, "Malayalam", autoRebuild = false) }
-                        val anirudhDeferred = async { fetchQuerySongs("tamil_anirudh", "Anirudh Ravichander Tamil hit songs", 16, "Tamil", autoRebuild = false) }
-                        val arijitDeferred = async { fetchQuerySongs("hindi_arijit", "Arijit Singh Hindi romantic songs", 16, "Hindi", autoRebuild = false) }
-                        val partyDeferred = async { fetchQuerySongs("party_anthems", "Desi party Bollywood dance songs Hindi", 16, "Hindi", autoRebuild = false) }
                         val newReleasesDeferred = async { fetchQuerySongs("new_releases", "Latest Indian songs albums singles $currentYear official audio", 16, autoRebuild = false) }
 
-                        // Dynamically update user taste, top artists, and taste-driven shelves
+                        // Dynamically update user taste and top artists non-blockingly
                         val taste = cachedUserTaste ?: extractUserTaste(historySongs, favoriteSongs)
                         cachedUserTaste = taste
                         updateDynamicArtists(taste)
                         updateDynamicTasteShelves(taste)
 
+                        trendingIndiaDeferred.await()
                         malayalamTrendingDeferred.await()
                         tamilHitsDeferred.await()
-                        trendingIndiaDeferred.await()
                         bollywoodHitsDeferred.await()
-                        suggestionsDeferred.await()
-                        malayalamMelodiesDeferred.await()
-                        tamilRomanceDeferred.await()
-                        hindiMelodiesDeferred.await()
-                        punjabiHitsDeferred.await()
-                        sushinDeferred.await()
-                        anirudhDeferred.await()
-                        arijitDeferred.await()
-                        partyDeferred.await()
                         newReleasesDeferred.await()
 
                         if (spotifyAccount.value.isLoggedIn) {
@@ -1072,8 +1049,15 @@ class HomeViewModel @Inject constructor(
         query: String,
         limit: Int,
         languageFilter: String? = null,
-        autoRebuild: Boolean = true
+        autoRebuild: Boolean = true,
+        forceNetwork: Boolean = false
     ): List<Song> {
+        if (!forceNetwork) {
+            val cached = shelfCache[key]
+            if (!cached.isNullOrEmpty()) {
+                return cached
+            }
+        }
         return try {
             val rawSongs = musicRepository.searchSongs(query, limit = if (languageFilter != null) limit * 2 else limit)
             val songs = if (languageFilter != null) {
@@ -1093,7 +1077,7 @@ class HomeViewModel @Inject constructor(
             songs
         } catch (e: Exception) {
             LofiQLogger.w(LofiQLogger.Category.SEARCH, "Failed searching for query '$query': ${e.message}")
-            emptyList()
+            shelfCache[key] ?: emptyList()
         }
     }
 

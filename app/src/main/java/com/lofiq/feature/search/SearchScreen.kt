@@ -68,9 +68,10 @@ fun SearchScreen(
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
     val searchHistory by viewModel.searchHistory.collectAsStateWithLifecycle()
-    val playerState by viewModel.playbackEngine.playerState.collectAsStateWithLifecycle()
+    val currentSong by viewModel.playbackEngine.currentSongFlow.collectAsStateWithLifecycle()
+    val isPlaying by viewModel.playbackEngine.isPlayingFlow.collectAsStateWithLifecycle()
     val isLiquidGlass = LocalLiquidGlassEnabled.current
-    val bottomScrollPadding = if (playerState.currentSong != null) 220.dp else 155.dp
+    val bottomScrollPadding = if (currentSong != null) 220.dp else 155.dp
 
     val focusRequester = remember { FocusRequester() }
     val keyboardController = LocalSoftwareKeyboardController.current
@@ -373,10 +374,10 @@ fun SearchScreen(
                         }
 
                         item(key = "top_result_card") {
-                            val isCurrentTop = playerState.currentSong?.id == topResult.id
+                            val isCurrentTop = currentSong?.id == topResult.id
                             BestMatchCard(
                                 song = topResult,
-                                isPlaying = playerState.isPlaying,
+                                isPlaying = isPlaying,
                                 isCurrent = isCurrentTop,
                                 isLiquidGlass = isLiquidGlass,
                                 onPlayClick = {
@@ -404,10 +405,10 @@ fun SearchScreen(
                         }
 
                         itemsIndexed(uiState.searchResults, key = { index, song -> "search_${index}_${song.id}" }) { _, song ->
-                            val isCurrent = playerState.currentSong?.id == song.id
+                            val isCurrent = currentSong?.id == song.id
                             SongRow(
                                 song = song,
-                                isPlaying = playerState.isPlaying,
+                                isPlaying = isPlaying,
                                 isCurrent = isCurrent,
                                 onClick = {
                                     haptics.play(Haptic.Select)

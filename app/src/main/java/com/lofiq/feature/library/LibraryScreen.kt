@@ -65,7 +65,8 @@ fun LibraryScreen(
 ) {
     val haptics = rememberHaptics()
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
-    val playerState by viewModel.playbackEngine.playerState.collectAsStateWithLifecycle()
+    val currentSong by viewModel.playbackEngine.currentSongFlow.collectAsStateWithLifecycle()
+    val isPlaying by viewModel.playbackEngine.isPlayingFlow.collectAsStateWithLifecycle()
     val userAccount by viewModel.userAccount.collectAsStateWithLifecycle()
     val spotifyAccount by viewModel.spotifyAccount.collectAsStateWithLifecycle()
     val isAuthenticating by viewModel.isAuthenticating.collectAsStateWithLifecycle()
@@ -119,15 +120,15 @@ fun LibraryScreen(
                         haptics.play(Haptic.Tap)
                         viewModel.playSong(song, queue)
                     },
-                    hasActiveSong = playerState.currentSong != null
+                    hasActiveSong = currentSong != null
                 )
             }
 
             LibraryView.LIKED_SONGS -> {
                 LikedSongsScreen(
                     uiState = uiState,
-                    isPlaying = playerState.isPlaying,
-                    currentSongId = playerState.currentSong?.id,
+                    isPlaying = isPlaying,
+                    currentSongId = currentSong?.id,
                     isLoggedIn = userAccount.isLoggedIn,
                     spotifyAccount = spotifyAccount,
                     onSyncLiked = { viewModel.syncYouTubeData() },
@@ -156,8 +157,8 @@ fun LibraryScreen(
                 }
                 DownloadsScreen(
                     uiState = uiState,
-                    isPlaying = playerState.isPlaying,
-                    currentSongId = playerState.currentSong?.id,
+                    isPlaying = isPlaying,
+                    currentSongId = currentSong?.id,
                     onBack = {
                         haptics.play(Haptic.Tap)
                         viewModel.navigateBackToHome()
@@ -180,8 +181,8 @@ fun LibraryScreen(
             LibraryView.PLAYLISTS -> {
                 PlaylistsScreen(
                     uiState = uiState,
-                    isPlaying = playerState.isPlaying,
-                    currentSongId = playerState.currentSong?.id,
+                    isPlaying = isPlaying,
+                    currentSongId = currentSong?.id,
                     isLoggedIn = userAccount.isLoggedIn,
                     spotifyAccount = spotifyAccount,
                     onSyncPlaylists = { viewModel.syncYouTubeData() },

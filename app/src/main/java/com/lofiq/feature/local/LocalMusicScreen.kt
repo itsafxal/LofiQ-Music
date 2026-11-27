@@ -43,6 +43,7 @@ import com.lofiq.core.model.AudioQuality
 import com.lofiq.core.model.Song
 import com.lofiq.playback.engine.PlaybackEngine
 import com.lofiq.ui.components.LocalSongContextMenu
+import com.lofiq.ui.components.glass.*
 import com.lofiq.ui.haptics.Haptic
 import com.lofiq.ui.haptics.rememberHaptics
 import com.lofiq.ui.theme.*
@@ -112,8 +113,8 @@ fun LocalMusicScreen(
         }
     }
 
-    val playerState by playbackEngine.playerState.collectAsState()
-    val currentPlayingId = playerState.currentSong?.id
+    val currentSong by playbackEngine.currentSongFlow.collectAsState()
+    val currentPlayingId = currentSong?.id
 
     val filteredSongs = remember(localSongs, searchQuery) {
         if (searchQuery.isBlank()) localSongs
@@ -295,11 +296,11 @@ fun LocalMusicScreen(
                     }
                 }
             } else {
-                // Search Input
-                OutlinedTextField(
+                // Search Input (Liquid Glass Input)
+                GlassInput(
                     value = searchQuery,
                     onValueChange = { searchQuery = it },
-                    placeholder = { Text("Search local tracks or artists...", color = TextTertiary) },
+                    placeholder = "Search local tracks or artists...",
                     leadingIcon = {
                         Icon(
                             imageVector = Icons.Rounded.Search,
@@ -318,16 +319,7 @@ fun LocalMusicScreen(
                             }
                         }
                     },
-                    singleLine = true,
                     shape = RoundedCornerShape(16.dp),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedContainerColor = SurfaceBlack,
-                        unfocusedContainerColor = SurfaceBlack,
-                        focusedTextColor = AccentWhite,
-                        unfocusedTextColor = AccentWhite,
-                        focusedBorderColor = MaterialTheme.colorScheme.primary,
-                        unfocusedBorderColor = SurfaceElevated
-                    ),
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 20.dp, vertical = 8.dp)

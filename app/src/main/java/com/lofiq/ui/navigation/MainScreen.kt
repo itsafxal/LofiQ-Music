@@ -90,7 +90,6 @@ fun MainScreen(
     val completedImport by (spotifyImportHelper?.lastCompletedImport ?: kotlinx.coroutines.flow.MutableStateFlow(null)).collectAsState()
     val currentSong by playbackEngine.currentSongFlow.collectAsState()
     val isPlaying by playbackEngine.isPlayingFlow.collectAsState()
-    val playerState by playbackEngine.playerState.collectAsState()
     val userAccount by profileViewModel.authRepository.userAccount.collectAsStateWithLifecycle(initialValue = UserAccount.GUEST)
     val settingsState by settingsViewModel.uiState.collectAsStateWithLifecycle()
     var isFullPlayerVisible by remember { mutableStateOf(false) }
@@ -193,12 +192,8 @@ fun MainScreen(
         isFullPlayerVisible = false
     }
 
-    LaunchedEffect(playerState.isReady, playerState.activeAudioSessionId) {
-        val sessionId = if (playerState.activeAudioSessionId != 0) {
-            playerState.activeAudioSessionId
-        } else {
-            playbackEngine.activePlayer.audioSessionId
-        }
+    LaunchedEffect(currentSong?.id) {
+        val sessionId = playbackEngine.activePlayer.audioSessionId
         if (sessionId != 0) {
             effectsController.attachSession(sessionId)
         }
@@ -299,7 +294,7 @@ fun MainScreen(
                         navController.navigate(NavScreen.SEARCH.route)
                     },
                     onNavigateToSettings = {
-                        navController.navigate(NavScreen.PROFILE.route)
+                        navController.navigate("settings")
                     },
                     onOpenListenTogether = {
                         listenTogetherInitialMode = ListenTogetherMode.JOIN
@@ -313,7 +308,7 @@ fun MainScreen(
                         navController.navigate("local_music")
                     },
                     onNavigateToSettings = {
-                        navController.navigate(NavScreen.PROFILE.route)
+                        navController.navigate("settings")
                     }
                 )
             }
@@ -341,7 +336,7 @@ fun MainScreen(
             composable("explore") {
                 ExploreScreen(
                     onNavigateToSettings = {
-                        navController.navigate(NavScreen.PROFILE.route)
+                        navController.navigate("settings")
                     }
                 )
             }
@@ -445,9 +440,7 @@ fun MainScreen(
                 }
             ) {
                 MiniPlayer(
-                    playerState = playerState,
-                    onPlayPauseClick = { playbackEngine.togglePlayPause() },
-                    onNextClick = { playbackEngine.next() },
+                    playbackEngine = playbackEngine,
                     onClick = { isFullPlayerVisible = true },
                     onDismiss = {
                         val isSyncConnected = activeSyncManager.syncState.value is com.lofiq.feature.sync.ListenTogetherState.Connected

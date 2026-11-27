@@ -6,6 +6,7 @@ import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -21,6 +22,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
@@ -122,6 +124,123 @@ fun SettingsScreen(
                     )
                 )
             }
+
+            // User Profile Hero Glass Card (BitChord Reference Style)
+            val brandColor = LocalBrandColor.current
+            GlassCard(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 6.dp),
+                preset = GlassPreset.DARK,
+                shape = RoundedCornerShape(22.dp),
+                padding = PaddingValues(16.dp),
+                onClick = {
+                    haptics.play(Haptic.Tap)
+                    if (userAccount.isLoggedIn) {
+                        showSignOutConfirm = true
+                    } else {
+                        showLoginDialog = true
+                    }
+                }
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(54.dp)
+                            .shadow(
+                                elevation = 10.dp,
+                                shape = CircleShape,
+                                spotColor = brandColor.copy(alpha = 0.45f)
+                            )
+                            .border(
+                                width = 1.8.dp,
+                                brush = Brush.sweepGradient(
+                                    listOf(
+                                        Color.White.copy(alpha = 0.85f),
+                                        brandColor.copy(alpha = 0.80f),
+                                        Color.White.copy(alpha = 0.30f),
+                                        brandColor.copy(alpha = 0.90f),
+                                        Color.White.copy(alpha = 0.85f)
+                                    )
+                                ),
+                                shape = CircleShape
+                            )
+                            .clip(CircleShape)
+                            .background(Color(0xFF1B1B26)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (!userAccount.avatarUrl.isNullOrEmpty()) {
+                            AsyncImage(
+                                model = userAccount.avatarUrl,
+                                contentDescription = "Profile Avatar",
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize().clip(CircleShape)
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.Person,
+                                contentDescription = "Profile",
+                                tint = AccentWhite.copy(alpha = 0.85f),
+                                modifier = Modifier.size(28.dp)
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.width(16.dp))
+
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = if (userAccount.isLoggedIn && userAccount.name.isNotBlank()) userAccount.name else "LofiQ Listener",
+                            style = MaterialTheme.typography.titleMedium.copy(
+                                fontWeight = FontWeight.Bold,
+                                color = AccentWhite,
+                                fontSize = 16.sp,
+                                letterSpacing = (-0.3).sp
+                            ),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = if (userAccount.isLoggedIn) {
+                                userAccount.email ?: "Account Connected"
+                            } else {
+                                "Tap to sign in with Google or manage profile"
+                            },
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                color = TextSecondary,
+                                fontSize = 12.sp
+                            ),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.width(8.dp))
+
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (userAccount.isLoggedIn) Color.White.copy(alpha = 0.08f) else brandColor.copy(alpha = 0.20f),
+                        border = BorderStroke(
+                            1.dp,
+                            if (userAccount.isLoggedIn) Color.White.copy(alpha = 0.18f) else brandColor.copy(alpha = 0.50f)
+                        )
+                    ) {
+                        Text(
+                            text = if (userAccount.isLoggedIn) "Account" else "Sign In",
+                            color = if (userAccount.isLoggedIn) AccentWhite else brandColor,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
 
             // Accounts & Integrations Section
             SettingsSectionHeader(title = "ACCOUNTS & INTEGRATIONS")

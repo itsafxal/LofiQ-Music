@@ -6,6 +6,7 @@ import com.lofiq.core.database.dao.MetadataCacheDao
 import com.lofiq.core.database.entities.CachedMetadataEntity
 import com.lofiq.core.model.Song
 import com.lofiq.data.model.ArtistCardData
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -27,6 +28,8 @@ class HomeFeedCacheManager @Inject constructor(
     private val inMemoryArtists = Collections.synchronizedList(mutableListOf<ArtistCardData>())
     @Volatile private var isLoadedFromDisk = false
     private val loadMutex = Mutex()
+    private val _isFeedDataReadyFlow = kotlinx.coroutines.flow.MutableStateFlow(false)
+    val isFeedDataReadyFlow: kotlinx.coroutines.flow.StateFlow<Boolean> = _isFeedDataReadyFlow.asStateFlow()
 
     companion object {
         private const val PREFIX_SHELF = "home_feed_shelf_v2_"
@@ -153,6 +156,7 @@ class HomeFeedCacheManager @Inject constructor(
             }
 
             isLoadedFromDisk = true
+            _isFeedDataReadyFlow.value = inMemoryShelves.isNotEmpty()
             if (loadedShelves.isNotEmpty()) {
                 diagnosticsTracker?.recordCacheHit()
             } else {
@@ -169,6 +173,7 @@ class HomeFeedCacheManager @Inject constructor(
     suspend fun saveShelvesBatch(shelves: Map<String, List<Song>>) = withContext(dispatchers.io) {
         if (shelves.isEmpty()) return@withContext
         inMemoryShelves.putAll(shelves)
+        _isFeedDataReadyFlow.value = inMemoryShelves.isNotEmpty()
         val entities = shelves.mapNotNull { (key, songs) ->
             if (songs.isEmpty()) return@mapNotNull null
             try {
@@ -195,6 +200,7 @@ class HomeFeedCacheManager @Inject constructor(
     suspend fun saveShelf(key: String, songs: List<Song>) = withContext(dispatchers.io) {
         if (songs.isEmpty()) return@withContext
         inMemoryShelves[key] = songs
+        _isFeedDataReadyFlow.value = inMemoryShelves.isNotEmpty()
         try {
             val jsonContent = json.encodeToString(songs)
             metadataCacheDao.put(

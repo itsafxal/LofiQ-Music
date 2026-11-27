@@ -167,42 +167,13 @@ fun AmbientAppAtmosphere(
             .fillMaxSize()
             .background(BackgroundBlack)
     ) {
-        // LAYER 1: Full-Screen Enlarged & Blurred Exact Artwork Atmosphere (Bypassed in Performance Mode to save GPU fillrate on 2GB-4GB RAM)
-        val isPerformanceMode = LocalPerformanceModeEnabled.current
-        if (!isPerformanceMode && artUrl.isNotBlank()) {
-            Crossfade(
-                targetState = artUrl,
-                animationSpec = tween(
-                    durationMillis = 650,
-                    easing = CubicBezierEasing(0.65f, 0f, 0.35f, 1f)
-                ),
-                label = "AmbientBackdropArtworkCrossfade"
-            ) { targetUrl ->
-                if (targetUrl.isNotBlank()) {
-                    AsyncImage(
-                        model = ImageRequest.Builder(LocalContext.current)
-                            .data(targetUrl)
-                            .crossfade(true)
-                            .build(),
-                        contentDescription = null,
-                        contentScale = ContentScale.Crop,
-                        alignment = Alignment.Center,
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .graphicsLayer {
-                                scaleX = 1.35f
-                                scaleY = 1.35f
-                                alpha = 0.38f
-                            }
-                            .blur(radius = 42.dp)
-                    )
-                }
-            }
-        }
-
-        // LAYER 2: Exact Artwork Color Canvas Gradient & Multi-Stop Radial Blooms
+        // LAYER 1: Exact Artwork Color Canvas Gradient & Multi-Stop Radial Blooms (0ms GPU shader overhead, 120Hz/144Hz native)
         if (currentSong != null && currentPalette != null) {
-            Canvas(modifier = Modifier.fillMaxSize()) {
+            Canvas(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer()
+            ) {
                 // Full vertical gradient spanning 100% top to bottom edge with rich theme color
                 drawRect(
                     brush = Brush.verticalGradient(

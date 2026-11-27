@@ -154,21 +154,6 @@ fun HomeScreen(
         return
     }
 
-    // Detect endless scrolling when approaching bottom of list
-    val shouldLoadMore by remember {
-        derivedStateOf {
-            val totalItems = listState.layoutInfo.totalItemsCount
-            val lastVisibleItem = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-            totalItems > 0 && lastVisibleItem >= totalItems - 2
-        }
-    }
-
-    LaunchedEffect(shouldLoadMore) {
-        if (shouldLoadMore) {
-            viewModel.loadMoreShelves()
-        }
-    }
-
     val pullToRefreshState = rememberPullToRefreshState()
 
     PullToRefreshBox(
@@ -461,41 +446,44 @@ fun HomeScreen(
                 items = uiState.shelves,
                 key = { _, shelf -> shelf.id }
             ) { _, shelf ->
+                val onShelfSongClick = remember(shelf) {
+                    { song: Song ->
+                        haptics.play(Haptic.Tap)
+                        viewModel.playSong(song, shelf.songs)
+                    }
+                }
+                val onShelfSelect = remember(shelf) {
+                    {
+                        haptics.play(Haptic.Tap)
+                        selectedShelfForDetail = shelf
+                    }
+                }
                 when (shelf.layout) {
                     ShelfLayout.CAROUSEL -> {
                         HomeCarouselShelf(
                             shelf = shelf,
                             currentSong = currentSong,
                             isPlaying = isPlaying,
-                            onSongClick = { song ->
-                                haptics.play(Haptic.Tap)
-                                viewModel.playSong(song, shelf.songs)
-                            },
-                            onShelfClick = {
-                                haptics.play(Haptic.Tap)
-                                selectedShelfForDetail = shelf
-                            }
+                            onSongClick = onShelfSongClick,
+                            onShelfClick = onShelfSelect
                         )
                     }
                     ShelfLayout.COMPACT_GRID -> {
-                        HomeCompactGridShelf(
-                            shelf = shelf,
-                            currentSong = currentSong,
-                            isPlaying = isPlaying,
-                            onSongClick = { song ->
-                                haptics.play(Haptic.Tap)
-                                viewModel.playSong(song, shelf.songs)
-                            },
-                            onShelfClick = {
-                                haptics.play(Haptic.Tap)
-                                selectedShelfForDetail = shelf
-                            },
-                            onPlayAll = if (shelf.songs.isNotEmpty()) {
+                        val onPlayAllShelf = remember(shelf) {
+                            if (shelf.songs.isNotEmpty()) {
                                 {
                                     haptics.play(Haptic.Tap)
                                     viewModel.playSong(shelf.songs.first(), shelf.songs)
                                 }
                             } else null
+                        }
+                        HomeCompactGridShelf(
+                            shelf = shelf,
+                            currentSong = currentSong,
+                            isPlaying = isPlaying,
+                            onSongClick = onShelfSongClick,
+                            onShelfClick = onShelfSelect,
+                            onPlayAll = onPlayAllShelf
                         )
                     }
                     ShelfLayout.ARTIST_CIRCLE -> {
@@ -513,22 +501,24 @@ fun HomeScreen(
                             shelf = shelf,
                             currentSong = currentSong,
                             isPlaying = isPlaying,
-                            onSongClick = { song ->
-                                haptics.play(Haptic.Tap)
-                                viewModel.playSong(song, shelf.songs)
-                            },
-                            onShelfClick = {
-                                haptics.play(Haptic.Tap)
-                                selectedShelfForDetail = shelf
-                            }
+                            onSongClick = onShelfSongClick,
+                            onShelfClick = onShelfSelect
                         )
                     }
                 }
             }
 
-            // Bottom Pagination Loading Indicator
+            // Bottom Pagination Trigger & Loading Indicator
+            if (!uiState.isInitialLoading && uiState.shelves.size >= 4) {
+                item(key = "pagination_trigger") {
+                    LaunchedEffect(Unit) {
+                        viewModel.loadMoreShelves()
+                    }
+                }
+            }
+
             if (uiState.isLoadingMore) {
-                item {
+                item(key = "pagination_loading") {
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -803,17 +793,21 @@ private fun HomeCarouselShelf(
                 key = { index, song -> "${shelf.id}_${index}_${song.id}" }
             ) { _, song ->
                 val isCurrent = currentSong?.id == song.id
+                val onCardClick = remember(song) { { onSongClick(song) } }
+                val onCardLongClick = remember(song) {
+                    {
+                        haptics.play(Haptic.Select)
+                        contextMenuTrigger(song)
+                    }
+                }
                 AlbumCard(
                     title = song.title,
                     subtitle = song.artist,
                     artworkUrl = song.highResArtworkUrl.ifEmpty { song.artworkUrl },
                     isPlaying = isPlaying && isCurrent,
                     isCurrent = isCurrent,
-                    onClick = { onSongClick(song) },
-                    onLongClick = {
-                        haptics.play(Haptic.Select)
-                        contextMenuTrigger(song)
-                    }
+                    onClick = onCardClick,
+                    onLongClick = onCardLongClick
                 )
             }
         }
@@ -871,6 +865,13 @@ private fun HomeCompactGridShelf(
                     chunk.forEachIndexed { itemIndex, song ->
                         val isCurrent = currentSong?.id == song.id
                         val rank = if (isQuickPicks) null else (colIndex * chunkSize + itemIndex + 1)
+                        val onSongItemClick = remember(song) { { onSongClick(song) } }
+                        val onSongItemLongClick = remember(song) {
+                            {
+                                haptics.play(Haptic.Select)
+                                contextMenuTrigger(song)
+                            }
+                        }
                         CompactSongRowCard(
                             title = song.title,
                             subtitle = song.artist,
@@ -878,11 +879,8 @@ private fun HomeCompactGridShelf(
                             isPlaying = isPlaying && isCurrent,
                             isCurrent = isCurrent,
                             rank = rank,
-                            onClick = { onSongClick(song) },
-                            onLongClick = {
-                                haptics.play(Haptic.Select)
-                                contextMenuTrigger(song)
-                            }
+                            onClick = onSongItemClick,
+                            onLongClick = onSongItemLongClick
                         )
                     }
                 }
@@ -917,11 +915,12 @@ private fun HomeArtistShelf(
                 items = shelf.artists,
                 key = { _, artist -> "${shelf.id}_${artist.id}" }
             ) { _, artist ->
+                val onArtistItemClick = remember(artist) { { onArtistClick(artist) } }
                 ArtistCard(
                     name = artist.name,
                     subtitle = artist.subtitle,
                     artworkUrl = artist.artworkUrl,
-                    onClick = { onArtistClick(artist) }
+                    onClick = onArtistItemClick
                 )
             }
         }
@@ -960,17 +959,21 @@ private fun HomeFeaturedLargeShelf(
                 key = { index, song -> "${shelf.id}_large_${index}_${song.id}" }
             ) { _, song ->
                 val isCurrent = currentSong?.id == song.id
+                val onSongItemClick = remember(song) { { onSongClick(song) } }
+                val onSongItemLongClick = remember(song) {
+                    {
+                        haptics.play(Haptic.Select)
+                        contextMenuTrigger(song)
+                    }
+                }
                 FeaturedLargeAlbumCard(
                     title = song.title,
                     subtitle = if (song.album.isNotBlank()) song.album else "Single • ${song.artist}",
                     artworkUrl = song.highResArtworkUrl.ifEmpty { song.artworkUrl },
                     isPlaying = isPlaying && isCurrent,
                     isCurrent = isCurrent,
-                    onClick = { onSongClick(song) },
-                    onLongClick = {
-                        haptics.play(Haptic.Select)
-                        contextMenuTrigger(song)
-                    }
+                    onClick = onSongItemClick,
+                    onLongClick = onSongItemLongClick
                 )
             }
         }

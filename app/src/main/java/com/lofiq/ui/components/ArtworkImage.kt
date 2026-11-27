@@ -13,7 +13,10 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -44,10 +47,25 @@ fun ArtworkImage(
 ) {
     val mod = if (size != null) modifier.size(size) else modifier
     val context = LocalContext.current
+    val density = androidx.compose.ui.platform.LocalDensity.current
 
     // Build reliable high-res artwork URL via ArtworkUtils
     val resolvedUrl = remember(artworkUrl) {
         com.lofiq.core.common.ArtworkUtils.getHighResArtworkUrl(artworkUrl)
+    }
+
+    val targetPx = remember(size, density) {
+        if (size != null) with(density) { size.roundToPx() } else 280
+    }
+
+    val imageRequest = remember(resolvedUrl, targetPx, context) {
+        ImageRequest.Builder(context)
+            .data(resolvedUrl)
+            .size(targetPx, targetPx)
+            .precision(coil.size.Precision.INEXACT)
+            .allowHardware(true)
+            .crossfade(false)
+            .build()
     }
 
     Box(
@@ -57,17 +75,8 @@ fun ArtworkImage(
         contentAlignment = Alignment.Center
     ) {
         if (resolvedUrl.isNotBlank()) {
-            // Modern liquid shimmer placeholder while loading
-            LiquidShimmerBox(
-                modifier = Modifier.matchParentSize(),
-                shape = shape
-            )
-
             AsyncImage(
-                model = ImageRequest.Builder(context)
-                    .data(resolvedUrl)
-                    .crossfade(200)
-                    .build(),
+                model = imageRequest,
                 contentDescription = contentDescription,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.matchParentSize()
@@ -130,10 +139,15 @@ fun ArtistAvatar(
         }
 
         if (artworkUrl.isNotBlank()) {
+            val density = androidx.compose.ui.platform.LocalDensity.current
+            val targetPx = remember(size, density) { with(density) { size.roundToPx() } }
             AsyncImage(
                 model = ImageRequest.Builder(context)
                     .data(artworkUrl)
-                    .crossfade(250)
+                    .size(targetPx, targetPx)
+                    .precision(coil.size.Precision.INEXACT)
+                    .allowHardware(true)
+                    .crossfade(false)
                     .error(com.lofiq.R.drawable.app_logo)
                     .fallback(com.lofiq.R.drawable.app_logo)
                     .build(),

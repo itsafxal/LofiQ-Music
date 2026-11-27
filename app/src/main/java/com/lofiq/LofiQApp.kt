@@ -134,17 +134,18 @@ class LofiQApp : Application(), ImageLoaderFactory {
             }
             .memoryCache {
                 MemoryCache.Builder(this)
-                    .maxSizePercent(if (isLowRam) 0.15 else 0.25)
+                    .maxSizePercent(if (isLowRam) 0.15 else 0.30)
                     .build()
             }
             .diskCache {
                 DiskCache.Builder()
                     .directory(cacheDir.resolve("image_cache"))
-                    .maxSizeBytes((if (isLowRam) 50L else 250L) * 1024 * 1024)
+                    .maxSizeBytes((if (isLowRam) 50L else 350L) * 1024 * 1024)
                     .build()
             }
+            .allowHardware(true)
             .allowRgb565(isLowRam)
-            .crossfade(!isLowRam)
+            .crossfade(false)
             .build()
     }
 }

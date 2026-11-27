@@ -7,11 +7,13 @@ import android.view.View
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.core.content.ContextCompat
 import androidx.media3.common.util.UnstableApi
 import com.lofiq.playback.engine.PlaybackEngine
 import com.lofiq.playback.service.LofiQMediaSessionService
 import com.lofiq.ui.navigation.MainScreen
+import com.lofiq.ui.performance.enforceHighRefreshRate
 import com.lofiq.ui.performance.resolvePerformanceRefreshRate
 import com.lofiq.ui.performance.supportedPerformanceRefreshRates
 import com.lofiq.ui.theme.LofiQTheme
@@ -20,6 +22,7 @@ import dagger.hilt.android.AndroidEntryPoint
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -98,37 +101,52 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        // Apply peak display refresh rate for fluid 90Hz / 120Hz animations safely
-        runCatching {
-            val display = window.decorView.display
-            val maxRefreshRate = display?.supportedPerformanceRefreshRates()?.maxOrNull() ?: 60
-            applyPerformanceMode(enabled = true, refreshRate = maxRefreshRate, composeView = window.decorView)
-        }
+        // Enforce peak display refresh rate (90Hz / 120Hz / 144Hz) with stable frame pacing
+        window.enforceHighRefreshRate(this)
 
         setContent {
             LofiQTheme {
-                MainScreen(
-                    playbackEngine = playbackEngine,
-                    sleepTimerManager = sleepTimerManager,
-                    downloadManager = downloadManager,
-                    libraryRepository = libraryRepository,
-                    musicRepository = musicRepository,
-                    syncManager = listenTogetherManager,
-                    appUpdateManager = appUpdateManager,
-                    spotifyImportHelper = spotifyImportHelper,
-                    pendingUpdatePrompt = pendingUpdatePrompt,
-                    autoStartDownload = autoStartDownload,
-                    onClearUpdateIntent = {
-                        pendingUpdatePrompt = false
-                        autoStartDownload = false
+                val isDataReady by homeFeedCacheManager.isFeedDataReadyFlow.collectAsStateWithLifecycle(initialValue = false)
+                var showSplash by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(true) }
+                androidx.compose.foundation.layout.Box(modifier = androidx.compose.ui.Modifier.fillMaxSize()) {
+                    MainScreen(
+                        playbackEngine = playbackEngine,
+                        sleepTimerManager = sleepTimerManager,
+                        downloadManager = downloadManager,
+                        libraryRepository = libraryRepository,
+                        musicRepository = musicRepository,
+                        syncManager = listenTogetherManager,
+                        appUpdateManager = appUpdateManager,
+                        spotifyImportHelper = spotifyImportHelper,
+                        pendingUpdatePrompt = pendingUpdatePrompt,
+                        autoStartDownload = autoStartDownload,
+                        onClearUpdateIntent = {
+                            pendingUpdatePrompt = false
+                            autoStartDownload = false
+                        }
+                    )
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = showSplash,
+                        exit = androidx.compose.animation.fadeOut(androidx.compose.animation.core.tween(350))
+                    ) {
+                        com.lofiq.ui.components.splash.LofiQAnimatedSplashScreen(
+                            onSplashFinished = { showSplash = false },
+                            isDataReady = isDataReady
+                        )
                     }
-                )
+                }
             }
         }
     }
 
     override fun onResume() {
         super.onResume()
+        window.enforceHighRefreshRate(this)
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        window.enforceHighRefreshRate(this)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -189,26 +207,5 @@ class MainActivity : ComponentActivity() {
         super.onDestroy()
     }
 
-    private fun applyPerformanceMode(enabled: Boolean, refreshRate: Int, composeView: View) {
-        runCatching {
-            val display = composeView.display
-            val supportedRefreshRate = display?.resolvePerformanceRefreshRate(refreshRate) ?: refreshRate
-            window.attributes = window.attributes.apply {
-                preferredRefreshRate = if (enabled) supportedRefreshRate.toFloat() else 0f
-            }
-            if (Build.VERSION.SDK_INT >= 35) {
-                Api35PerformanceHelper.applyFrameRate(window, composeView, enabled, supportedRefreshRate.toFloat())
-            }
-        }
-    }
 
-    @androidx.annotation.RequiresApi(35)
-    private object Api35PerformanceHelper {
-        fun applyFrameRate(window: android.view.Window, composeView: View, enabled: Boolean, rate: Float) {
-            runCatching {
-                window.setFrameRatePowerSavingsBalanced(!enabled)
-                composeView.requestedFrameRate = if (enabled) rate else View.REQUESTED_FRAME_RATE_CATEGORY_DEFAULT
-            }
-        }
-    }
 }

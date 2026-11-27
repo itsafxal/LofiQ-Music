@@ -161,7 +161,8 @@ fun ExploreScreen(
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val userAccount by viewModel.userAccount.collectAsStateWithLifecycle()
     val isAuthenticating by viewModel.isAuthenticating.collectAsStateWithLifecycle()
-    val playerState by viewModel.playbackEngine.playerState.collectAsStateWithLifecycle()
+    val currentSong by viewModel.playbackEngine.currentSongFlow.collectAsStateWithLifecycle()
+    val isPlaying by viewModel.playbackEngine.isPlayingFlow.collectAsStateWithLifecycle()
 
     var showAccountDialog by remember { mutableStateOf(false) }
     var showLoginDialog by remember { mutableStateOf(false) }
@@ -314,10 +315,10 @@ fun ExploreScreen(
                     }
                 } else {
                     itemsIndexed(uiState.moodSongs, key = { index, song -> "mood_${mood.id}_${index}_${song.id}" }) { _, song ->
-                        val isCurrent = playerState.currentSong?.id == song.id
+                        val isCurrent = currentSong?.id == song.id
                         SongRow(
                             song = song,
-                            isPlaying = playerState.isPlaying,
+                            isPlaying = isPlaying,
                             isCurrent = isCurrent,
                             onClick = {
                                 haptics.play(Haptic.Tap)
