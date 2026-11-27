@@ -72,7 +72,7 @@ Removing a file or secret in a new commit does **NOT** remove it from prior Git 
 git filter-repo --invert-paths --path app/google-services.json --path local.properties
 
 # Purge specific text secrets from all commit history:
-git filter-repo --replace-text <(echo "4a9f5581a9cdf20e699f540ba52a07a9==>REDACTED")
-git filter-repo --replace-text <(echo "86ebfe38221fa0c2d3cf3832d2077e68==>REDACTED")
+git filter-repo --replace-text <(echo "REDACTED_API_KEY==>REDACTED")
+git filter-repo --replace-text <(echo "REDACTED_API_SECRET==>REDACTED")
 ```
 

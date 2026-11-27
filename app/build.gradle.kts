@@ -232,8 +232,9 @@ dependencies {
 // Strict Release Signing Enforcement: Fail build if a release artifact is requested without a valid production keystore
 gradle.taskGraph.whenReady {
     val isReleaseBuild = allTasks.any { task ->
-        task.name.contains("Release", ignoreCase = true) &&
-        (task.name.startsWith("assemble") || task.name.startsWith("bundle") || task.name.startsWith("package"))
+        task.name.equals("assembleRelease", ignoreCase = true) ||
+        task.name.equals("bundleRelease", ignoreCase = true) ||
+        (task.name.startsWith("package") && task.name.endsWith("Release", ignoreCase = true) && !task.name.contains("UnitTest", ignoreCase = true))
     }
     if (isReleaseBuild) {
         val releaseConfig = android.signingConfigs.findByName("release")

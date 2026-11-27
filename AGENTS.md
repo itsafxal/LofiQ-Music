@@ -62,3 +62,74 @@
      2. Verify cryptographic signatures (V1, V2, V3) and version code progression.
      3. Formally present the completed release readiness report to the USER and wait for explicit user approval before executing `git push` or creating release tags.
    - **Strict Development / Production Separation**: Development activities must never destabilize or trigger notifications on the production OTA update channel. Update notifications must only be served when a verified, approved, and fully tested stable build is live.
+
+---
+
+## Permanent Production Release, Canonical APK Distribution & OTA Update Protocol
+
+This protocol is a permanent operational standard for LofiQ Music across all future releases and AI agent sessions. Every authorized release must strictly adhere to this end-to-end architecture.
+
+### 1. Canonical Release Artifact Locations
+- **Permanent Canonical APK Path**: `web/downloads/LofiQ.apk`
+  - GitHub is the authoritative source repository and release artifact origin.
+  - Every authorized release replaces the binary at this exact path with the newly compiled, verified production APK.
+  - Version-specific historical artifacts are maintained in GitHub Releases (`LofiQ-vX.Y.Z.apk`), never accumulated as loose files in `web/downloads/`.
+- **Authoritative Release Manifest**: `web/version.json`
+- **Release Checksums**: `web/downloads/SHA256SUMS.txt`
+
+### 2. Dual-Distribution Hosting Architecture
+- **Primary Public Distribution**: `https://lofiq-web.vercel.app`
+  - Manifest: `https://lofiq-web.vercel.app/version.json`
+  - Canonical APK: `https://lofiq-web.vercel.app/downloads/LofiQ.apk`
+- **Secondary Operational Backup**: `https://mybackuplofiq.netlify.app`
+  - Manifest: `https://mybackuplofiq.netlify.app/version.json`
+  - Canonical APK: `https://mybackuplofiq.netlify.app/downloads/LofiQ.apk`
+- Both distribution endpoints and in-app OTA updaters must serve 100% byte-identical, cryptographically verified APK binaries.
+
+### 3. Strict Production Signing & Identity Invariants
+- **Application ID**: `com.sargamify.app` (Immutable).
+- **Production Keystore Secrets**:
+  - `RELEASE_KEYSTORE_BASE64`
+  - `RELEASE_KEYSTORE_PASSWORD`
+  - `RELEASE_KEY_ALIAS`
+  - `RELEASE_KEY_PASSWORD`
+- **Expected Production Certificate SHA-256**:
+  `62:31:BD:27:2C:05:44:6D:27:3E:B0:41:A2:0D:46:CB:A0:E9:08:84:8C:9B:BA:B3:4F:3C:15:42:CE:DC:0A:11`
+- **Signature Schemes**: APK Signature Schemes V1 (JAR), V2 (APK v2), and V3 (APK v3) must all evaluate to `true`.
+- **Zero-Tolerance Ephemeral Fallback**:
+  - Temporary, dynamically generated, debug, or benchmark keystores (`CN=Android Debug`) are strictly prohibited in production release pipelines.
+  - If authentic production signing credentials are missing or invalid, the pipeline must fail closed immediately.
+  - Development and benchmark builds (`LofiQ-*-benchmark.apk`) must never be distributed via production OTA channels.
+
+### 4. Single Source of Truth & Zero-Divergence Coupling
+- The following release metadata must agree 100% across all files and manifests:
+  - Gradle `versionCode` (`app/build.gradle.kts`)
+  - Gradle `versionName` (`app/build.gradle.kts`)
+  - Internal APK `versionCode` (verified via `aapt dump badging`)
+  - Internal APK `versionName` (verified via `aapt dump badging`)
+  - `version.json` top-level `versionCode` and `versionName`
+  - `version.json` nested `android.versionCode` and `android.versionName`
+  - `version.json` cryptographic `checksum` (SHA-256 of `web/downloads/LofiQ.apk`)
+  - `SHA256SUMS.txt` entry for `*LofiQ.apk`
+  - Release tag (e.g. `v1.2.1`)
+- **Monotonic Progression**: `versionCode` must increase monotonically for every public release.
+- **Atomic Manifest Coupling**: `version.json` must never be updated on `main` ahead of the compiled APK binary.
+
+### 5. Automated Closed-Loop CI/CD Pipeline
+- Production releases are orchestrated through `.github/workflows/android-release.yml` with dependent dual-website deployment via `.github/workflows/deploy-dual-web.yml`:
+  1. Trigger: Tag push (`v*.*.*`) or manual `workflow_dispatch`.
+  2. Compile: Execute `./gradlew testReleaseUnitTest` and `./gradlew assembleRelease`.
+  3. Verify: Check V1/V2/V3 signatures and certificate fingerprint with `apksigner`.
+  4. Replace: Copy compiled APK to `web/downloads/LofiQ.apk`, update `web/version.json` and `SHA256SUMS.txt`.
+  5. Validate: Run `scripts/validate_release_artifacts.mjs`.
+  6. Publish: Create GitHub Release with versioned artifacts and push release commit to `main`.
+  7. Deploy: Orchestrate dual deployment to Vercel and Netlify (`deploy-dual-web.yml`).
+  8. Health Check: Execute `scripts/verify_dual_deployments.mjs` to confirm both live endpoints serve the new binary.
+
+### 6. Cache Invalidation & Revalidation Rules
+- Canonical APKs at `/downloads/LofiQ.apk` must use `Cache-Control: public, max-age=0, must-revalidate`.
+- Release manifests at `/version.json` must use `Cache-Control: no-cache, no-store, must-revalidate` and `Pragma: no-cache`.
+- OTA updates use cache-busting timestamps (`_nocache=...`) to ensure clients fetch fresh metadata.
+
+### 7. Release Execution Checklist
+Before every release, AI agents and release engineers must execute and check off all items in `docs/PRODUCTION_RELEASE_CHECKLIST.md`.
