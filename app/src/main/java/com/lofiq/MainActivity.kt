@@ -1,4 +1,4 @@
-package com.lofiq
+ package com.lofiq
 
 import android.content.Intent
 import android.os.Build
@@ -22,7 +22,6 @@ import dagger.hilt.android.AndroidEntryPoint
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -62,6 +61,21 @@ class MainActivity : ComponentActivity() {
     @Inject
     lateinit var appIconManager: com.lofiq.core.common.AppIconManager
 
+    @Inject
+    lateinit var networkQualityMonitor: com.lofiq.core.common.NetworkQualityMonitor
+
+    @Inject
+    lateinit var secureCredentialStore: com.lofiq.core.security.SecureCredentialStore
+
+    @Inject
+    lateinit var databaseHealthTracker: com.lofiq.core.database.safety.DatabaseHealthTracker
+
+    @Inject
+    lateinit var databaseRecoveryManager: com.lofiq.core.database.safety.DatabaseRecoveryManager
+
+    @Inject
+    lateinit var audioPipelineMonitor: com.lofiq.playback.engine.AudioPipelineMonitor
+
     private var pendingUpdatePrompt by mutableStateOf(false)
     private var autoStartDownload by mutableStateOf(false)
 
@@ -77,24 +91,26 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            if (ContextCompat.checkSelfPermission(this, android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
-                notificationPermissionLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
-            }
-        }
-
         handleUpdateIntent(intent)
 
-        // Pre-warm caches, ensure launcher alias validity, schedule background update checks, and silent auth
+        // Pre-warm caches, migrate legacy credentials, ensure launcher alias validity, schedule updates, and silent auth
         lifecycleScope.launch(Dispatchers.IO) {
+            runCatching {
+                com.lofiq.core.fcm.LofiQFirebaseMessagingService.migrateLegacyFcmToken(
+                    applicationContext,
+                    secureCredentialStore
+                )
+            }
             runCatching { appIconManager.ensureValidLauncherAlias() }
             runCatching { homeFeedCacheManager.loadFromDisk() }
             runCatching { downloadManager.ensureLofiQDirectoryExists() }
-            runCatching { appUpdateManager.schedulePeriodicUpdateCheck(applicationContext) }
             runCatching {
                 val authResult = listenTogetherManager.ensureFirebaseAuth()
                 if (authResult.isSuccess) {
-                    LofiQLogger.i(LofiQLogger.Category.APP, "Startup silent Firebase auth verified: UID ${authResult.getOrNull()}")
+                    LofiQLogger.i(
+                        LofiQLogger.Category.APP,
+                        "Startup silent Firebase auth verified"
+                    )
                 } else {
                     LofiQLogger.w(LofiQLogger.Category.APP, "Startup silent Firebase auth deferred: ${authResult.exceptionOrNull()?.message}")
                 }
@@ -106,33 +122,35 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             LofiQTheme {
-                val isDataReady by homeFeedCacheManager.isFeedDataReadyFlow.collectAsStateWithLifecycle(initialValue = false)
-                var showSplash by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(true) }
-                androidx.compose.foundation.layout.Box(modifier = androidx.compose.ui.Modifier.fillMaxSize()) {
-                    MainScreen(
-                        playbackEngine = playbackEngine,
-                        sleepTimerManager = sleepTimerManager,
-                        downloadManager = downloadManager,
-                        libraryRepository = libraryRepository,
-                        musicRepository = musicRepository,
-                        syncManager = listenTogetherManager,
-                        appUpdateManager = appUpdateManager,
-                        spotifyImportHelper = spotifyImportHelper,
-                        pendingUpdatePrompt = pendingUpdatePrompt,
-                        autoStartDownload = autoStartDownload,
-                        onClearUpdateIntent = {
-                            pendingUpdatePrompt = false
-                            autoStartDownload = false
+                MainScreen(
+                    playbackEngine = playbackEngine,
+                    sleepTimerManager = sleepTimerManager,
+                    downloadManager = downloadManager,
+                    libraryRepository = libraryRepository,
+                    musicRepository = musicRepository,
+                    syncManager = listenTogetherManager,
+                    appUpdateManager = appUpdateManager,
+                    spotifyImportHelper = spotifyImportHelper,
+                    databaseHealthTracker = databaseHealthTracker,
+                    databaseRecoveryManager = databaseRecoveryManager,
+                    pendingUpdatePrompt = pendingUpdatePrompt,
+                    autoStartDownload = autoStartDownload,
+                    onClearUpdateIntent = {
+                        pendingUpdatePrompt = false
+                        autoStartDownload = false
+                    },
+                    modifier = androidx.compose.ui.Modifier.fillMaxSize()
+                )
+            }
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (ContextCompat.checkSelfPermission(this, android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                window.decorView.post {
+                    runCatching {
+                        if (!isFinishing && !isDestroyed) {
+                            notificationPermissionLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
                         }
-                    )
-                    androidx.compose.animation.AnimatedVisibility(
-                        visible = showSplash,
-                        exit = androidx.compose.animation.fadeOut(androidx.compose.animation.core.tween(350))
-                    ) {
-                        com.lofiq.ui.components.splash.LofiQAnimatedSplashScreen(
-                            onSplashFinished = { showSplash = false },
-                            isDataReady = isDataReady
-                        )
                     }
                 }
             }
@@ -142,6 +160,9 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         window.enforceHighRefreshRate(this)
+        if (::networkQualityMonitor.isInitialized) {
+            networkQualityMonitor.refreshConnectivityState()
+        }
     }
 
     override fun onAttachedToWindow() {

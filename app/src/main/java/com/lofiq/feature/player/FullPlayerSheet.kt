@@ -1,6 +1,7 @@
 package com.lofiq.feature.player
 
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.drawable.BitmapDrawable
 import android.os.Build
@@ -9,11 +10,13 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.animation.*
 import androidx.compose.animation.core.*
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
@@ -27,8 +30,11 @@ import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.BlurredEdgeTreatment
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
@@ -40,7 +46,15 @@ import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -54,8 +68,8 @@ import com.lofiq.core.common.rememberCurrentAudioDevice
 import com.lofiq.core.model.PlaybackRepeatMode
 import com.lofiq.core.model.SeekbarStyle
 import com.lofiq.data.lyrics.model.LyricsSyncType
-import com.lofiq.feature.lyrics.LyricsSheet
-import com.lofiq.feature.queue.QueueSheet
+import com.lofiq.feature.lyrics.SyncedLyricsContent
+import com.lofiq.feature.queue.QueueContent
 import com.lofiq.playback.engine.PlaybackEngine
 import com.lofiq.ui.components.AnimatedWaveformSeekbar
 import com.lofiq.ui.components.seekbar.CustomPlayerSeekbar
@@ -66,6 +80,8 @@ import com.lofiq.ui.haptics.rememberHaptics
 import com.lofiq.ui.theme.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -74,6 +90,10 @@ import kotlin.math.roundToInt
 import androidx.compose.ui.unit.IntOffset
 import com.lofiq.ui.animation.LiquidPlayPauseButton
 import com.lofiq.ui.animation.liquidPressEffect
+import com.lofiq.ui.backdrop.backdrops.LayerBackdrop
+import com.lofiq.ui.backdrop.backdrops.layerBackdrop
+import com.lofiq.ui.backdrop.backdrops.rememberLayerBackdrop
+import com.lofiq.ui.theme.isGlassRenderEffectSupported
 import com.lofiq.ui.theme.isLiquidGlassActive
 import com.lofiq.ui.theme.LocalPerformanceModeEnabled
 
@@ -110,6 +130,7 @@ fun FullPlayerSheet(
     seekbarStyle: com.lofiq.core.model.SeekbarStyle = com.lofiq.ui.theme.LocalSeekbarStyle.current,
     onSeekbarStyleChange: ((com.lofiq.core.model.SeekbarStyle) -> Unit)? = null,
     onOpenEqualizer: (() -> Unit)? = null,
+    onActiveAccentColorChange: ((Color) -> Unit)? = null,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -133,10 +154,12 @@ fun FullPlayerSheet(
     val isLyricsLoading by playbackEngine.isLyricsLoading.collectAsState()
     val emptyTimerStateFlow = remember { MutableStateFlow(com.lofiq.playback.timer.SleepTimerState()) }
     val timerState by (sleepTimerManager?.timerState ?: emptyTimerStateFlow).collectAsState()
-    val emptyDownloadMapFlow = remember { MutableStateFlow<Map<String, com.lofiq.data.download.TrackDownloadInfo>>(emptyMap()) }
-    val downloadMap by (downloadManager?.downloads ?: emptyDownloadMapFlow).collectAsState()
 
-    val (audioDevice, openAudioPicker) = rememberCurrentAudioDevice(playbackEngine.audioRoutingManager)
+    val (audioDevice, openAudioPicker) = rememberCurrentAudioDevice(
+        routingManager = playbackEngine.audioRoutingManager,
+        pipelineSummary = pipelineInfo.outputEntrySummary,
+        onOpenAudioPipeline = { showAudioPipelineDialog = true }
+    )
 
     // Sync active audio output device once on sheet open without continuous polling loop
     LaunchedEffect(Unit) {
@@ -150,14 +173,43 @@ fun FullPlayerSheet(
     }
     val isFavorite by isFavoriteFlow.collectAsState(initial = currentSong.isFavorite)
 
-    val downloadInfo = downloadMap[currentSong.id] ?: com.lofiq.data.download.TrackDownloadInfo(currentSong.id)
+    val songDownloadFlow = remember(currentSong.id, downloadManager) {
+        downloadManager?.downloads
+            ?.map { it[currentSong.id] ?: com.lofiq.data.download.TrackDownloadInfo(currentSong.id) }
+            ?.distinctUntilChanged()
+            ?: kotlinx.coroutines.flow.flowOf(com.lofiq.data.download.TrackDownloadInfo(currentSong.id))
+    }
+    val downloadInfo by songDownloadFlow.collectAsStateWithLifecycle(
+        initialValue = com.lofiq.data.download.TrackDownloadInfo(currentSong.id)
+    )
     val isDownloaded = downloadInfo.state == com.lofiq.data.download.DownloadState.COMPLETED || (downloadManager?.isDownloaded(currentSong) == true)
-    val isDownloading = downloadInfo.state == com.lofiq.data.download.DownloadState.DOWNLOADING
+    val isDownloading = downloadInfo.state == com.lofiq.data.download.DownloadState.DOWNLOADING ||
+        downloadInfo.state == com.lofiq.data.download.DownloadState.RESOLVING ||
+        downloadInfo.state == com.lofiq.data.download.DownloadState.VERIFYING ||
+        downloadInfo.state == com.lofiq.data.download.DownloadState.QUEUED ||
+        downloadInfo.state == com.lofiq.data.download.DownloadState.WAITING_FOR_NETWORK ||
+        downloadInfo.state == com.lofiq.data.download.DownloadState.WAITING_FOR_WIFI
     val downloadProgress = downloadInfo.progress
 
-    var showQueueSheet by remember { mutableStateOf(false) }
-    var showLyricsSheet by remember { mutableStateOf(false) }
+    var savedModeOrdinal by rememberSaveable { mutableIntStateOf(FullPlayerContentMode.NORMAL_PLAYER.ordinal) }
+    var savedExpanded by rememberSaveable { mutableStateOf(false) }
+    val presentation = FullPlayerPresentationState(
+        mode = FullPlayerContentMode.entries.getOrElse(savedModeOrdinal) { FullPlayerContentMode.NORMAL_PLAYER },
+        isExpanded = savedExpanded
+    )
+    val bufferingInteractionReporter = com.lofiq.ui.components.LocalBufferingInteractionReporter.current
+    fun updatePresentation(next: FullPlayerPresentationState) {
+        if (next != presentation) {
+            bufferingInteractionReporter("player_presentation_change")
+        }
+        savedModeOrdinal = next.mode.ordinal
+        savedExpanded = next.isExpanded
+    }
     var showActionsSheet by remember { mutableStateOf(false) }
+    // Non-snapshot coordinate holder avoids recomposing FullPlayerSheet on every vertical swipe-dismiss drag frame
+    val overlayBoundsTracker = remember { PlayerOverlayBoundsTracker() }
+    var dislikedSongIds by remember { mutableStateOf(emptySet<String>()) }
+    val isDisliked = currentSong.id in dislikedSongIds
     var showEqualizerSheet by remember { mutableStateOf(false) }
     var showSleepTimerSheet by remember { mutableStateOf(false) }
     var showAddToPlaylistDialog by remember { mutableStateOf(false) }
@@ -189,12 +241,8 @@ fun FullPlayerSheet(
     BackHandler {
         if (showAudioPipelineDialog) {
             showAudioPipelineDialog = false
-        } else if (showQueueSheet) {
-            showQueueSheet = false
         } else if (showSeekbarStyleSheet) {
             showSeekbarStyleSheet = false
-        } else if (showLyricsSheet) {
-            showLyricsSheet = false
         } else if (showActionsSheet) {
             showActionsSheet = false
         } else if (showEqualizerSheet) {
@@ -207,6 +255,8 @@ fun FullPlayerSheet(
             showAlbumSheet = false
         } else if (showListenTogetherSheet) {
             showListenTogetherSheet = false
+        } else if (presentation.isOverlayContentActive) {
+            updatePresentation(presentation.closeContent())
         } else {
             onDismiss()
         }
@@ -259,31 +309,60 @@ fun FullPlayerSheet(
     val isFullScreenArtwork = LocalFullScreenArtworkEnabled.current
     val isLiquidGlass = isLiquidGlassActive()
     val isPerfMode = LocalPerformanceModeEnabled.current
+    val isReducedMotion = LocalReducedMotionEnabled.current
+    val reduceMotion = isPerfMode || isReducedMotion
     val brandColor = LocalBrandColor.current
     val activeGlowColor = extractedPalette?.vibrant ?: brandColor
+    LaunchedEffect(activeGlowColor) {
+        onActiveAccentColorChange?.invoke(activeGlowColor)
+    }
+    val showArtworkBufferingPulse = com.lofiq.ui.components.rememberDebouncedPlaybackBuffering(playbackEngine)
 
     val animatedSwipeX by animateFloatAsState(
         targetValue = swipeOffsetX,
-        animationSpec = if (isPerfMode) spring(dampingRatio = androidx.compose.animation.core.Spring.DampingRatioNoBouncy, stiffness = androidx.compose.animation.core.Spring.StiffnessHigh)
-        else spring(dampingRatio = androidx.compose.animation.core.Spring.DampingRatioLowBouncy, stiffness = androidx.compose.animation.core.Spring.StiffnessMediumLow),
+        animationSpec = when {
+            isReducedMotion -> androidx.compose.animation.core.snap()
+            isPerfMode -> spring(dampingRatio = androidx.compose.animation.core.Spring.DampingRatioNoBouncy, stiffness = androidx.compose.animation.core.Spring.StiffnessHigh)
+            else -> spring(dampingRatio = androidx.compose.animation.core.Spring.DampingRatioLowBouncy, stiffness = androidx.compose.animation.core.Spring.StiffnessMediumLow)
+        },
         label = "fullPlayerSwipeX"
     )
 
     val animatedDismissY by animateFloatAsState(
         targetValue = dismissDragY,
-        animationSpec = spring(dampingRatio = androidx.compose.animation.core.Spring.DampingRatioNoBouncy, stiffness = androidx.compose.animation.core.Spring.StiffnessMediumLow),
+        animationSpec = if (isReducedMotion) androidx.compose.animation.core.snap()
+        else spring(dampingRatio = androidx.compose.animation.core.Spring.DampingRatioNoBouncy, stiffness = androidx.compose.animation.core.Spring.StiffnessMediumLow),
         label = "fullPlayerDismissY"
     )
 
     val playingAuraScale by animateFloatAsState(
-        targetValue = if (playerState.isPlaying && !isPerfMode) 1.0f else 0.95f,
-        animationSpec = spring(dampingRatio = androidx.compose.animation.core.Spring.DampingRatioLowBouncy, stiffness = androidx.compose.animation.core.Spring.StiffnessMediumLow),
+        targetValue = if (playerState.isPlaying && !reduceMotion) 1.0f else 0.95f,
+        animationSpec = if (isReducedMotion) androidx.compose.animation.core.snap()
+        else spring(dampingRatio = androidx.compose.animation.core.Spring.DampingRatioLowBouncy, stiffness = androidx.compose.animation.core.Spring.StiffnessMediumLow),
         label = "playingAuraScale"
     )
+
+    val actionsOverflowTransition = updateTransition(
+        targetState = showActionsSheet,
+        label = "playerActionsOverflowTransition"
+    )
+    val actionsBlurRadius = rememberPlayerOverflowBlurRadius(actionsOverflowTransition)
+    val hasOverlaySheets = actionsOverflowTransition.currentState ||
+        actionsOverflowTransition.targetState ||
+        showEqualizerSheet ||
+        showSleepTimerSheet ||
+        showAddToPlaylistDialog ||
+        showAlbumSheet ||
+        showListenTogetherSheet ||
+        showSeekbarStyleSheet ||
+        showAudioPipelineDialog
+    val hasModalOverlay = hasOverlaySheets || !presentation.shouldShowLowerControls
+    val allowRootSwipeGestures = !presentation.isOverlayContentActive && !hasOverlaySheets
 
     Box(
         modifier = modifier
             .fillMaxSize()
+            .onGloballyPositioned { overlayBoundsTracker.rootBounds = it.boundsInRoot() }
             .offset { IntOffset(0, animatedDismissY.roundToInt()) }
             .graphicsLayer {
                 val progress = (animatedDismissY / 1000f).coerceIn(0f, 0.12f)
@@ -295,7 +374,8 @@ fun FullPlayerSheet(
                 }
             }
             .background(BackgroundBlack)
-            .pointerInput(currentSong.id) {
+            .pointerInput(currentSong.id, allowRootSwipeGestures) {
+                if (!allowRootSwipeGestures) return@pointerInput
                 detectDragGestures(
                     onDragStart = {
                         swipeOffsetX = 0f
@@ -314,12 +394,12 @@ fun FullPlayerSheet(
                                 playbackEngine.previous()
                             }
                         } else {
-                            // Vertical Swipe -> Dismiss or Open Queue from anywhere on player screen
+                            // Vertical Swipe -> Dismiss or Open Immersive Queue from normal player
                             if (totalDragY > 100f) {
                                 onDismiss()
                             } else if (totalDragY < -45f) {
                                 haptics.play(Haptic.Expand)
-                                showQueueSheet = true
+                                updatePresentation(presentation.openQueue())
                             }
                         }
                         swipeOffsetX = 0f
@@ -349,6 +429,42 @@ fun FullPlayerSheet(
                 )
             }
     ) {
+        val playerBackdropDraw: androidx.compose.ui.graphics.drawscope.ContentDrawScope.() -> Unit = remember {
+            {
+                drawRect(BackgroundBlack)
+                drawContent()
+            }
+        }
+        val playerBgBackdrop = rememberLayerBackdrop(onDraw = playerBackdropDraw)
+        val playerMenuBackdrop = rememberLayerBackdrop(onDraw = playerBackdropDraw)
+        val capturePlayerBgBackdrop = isLiquidGlass && isGlassRenderEffectSupported()
+        val capturePlayerMenuBackdrop = capturePlayerBgBackdrop &&
+            (actionsOverflowTransition.currentState || actionsOverflowTransition.targetState)
+
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .then(
+                    if (actionsBlurRadius > 0.dp) {
+                        Modifier.blur(
+                            radius = actionsBlurRadius,
+                            edgeTreatment = BlurredEdgeTreatment.Unbounded
+                        )
+                    } else {
+                        Modifier
+                    }
+                )
+                .then(
+                    if (capturePlayerMenuBackdrop) Modifier.layerBackdrop(playerMenuBackdrop) else Modifier
+                )
+        ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .then(
+                    if (capturePlayerBgBackdrop) Modifier.layerBackdrop(playerBgBackdrop) else Modifier
+                )
+        ) {
         // =========================================================================
         // LAYER 1: Full-Screen Artwork-Driven Atmosphere Backdrop
         // =========================================================================
@@ -360,14 +476,20 @@ fun FullPlayerSheet(
         // =========================================================================
         // LAYER 2: Sharp Hero Artwork (Fixed Edge-to-Edge at Top with Progressive Dissolution)
         // =========================================================================
-        if (isFullScreenArtwork && optimalArtworkUrl.isNotBlank()) {
+        val heroArtworkAlpha by animateFloatAsState(
+            targetValue = if (isFullScreenArtwork && !presentation.isOverlayContentActive && optimalArtworkUrl.isNotBlank()) 1f else 0f,
+            animationSpec = if (reduceMotion) snap() else tween(260),
+            label = "heroArtworkVisibilityAlpha"
+        )
+        if (heroArtworkAlpha > 0.01f && optimalArtworkUrl.isNotBlank()) {
             Crossfade(
                 targetState = optimalArtworkUrl,
                 animationSpec = tween(
                     durationMillis = 500,
                     easing = CubicBezierEasing(0.65f, 0f, 0.35f, 1f)
                 ),
-                label = "SharpHeroArtworkCrossfade"
+                label = "SharpHeroArtworkCrossfade",
+                modifier = Modifier.graphicsLayer { alpha = heroArtworkAlpha }
             ) { targetUrl ->
                 if (targetUrl.isNotBlank()) {
                     AsyncImage(
@@ -408,19 +530,27 @@ fun FullPlayerSheet(
         }
 
         // =========================================================================
-        // LAYER 3: Top Status Bar Scrim (Ensures Status Bar Legibility)
+        // LAYER 3: Top Status Bar & Header Scrim (Ensures Legibility Over Bright Art)
         // =========================================================================
         Box(
             modifier = Modifier
                 .align(Alignment.TopStart)
                 .fillMaxWidth()
-                .height(statusBarTop + 44.dp)
+                .height(if (isFullScreenArtwork && !presentation.isOverlayContentActive) statusBarTop + 104.dp else statusBarTop + 56.dp)
                 .background(
                     Brush.verticalGradient(
-                        colors = listOf(
-                            Color.Black.copy(alpha = 0.45f),
-                            Color.Transparent
-                        )
+                        colorStops = if (isFullScreenArtwork && !presentation.isOverlayContentActive) {
+                            arrayOf(
+                                0.0f to Color.Black.copy(alpha = 0.62f),
+                                0.55f to Color.Black.copy(alpha = 0.34f),
+                                1.0f to Color.Transparent
+                            )
+                        } else {
+                            arrayOf(
+                                0.0f to Color.Black.copy(alpha = 0.45f),
+                                1.0f to Color.Transparent
+                            )
+                        }
                     )
                 )
         )
@@ -428,243 +558,340 @@ fun FullPlayerSheet(
         // =========================================================================
         // LAYER 4: Player UI Content Deck
         // =========================================================================
+        } // End playerBgBackdrop Layers 1-3 capture
+        CompositionLocalProvider(LocalAppBackdrop provides playerBgBackdrop) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .statusBarsPadding()
+                .windowInsetsPadding(
+                    WindowInsets.statusBars
+                        .union(WindowInsets.displayCutout)
+                        .only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)
+                )
                 .navigationBarsPadding()
-                .padding(horizontal = 24.dp, vertical = 6.dp),
+                .padding(start = 20.dp, end = 20.dp, top = 2.dp, bottom = 6.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.SpaceBetween
         ) {
-            // 1. Top Header Bar: Drag Pill, Collapse, Origin Caption & More Options (Matching Reference)
+            // 1. Unified Compact Header Bar Directly Below Status Bar / Cutout (Drag Pill Removed)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 4.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                PlayerCircularGlassActionButton(
+                    onClick = onDismiss,
+                    contentDescription = "Collapse Player",
+                    backdrop = playerBgBackdrop,
+                    captureBackdrop = capturePlayerBgBackdrop
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.KeyboardArrowDown,
+                        contentDescription = "Collapse Player",
+                        tint = AccentWhite,
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
+
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(horizontal = 8.dp)
+                ) {
+                    Text(
+                        text = "NOW PLAYING",
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFamily = FontFamily.SansSerif,
+                            color = Color.White.copy(alpha = 0.85f),
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 1.2.sp
+                        )
+                    )
+                    Text(
+                        text = if (currentSong.album.isNotBlank()) currentSong.album else "Search",
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            fontFamily = FontFamily.SansSerif,
+                            color = Color.White.copy(alpha = 0.68f),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Normal
+                        ),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                PlayerCircularGlassActionButton(
+                    onClick = {
+                        haptics.play(Haptic.Tap)
+                        showActionsSheet = !showActionsSheet
+                    },
+                    contentDescription = "More Options",
+                    backdrop = playerBgBackdrop,
+                    captureBackdrop = capturePlayerBgBackdrop,
+                    visualModifier = Modifier.onGloballyPositioned {
+                        overlayBoundsTracker.moreButtonBounds = it.boundsInRoot()
+                    }
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.MoreVert,
+                        contentDescription = "More Options",
+                        tint = AccentWhite,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+            }
+
+            // Central Integrated Deck: Normal Artwork OR Immersive Queue OR Immersive Lyrics
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+            ) {
+                AnimatedContent(
+                    targetState = presentation.mode,
+                    transitionSpec = {
+                        if (reduceMotion) {
+                            fadeIn(tween(100)) togetherWith fadeOut(tween(100))
+                        } else {
+                            (fadeIn(tween(220)) + scaleIn(
+                                initialScale = 0.96f,
+                                animationSpec = spring(
+                                    dampingRatio = Spring.DampingRatioNoBouncy,
+                                    stiffness = Spring.StiffnessMediumLow
+                                )
+                            )) togetherWith (fadeOut(tween(160)) + scaleOut(
+                                targetScale = 0.96f,
+                                animationSpec = tween(160)
+                            ))
+                        }
+                    },
+                    label = "fullPlayerCenterContentMode",
+                    modifier = Modifier.fillMaxSize()
+                ) { mode ->
+                    when (mode) {
+                        FullPlayerContentMode.NORMAL_PLAYER -> {
+                            if (isFullScreenArtwork) {
+                                // Flexible space letting sharp hero artwork shine in upper half
+                                Spacer(modifier = Modifier.fillMaxSize())
+                            } else {
+                                // Responsive Floating Rounded Square Poster Card over blurred dynamic atmosphere
+                                BoxWithConstraints(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .padding(top = 2.dp, bottom = 6.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    val artworkSize = minOf(maxWidth * 0.92f, maxHeight).coerceAtLeast(120.dp)
+                                    Box(
+                                        modifier = Modifier
+                                            .size(artworkSize)
+                                            .graphicsLayer {
+                                                translationX = if (!isPerfMode) animatedSwipeX else 0f
+                                                rotationZ = if (!isPerfMode) (animatedSwipeX / 42f).coerceIn(-7f, 7f) else 0f
+                                                alpha = if (!isPerfMode) 1f - (abs(animatedSwipeX) / 800f).coerceIn(0f, 0.35f) else 1f
+                                                scaleX = playingAuraScale
+                                                scaleY = playingAuraScale
+                                            },
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Crossfade(
+                                            targetState = optimalArtworkUrl,
+                                            animationSpec = tween(
+                                                durationMillis = 400,
+                                                easing = CubicBezierEasing(0.65f, 0f, 0.35f, 1f)
+                                            ),
+                                            label = "PosterCardCrossfade"
+                                        ) { targetUrl ->
+                                            if (isLiquidGlass) {
+                                                // Translucent Optical Liquid Glass Rim Framing Crisp Artwork Without Heavy Opaque Bezel
+                                                Box(
+                                                    modifier = Modifier
+                                                        .fillMaxSize()
+                                                        .shadow(
+                                                            elevation = 24.dp,
+                                                            shape = RoundedCornerShape(26.dp),
+                                                            spotColor = activeGlowColor.copy(alpha = 0.34f),
+                                                            ambientColor = Color.Black.copy(alpha = 0.56f)
+                                                        )
+                                                        .clip(RoundedCornerShape(26.dp))
+                                                        .background(
+                                                            Brush.linearGradient(
+                                                                colors = listOf(
+                                                                    Color.White.copy(alpha = 0.14f),
+                                                                    activeGlowColor.copy(alpha = 0.08f),
+                                                                    Color.Black.copy(alpha = 0.16f)
+                                                                )
+                                                            )
+                                                        )
+                                                        .border(
+                                                            width = 1.dp,
+                                                            brush = Brush.linearGradient(
+                                                                colorStops = arrayOf(
+                                                                    0.0f to Color.White.copy(alpha = 0.42f),
+                                                                    0.38f to Color.White.copy(alpha = 0.14f),
+                                                                    0.75f to activeGlowColor.copy(alpha = 0.18f),
+                                                                    1.0f to Color.White.copy(alpha = 0.20f)
+                                                                )
+                                                            ),
+                                                            shape = RoundedCornerShape(26.dp)
+                                                        )
+                                                        .padding(2.dp)
+                                                ) {
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .fillMaxSize()
+                                                            .clip(RoundedCornerShape(24.dp))
+                                                    ) {
+                                                        AsyncImage(
+                                                            model = ImageRequest.Builder(LocalContext.current)
+                                                                .data(targetUrl.ifBlank { com.lofiq.R.drawable.app_logo })
+                                                                .crossfade(250)
+                                                                .error(com.lofiq.R.drawable.app_logo)
+                                                                .fallback(com.lofiq.R.drawable.app_logo)
+                                                                .build(),
+                                                            contentDescription = "Artwork for ${currentSong.title}",
+                                                            contentScale = ContentScale.Crop,
+                                                            modifier = Modifier.fillMaxSize()
+                                                        )
+
+                                                        if (!isPerfMode) {
+                                                            // Subtle Optical Specular Highlight Across Top-Left Corner
+                                                            Box(
+                                                                modifier = Modifier
+                                                                    .fillMaxSize()
+                                                                    .background(
+                                                                        Brush.linearGradient(
+                                                                            0.0f to Color.White.copy(alpha = 0.10f),
+                                                                            0.28f to Color.White.copy(alpha = 0.02f),
+                                                                            0.65f to Color.Transparent,
+                                                                            1.0f to Color.Black.copy(alpha = 0.06f)
+                                                                        )
+                                                                    )
+                                                            )
+                                                        }
+
+                                                        // Fine Inner Optical Catchlight Rim
+                                                        Box(
+                                                            modifier = Modifier
+                                                                .fillMaxSize()
+                                                                .border(
+                                                                    width = 0.75.dp,
+                                                                    brush = Brush.verticalGradient(
+                                                                        listOf(
+                                                                            Color.White.copy(alpha = 0.24f),
+                                                                            Color.Transparent,
+                                                                            Color.White.copy(alpha = 0.08f)
+                                                                        )
+                                                                    ),
+                                                                    shape = RoundedCornerShape(24.dp)
+                                                                )
+                                                        )
+                                                    }
+                                                }
+                                            } else {
+                                                Surface(
+                                                    modifier = Modifier.fillMaxSize(),
+                                                    shape = RoundedCornerShape(26.dp),
+                                                    shadowElevation = 24.dp,
+                                                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.16f)),
+                                                    color = Color.Black.copy(alpha = 0.30f)
+                                                ) {
+                                                    AsyncImage(
+                                                        model = ImageRequest.Builder(LocalContext.current)
+                                                            .data(targetUrl.ifBlank { com.lofiq.R.drawable.app_logo })
+                                                            .crossfade(true)
+                                                            .error(com.lofiq.R.drawable.app_logo)
+                                                            .fallback(com.lofiq.R.drawable.app_logo)
+                                                            .build(),
+                                                        contentDescription = "Artwork for ${currentSong.title}",
+                                                        contentScale = ContentScale.Crop,
+                                                        modifier = Modifier
+                                                            .fillMaxSize()
+                                                            .clip(RoundedCornerShape(26.dp))
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        FullPlayerContentMode.QUEUE -> {
+                            QueueContent(
+                                playbackEngine = playbackEngine,
+                                onDismiss = { updatePresentation(presentation.closeContent()) },
+                                isImmersiveMode = true,
+                                isContentExpanded = presentation.isExpanded,
+                                onRequestExpand = { updatePresentation(presentation.expandContent()) },
+                                onRequestCollapseCompact = { updatePresentation(presentation.collapseToCompact()) },
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(vertical = 4.dp)
+                            )
+                        }
+
+                        FullPlayerContentMode.LYRICS -> {
+                            SyncedLyricsContent(
+                                playbackEngine = playbackEngine,
+                                onClose = { updatePresentation(presentation.closeContent()) },
+                                isImmersiveMode = true,
+                                isContentExpanded = presentation.isExpanded,
+                                onRequestExpand = { updatePresentation(presentation.expandContent()) },
+                                onRequestCollapseCompact = { updatePresentation(presentation.collapseToCompact()) },
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(vertical = 4.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 2. Collapsible Lower Content Deck (Hides smoothly when Queue/Lyrics expands)
+            val palette = extractedPalette
+            val adaptiveAccent = remember(palette) {
+                palette?.takeIf { !it.isGrayscale }?.let { it.vibrant ?: it.dominant }
+            }
+            AnimatedVisibility(
+                visible = presentation.shouldShowLowerControls,
+                enter = if (reduceMotion) {
+                    fadeIn(tween(100))
+                } else {
+                    expandVertically(
+                        expandFrom = Alignment.Top,
+                        animationSpec = spring(
+                            dampingRatio = Spring.DampingRatioNoBouncy,
+                            stiffness = Spring.StiffnessMediumLow
+                        )
+                    ) + fadeIn(tween(220))
+                },
+                exit = if (reduceMotion) {
+                    fadeOut(tween(100))
+                } else {
+                    shrinkVertically(
+                        shrinkTowards = Alignment.Top,
+                        animationSpec = spring(
+                            dampingRatio = Spring.DampingRatioNoBouncy,
+                            stiffness = Spring.StiffnessMedium
+                        )
+                    ) + fadeOut(tween(150))
+                }
+            ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(top = 2.dp, bottom = 4.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                // Top drag/collapse pill indicator
-                Box(
-                    modifier = Modifier
-                        .width(36.dp)
-                        .height(4.dp)
-                        .clip(RoundedCornerShape(2.dp))
-                        .background(Color.White.copy(alpha = 0.45f))
-                        .clickable { onDismiss() }
-                )
-
-                if (!isFullScreenArtwork) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        IconButton(
-                            onClick = onDismiss,
-                            modifier = Modifier
-                                .size(38.dp)
-                                .clip(CircleShape)
-                                .background(Color.White.copy(alpha = 0.12f))
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.KeyboardArrowDown,
-                                contentDescription = "Collapse Player",
-                                tint = AccentWhite,
-                                modifier = Modifier.size(24.dp)
-                            )
-                        }
-
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            modifier = Modifier
-                                .weight(1f)
-                                .padding(horizontal = 8.dp)
-                        ) {
-                            Text(
-                                text = "NOW PLAYING",
-                                style = MaterialTheme.typography.labelSmall.copy(
-                                    fontFamily = FontFamily.SansSerif,
-                                    color = Color.White.copy(alpha = 0.85f),
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    letterSpacing = 1.2.sp
-                                )
-                            )
-                            Text(
-                                text = if (currentSong.album.isNotBlank()) currentSong.album else "Search",
-                                style = MaterialTheme.typography.labelMedium.copy(
-                                    fontFamily = FontFamily.SansSerif,
-                                    color = Color.White.copy(alpha = 0.60f),
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Normal
-                                ),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-
-                        IconButton(
-                            onClick = { showActionsSheet = true },
-                            modifier = Modifier
-                                .size(38.dp)
-                                .clip(CircleShape)
-                                .background(Color.White.copy(alpha = 0.12f))
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.MoreVert,
-                                contentDescription = "More Options",
-                                tint = AccentWhite,
-                                modifier = Modifier.size(20.dp)
-                            )
-                        }
-                    }
-                }
-            }
-
-            if (isFullScreenArtwork) {
-                // Flexible space letting sharp hero artwork shine in upper half
-                Spacer(modifier = Modifier.weight(1f))
-            } else {
-                // Floating Rounded Square Poster Card over blurred dynamic atmosphere
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
-                        .padding(vertical = 12.dp)
-                        .graphicsLayer {
-                            translationX = if (!isPerfMode) animatedSwipeX else 0f
-                            rotationZ = if (!isPerfMode) (animatedSwipeX / 42f).coerceIn(-7f, 7f) else 0f
-                            alpha = if (!isPerfMode) 1f - (abs(animatedSwipeX) / 800f).coerceIn(0f, 0.35f) else 1f
-                            scaleX = playingAuraScale
-                            scaleY = playingAuraScale
-                        },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Crossfade(
-                        targetState = optimalArtworkUrl,
-                        animationSpec = tween(
-                            durationMillis = 400,
-                            easing = CubicBezierEasing(0.65f, 0f, 0.35f, 1f)
-                        ),
-                        label = "PosterCardCrossfade"
-                    ) { targetUrl ->
-                        if (isLiquidGlass) {
-                            // Premium Liquid Glass Frosted Glassmorphism Chassis with Ambient Halo & Specular Border
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth(0.88f)
-                                    .aspectRatio(1f)
-                                    .shadow(
-                                        elevation = 28.dp,
-                                        shape = RoundedCornerShape(28.dp),
-                                        spotColor = activeGlowColor.copy(alpha = 0.50f),
-                                        ambientColor = Color.Black.copy(alpha = 0.70f)
-                                    )
-                                    .clip(RoundedCornerShape(28.dp))
-                                    .background(Color(0xFF14141E).copy(alpha = 0.62f))
-                                    .border(
-                                        width = 1.5.dp,
-                                        brush = Brush.verticalGradient(
-                                            listOf(
-                                                Color.White.copy(alpha = 0.55f),
-                                                Color.White.copy(alpha = 0.22f),
-                                                Color.White.copy(alpha = 0.08f)
-                                            )
-                                        ),
-                                        shape = RoundedCornerShape(28.dp)
-                                    )
-                                    .padding(6.dp)
-                            ) {
-                                // Inner Artwork Container with Optical Specular Sheen & Inner Glass Rim
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .clip(RoundedCornerShape(22.dp))
-                                ) {
-                                    AsyncImage(
-                                        model = ImageRequest.Builder(LocalContext.current)
-                                            .data(targetUrl)
-                                            .crossfade(250)
-                                            .build(),
-                                        contentDescription = "Artwork for ${currentSong.title}",
-                                        contentScale = ContentScale.Crop,
-                                        modifier = Modifier.fillMaxSize()
-                                    )
-
-                                    // Optical Specular Glass Glare / Sheen Overlay
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxSize()
-                                            .background(
-                                                Brush.linearGradient(
-                                                    0.0f to Color.White.copy(alpha = 0.20f),
-                                                    0.35f to Color.White.copy(alpha = 0.06f),
-                                                    0.65f to Color.Transparent,
-                                                    1.0f to Color.Black.copy(alpha = 0.12f)
-                                                )
-                                            )
-                                    )
-
-                                    // Inner Glass Border
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxSize()
-                                            .border(
-                                                width = 1.dp,
-                                                brush = Brush.verticalGradient(
-                                                    listOf(
-                                                        Color.White.copy(alpha = 0.35f),
-                                                        Color.White.copy(alpha = 0.08f),
-                                                        Color.White.copy(alpha = 0.18f)
-                                                    )
-                                                ),
-                                                shape = RoundedCornerShape(22.dp)
-                                            )
-                                    )
-                                }
-                            }
-                        } else {
-                            Surface(
-                                modifier = Modifier
-                                    .fillMaxWidth(0.88f)
-                                    .aspectRatio(1f),
-                                shape = RoundedCornerShape(26.dp),
-                                shadowElevation = 24.dp,
-                                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.16f)),
-                                color = Color.Black.copy(alpha = 0.30f)
-                            ) {
-                                AsyncImage(
-                                    model = ImageRequest.Builder(LocalContext.current)
-                                        .data(targetUrl.ifBlank { com.lofiq.R.drawable.app_logo })
-                                        .crossfade(true)
-                                        .error(com.lofiq.R.drawable.app_logo)
-                                        .fallback(com.lofiq.R.drawable.app_logo)
-                                        .build(),
-                                    contentDescription = "Artwork for ${currentSong.title}",
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .clip(RoundedCornerShape(26.dp))
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 2. Lower Content Deck (Metadata, Progress, Transport Controls, Volume, Bottom Navigation)
-            Column(
-                modifier = Modifier.fillMaxWidth(),
+                    .then(
+                        if (!presentation.shouldShowLowerControls) Modifier.clearAndSetSemantics {} else Modifier
+                    ),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 // Track Information & Action Row
-                var showMoreMenu by remember { mutableStateOf(false) }
-
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -672,11 +899,11 @@ fun FullPlayerSheet(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    // Left: Song title & artist
+                    // Left: Song title & artist (wide layout with smooth playing marquee + clean ellipsis)
                     Column(
                         modifier = Modifier
                             .weight(1f)
-                            .padding(end = 16.dp),
+                            .padding(end = 10.dp),
                         horizontalAlignment = Alignment.Start
                     ) {
                         Text(
@@ -690,15 +917,20 @@ fun FullPlayerSheet(
                                 lineHeight = 26.sp
                             ),
                             maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.basicMarquee(
+                                iterations = if (playerState.isPlaying && !hasModalOverlay) Int.MAX_VALUE else 0,
+                                repeatDelayMillis = 2200,
+                                velocity = 28.dp
+                            )
                         )
                         Spacer(modifier = Modifier.height(3.dp))
                         Text(
                             text = currentSong.artist,
                             style = MaterialTheme.typography.bodyLarge.copy(
                                 fontFamily = FontFamily.SansSerif,
-                                color = Color.White.copy(alpha = 0.70f),
-                                fontSize = 15.sp,
+                                color = Color.White.copy(alpha = 0.72f),
+                                fontSize = 14.5.sp,
                                 fontWeight = FontWeight.Medium
                             ),
                             maxLines = 1,
@@ -706,78 +938,54 @@ fun FullPlayerSheet(
                         )
                     }
 
-                    // Right: Favorite/Heart toggle + Contextual Action button (More Options in FullScreen, Lyrics in Card mode)
+                    // Right: Single-rim optical glass Favorite + Queue actions with non-overlapping touch bounds
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
-                        IconButton(
+                        PlayerCircularGlassActionButton(
                             onClick = {
                                 haptics.play(Haptic.Select)
                                 coroutineScope.launch {
                                     libraryRepository?.toggleFavorite(currentSong)
                                 }
                             },
-                            modifier = Modifier
-                                .size(42.dp)
-                                .clip(CircleShape)
-                                .background(Color.White.copy(alpha = 0.16f))
+                            contentDescription = if (isFavorite) "Remove from favorites" else "Add to favorites",
+                            backdrop = playerBgBackdrop,
+                            captureBackdrop = capturePlayerBgBackdrop
                         ) {
                             Icon(
                                 imageVector = if (isFavorite) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
                                 contentDescription = if (isFavorite) "Remove from favorites" else "Add to favorites",
                                 tint = if (isFavorite) Color(0xFFE91E63) else AccentWhite,
-                                modifier = Modifier.size(22.dp)
+                                modifier = Modifier.size(20.dp)
                             )
                         }
 
-                        if (isFullScreenArtwork) {
-                            // In Full Screen Artwork mode: Three-dot (More Options) button replaces Lyrics button
-                            IconButton(
-                                onClick = {
-                                    haptics.play(Haptic.Tap)
-                                    showActionsSheet = true
-                                },
-                                modifier = Modifier
-                                    .size(42.dp)
-                                    .clip(CircleShape)
-                                    .background(Color.White.copy(alpha = 0.16f))
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.MoreVert,
-                                    contentDescription = "More Options",
-                                    tint = AccentWhite,
-                                    modifier = Modifier.size(22.dp)
-                                )
-                            }
-                        } else {
-                            // In Standard Card Artwork mode: Lyrics toggle button (Three-dot is at top right)
-                            IconButton(
-                                onClick = {
-                                    haptics.play(Haptic.Tap)
-                                    showLyricsSheet = true
-                                },
-                                modifier = Modifier
-                                    .size(42.dp)
-                                    .clip(CircleShape)
-                                    .background(if (currentLyrics != null) Color.White.copy(alpha = 0.28f) else Color.White.copy(alpha = 0.16f))
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.FormatQuote,
-                                    contentDescription = "View lyrics",
-                                    tint = AccentWhite,
-                                    modifier = Modifier.size(22.dp)
-                                )
-                            }
+                        PlayerCircularGlassActionButton(
+                            onClick = {
+                                haptics.play(Haptic.Tap)
+                                updatePresentation(presentation.toggleQueue())
+                            },
+                            contentDescription = if (presentation.mode == FullPlayerContentMode.QUEUE) "Close Queue" else "Open Queue",
+                            backdrop = playerBgBackdrop,
+                            captureBackdrop = capturePlayerBgBackdrop
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.QueueMusic,
+                                contentDescription = if (presentation.mode == FullPlayerContentMode.QUEUE) "Close Queue" else "Open Queue",
+                                tint = if (presentation.mode == FullPlayerContentMode.QUEUE) (adaptiveAccent ?: brandColor) else AccentWhite,
+                                modifier = Modifier.size(20.dp)
+                            )
                         }
                     }
                 }
 
-                // 3. Lyrics / Status Line (Dynamic Live Synced Lyrics - Isolated from FullPlayerSheet recomposition)
+                // 3. Lyrics Preview + Compact Optical Glass Audio Pipeline Capsule
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 4.dp, vertical = 3.dp),
+                        .padding(horizontal = 4.dp, vertical = 2.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -785,41 +993,45 @@ fun FullPlayerSheet(
                         playbackEngine = playbackEngine,
                         currentLyrics = currentLyrics,
                         isLyricsLoading = isLyricsLoading,
-                        onShowLyrics = { showLyricsSheet = true },
-                        modifier = Modifier.weight(1f, fill = false)
+                        isObscured = hasModalOverlay,
+                        onShowLyrics = {
+                            haptics.play(Haptic.Tap)
+                            updatePresentation(presentation.toggleLyrics())
+                        },
+                        modifier = Modifier.weight(1f, fill = true)
                     )
 
                     Spacer(modifier = Modifier.width(10.dp))
 
-                    val activeProvider = (playerState.activeProviderId ?: currentSong.providerId).lowercase()
-                    val isOffline = activeProvider.contains("local") ||
-                            activeProvider.contains("download") ||
-                            activeProvider.contains("offline") ||
-                            currentSong.id.startsWith("local_") ||
-                            currentSong.id.startsWith("content://") ||
-                            currentSong.id.startsWith("file://") ||
-                            currentSong.sourceUrl.startsWith("content://") ||
-                            currentSong.sourceUrl.startsWith("file://") ||
-                            isDownloaded
-
-                    val badgeLabel = when {
-                        isOffline -> "Offline"
-                        activeProvider.contains("saavn") || currentSong.id.startsWith("saavn_") || currentSong.id.startsWith("jio_") -> "HQ"
-                        activeProvider.contains("piped") || activeProvider.contains("direct_http") -> "Pulse"
-                        else -> "Hi-Fi"
+                    val badgeLabel = when (val q = pipelineInfo.trackInfo.qualityBadge) {
+                        "", "Unknown" -> if (isDownloaded || currentSong.providerId == "local") "Offline" else "Audio"
+                        else -> q
                     }
 
                     val badgeColor = when (badgeLabel) {
-                        "Offline" -> Color(0xFF34D399) // Emerald Green
-                        "HQ" -> Color(0xFFFFD54F)      // JioSaavn Gold
-                        "Pulse" -> Color(0xFFA855F7)   // Piped Pulse Neon Purple
-                        else -> Color(0xFF38BDF8)      // YouTube Hi-Fi Sky Blue
+                        "Hi-Res" -> Color(0xFF38BDF8)
+                        "Lossless" -> Color(0xFF34D399)
+                        "Offline" -> Color(0xFF34D399)
+                        "HQ" -> Color(0xFFE5C16C)
+                        "Standard" -> Color(0xFF93C5FD)
+                        else -> Color(0xFFCBD5E1)
+                    }
+
+                    val verifiedSampleRate = when {
+                        pipelineInfo.trackInfo.sampleRateHz > 0 -> pipelineInfo.trackInfo.compactSampleRate
+                        pipelineInfo.decoder.outputSampleRateHz > 0 -> pipelineInfo.decoder.compactSampleRate
+                        pipelineInfo.output.sampleRateHz > 0 -> pipelineInfo.output.compactSampleRate
+                        else -> null
                     }
 
                     com.lofiq.feature.player.pipeline.AudioPipelineBadge(
                         badgeLabel = badgeLabel,
                         badgeColor = badgeColor,
+                        sampleRateText = verifiedSampleRate,
                         isPlaying = playerState.isPlaying,
+                        isVisible = !hasModalOverlay,
+                        adaptiveAccent = adaptiveAccent,
+                        backdrop = if (capturePlayerBgBackdrop) playerBgBackdrop else null,
                         onClick = { showAudioPipelineDialog = true }
                     )
                 }
@@ -828,97 +1040,190 @@ fun FullPlayerSheet(
                 FullPlayerSeekbarSection(
                     playbackEngine = playbackEngine,
                     durationMs = playerState.durationMs,
-                    isPlaying = playerState.isPlaying,
+                    isPlaying = playerState.isPlaying && !hasModalOverlay,
+                    isObscured = hasModalOverlay,
                     seekbarStyle = seekbarStyle,
                     extractedPalette = extractedPalette,
                     onSeekbarStyleClick = { showSeekbarStyleSheet = true }
                 )
 
-                // 5. Liquid Glass Transparency Box with Playback Controls (Previous, Play/Pause, Next)
-                Box(
+                // 5. Three Balanced Floating Liquid Glass Playback Controls (Previous, Play/Pause, Next)
+                Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 4.dp, vertical = 6.dp)
-                        .clip(RoundedCornerShape(32.dp))
-                        .background(
-                            Brush.verticalGradient(
-                                colors = listOf(
-                                    Color.White.copy(alpha = 0.16f),
-                                    Color.White.copy(alpha = 0.07f)
-                                )
-                            )
-                        )
-                        .border(
-                            width = 1.dp,
-                            brush = Brush.verticalGradient(
-                                colors = listOf(
-                                    Color.White.copy(alpha = 0.30f),
-                                    Color.White.copy(alpha = 0.08f)
-                                )
-                            ),
-                            shape = RoundedCornerShape(32.dp)
-                        )
-                        .padding(horizontal = 16.dp, vertical = 10.dp)
+                        .padding(vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(26.dp, Alignment.CenterHorizontally),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceEvenly,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        // Previous Button with tactile liquid press
-                        IconButton(
-                            onClick = {
-                                haptics.play(Haptic.SkipPrevious)
-                                playbackEngine.previous()
-                            },
-                            modifier = Modifier
-                                .size(52.dp)
-                                .liquidPressEffect(onClick = {
+                    val secondaryControlModifier = if (capturePlayerBgBackdrop) {
+                        Modifier
+                            .size(54.dp)
+                            .liquidGlass(
+                                shape = CircleShape,
+                                backdrop = playerBgBackdrop,
+                                tintAlpha = 0.20f,
+                                enableShadow = false,
+                                highlightAlpha = 0.44f,
+                                rimColor = Color.White.copy(alpha = 0.16f),
+                                classicSurfaceColor = Color.White.copy(alpha = 0.10f),
+                                classicBorderColor = Color.White.copy(alpha = 0.14f)
+                            )
+                    } else {
+                        Modifier
+                            .size(54.dp)
+                            .clip(CircleShape)
+                            .background(Color.White.copy(alpha = 0.12f))
+                            .border(0.75.dp, Color.White.copy(alpha = 0.16f), CircleShape)
+                    }
+
+                    // Lighter Floating Previous Control
+                    Box(
+                        modifier = Modifier
+                            .liquidPressEffect(
+                                haptic = null,
+                                targetScaleOnPress = 0.90f,
+                                onClick = {
                                     haptics.play(Haptic.SkipPrevious)
                                     playbackEngine.previous()
-                                })
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.SkipPrevious,
-                                contentDescription = "Previous Track",
-                                tint = AccentWhite,
-                                modifier = Modifier.size(42.dp)
+                                }
                             )
-                        }
-
-                        // Dominant Liquid Play/Pause button with tactile bounce & icon morphing
-                        LiquidPlayPauseButton(
-                            isPlaying = playerState.isPlaying,
-                            isBuffering = playerState.isBuffering,
-                            onClick = { playbackEngine.togglePlayPause() },
-                            size = 68.dp,
-                            iconSize = 38.dp
+                            .then(secondaryControlModifier),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.SkipPrevious,
+                            contentDescription = "Previous Track",
+                            tint = AccentWhite.copy(alpha = 0.94f),
+                            modifier = Modifier.size(30.dp)
                         )
+                    }
 
-                        // Next Button with tactile liquid press
-                        IconButton(
-                            onClick = {
-                                haptics.play(Haptic.SkipNext)
-                                playbackEngine.next()
+                    // Primary Circular Optical Glass Play / Pause Control
+                    val primaryRimColor = (adaptiveAccent ?: Color.White).copy(
+                        alpha = if (adaptiveAccent != null) 0.30f else 0.24f
+                    )
+                    val primaryBgModifier = if (capturePlayerBgBackdrop) {
+                        Modifier
+                            .size(72.dp)
+                            .liquidGlass(
+                                shape = CircleShape,
+                                backdrop = playerBgBackdrop,
+                                tintAlpha = 0.30f,
+                                enableShadow = false,
+                                highlightAlpha = 0.60f,
+                                rimColor = primaryRimColor,
+                                classicSurfaceColor = Color.White.copy(alpha = 0.20f),
+                                classicBorderColor = primaryRimColor
+                            )
+                    } else {
+                        Modifier
+                            .size(72.dp)
+                            .clip(CircleShape)
+                            .background(
+                                Brush.radialGradient(
+                                    colors = listOf(
+                                        (adaptiveAccent ?: Color.White).copy(alpha = 0.24f),
+                                        Color.White.copy(alpha = 0.14f)
+                                    )
+                                )
+                            )
+                            .border(0.9.dp, primaryRimColor, CircleShape)
+                    }
+
+                    val mainPlayPauseDesc = when {
+                        playerState.isBuffering -> "Buffering playback"
+                        playerState.isPlaying -> "Pause"
+                        else -> "Play"
+                    }
+                    Box(
+                        modifier = Modifier
+                            .liquidPressEffect(
+                                haptic = null,
+                                targetScaleOnPress = 0.88f,
+                                contentDescription = mainPlayPauseDesc,
+                                onClick = {
+                                    if (playerState.isPlaying) {
+                                        haptics.play(Haptic.Pause)
+                                    } else {
+                                        haptics.play(Haptic.Resume)
+                                    }
+                                    playbackEngine.togglePlayPause()
+                                }
+                            )
+                            .then(primaryBgModifier),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        AnimatedContent(
+                            targetState = showArtworkBufferingPulse to playerState.isPlaying,
+                            transitionSpec = {
+                                if (isPerfMode) {
+                                    fadeIn(animationSpec = tween(100)) togetherWith fadeOut(animationSpec = tween(100))
+                                } else {
+                                    (scaleIn(
+                                        initialScale = 0.72f,
+                                        animationSpec = spring(
+                                            dampingRatio = Spring.DampingRatioLowBouncy,
+                                            stiffness = Spring.StiffnessMediumLow
+                                        )
+                                    ) + fadeIn(animationSpec = tween(170))) togetherWith
+                                        (scaleOut(targetScale = 0.72f, animationSpec = tween(130)) +
+                                            fadeOut(animationSpec = tween(130)))
+                                }
                             },
-                            modifier = Modifier
-                                .size(52.dp)
-                                .liquidPressEffect(onClick = {
+                            label = "fullPlayerPlayPauseMorph"
+                        ) { (buffering, playing) ->
+                            when {
+                                buffering -> {
+                                    CircularProgressIndicator(
+                                        color = AccentWhite,
+                                        strokeWidth = 2.8.dp,
+                                        modifier = Modifier.size(28.dp)
+                                    )
+                                }
+                                playing -> {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Pause,
+                                        contentDescription = "Pause",
+                                        tint = AccentWhite,
+                                        modifier = Modifier.size(36.dp)
+                                    )
+                                }
+                                else -> {
+                                    Icon(
+                                        imageVector = Icons.Rounded.PlayArrow,
+                                        contentDescription = "Play",
+                                        tint = AccentWhite,
+                                        modifier = Modifier.size(38.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // Lighter Floating Next Control
+                    Box(
+                        modifier = Modifier
+                            .liquidPressEffect(
+                                haptic = null,
+                                targetScaleOnPress = 0.90f,
+                                onClick = {
                                     haptics.play(Haptic.SkipNext)
                                     playbackEngine.next()
-                                })
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.SkipNext,
-                                contentDescription = "Next Track",
-                                tint = AccentWhite,
-                                modifier = Modifier.size(42.dp)
+                                }
                             )
-                        }
+                            .then(secondaryControlModifier),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.SkipNext,
+                            contentDescription = "Next Track",
+                            tint = AccentWhite.copy(alpha = 0.94f),
+                            modifier = Modifier.size(30.dp)
+                        )
                     }
                 }
 
-                // 7. Centered Dual-Control Frosted Glass Capsule (Listen Together / Jam + Audio Output Device)
+                // 6. Centered Dual-Control Frosted Glass Capsule (Listen Together / Jam + Audio Output Device)
                 val syncState by (syncManager?.syncState ?: MutableStateFlow(com.lofiq.feature.sync.ListenTogetherState.Disconnected)).collectAsState()
                 val isJamConnected = syncState is com.lofiq.feature.sync.ListenTogetherState.Connected
 
@@ -929,30 +1234,31 @@ fun FullPlayerSheet(
                     horizontalArrangement = Arrangement.Center,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    val dualCapsuleShape = RoundedCornerShape(24.dp)
+                    val dualCapsuleMod = if (capturePlayerBgBackdrop) {
+                        Modifier
+                            .height(40.dp)
+                            .liquidGlass(
+                                shape = dualCapsuleShape,
+                                backdrop = playerBgBackdrop,
+                                tintAlpha = 0.24f,
+                                enableShadow = false,
+                                highlightAlpha = 0.50f,
+                                rimColor = Color.White.copy(alpha = 0.18f),
+                                classicSurfaceColor = Color.White.copy(alpha = 0.10f),
+                                classicBorderColor = Color.White.copy(alpha = 0.14f)
+                            )
+                    } else {
+                        Modifier
+                            .height(40.dp)
+                            .clip(dualCapsuleShape)
+                            .background(Color.White.copy(alpha = 0.12f))
+                            .border(0.8.dp, Color.White.copy(alpha = 0.18f), dualCapsuleShape)
+                    }
                     Surface(
-                        shape = RoundedCornerShape(24.dp),
+                        shape = dualCapsuleShape,
                         color = Color.Transparent,
-                        modifier = Modifier
-                            .height(42.dp)
-                            .clip(RoundedCornerShape(24.dp))
-                            .background(
-                                Brush.verticalGradient(
-                                    colors = listOf(
-                                        Color.White.copy(alpha = 0.20f),
-                                        Color.White.copy(alpha = 0.08f)
-                                    )
-                                )
-                            )
-                            .border(
-                                width = 1.dp,
-                                brush = Brush.verticalGradient(
-                                    colors = listOf(
-                                        Color.White.copy(alpha = 0.35f),
-                                        Color.White.copy(alpha = 0.12f)
-                                    )
-                                ),
-                                shape = RoundedCornerShape(24.dp)
-                            )
+                        modifier = dualCapsuleMod
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
@@ -966,21 +1272,21 @@ fun FullPlayerSheet(
                                         haptics.play(Haptic.Select)
                                         showListenTogetherSheet = true
                                     }
-                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                                    .padding(horizontal = 13.dp, vertical = 6.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.Groups,
                                     contentDescription = "Listen Together",
-                                    tint = if (isJamConnected) Color(0xFF00E5FF) else AccentWhite,
-                                    modifier = Modifier.size(18.dp)
+                                    tint = if (isJamConnected) Color(0xFF00E5FF) else AccentWhite.copy(alpha = 0.92f),
+                                    modifier = Modifier.size(17.dp)
                                 )
                                 Text(
                                     text = if (isJamConnected) "Jam" else "Listen Together",
                                     style = MaterialTheme.typography.labelSmall.copy(
                                         fontFamily = FontFamily.SansSerif,
-                                        color = if (isJamConnected) Color(0xFF00E5FF) else AccentWhite,
+                                        color = if (isJamConnected) Color(0xFF00E5FF) else AccentWhite.copy(alpha = 0.92f),
                                         fontSize = 12.sp,
                                         fontWeight = FontWeight.SemiBold
                                     ),
@@ -991,9 +1297,9 @@ fun FullPlayerSheet(
                             // Subtle Glass Divider
                             Box(
                                 modifier = Modifier
-                                    .width(1.dp)
-                                    .height(18.dp)
-                                    .background(Color.White.copy(alpha = 0.22f))
+                                    .width(0.8.dp)
+                                    .height(16.dp)
+                                    .background(Color.White.copy(alpha = 0.18f))
                             )
 
                             // Segment 2: Audio Device Route (This Phone / Wired / Bluetooth)
@@ -1004,21 +1310,21 @@ fun FullPlayerSheet(
                                         haptics.play(Haptic.Tap)
                                         openAudioPicker()
                                     }
-                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                                    .padding(horizontal = 13.dp, vertical = 6.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
                                 Icon(
                                     imageVector = audioDevice.icon,
                                     contentDescription = "Audio Route: ${audioDevice.name}",
-                                    tint = if (audioDevice.isBluetooth) Color(0xFF60A5FA) else AccentWhite,
-                                    modifier = Modifier.size(17.dp)
+                                    tint = if (audioDevice.isBluetooth) Color(0xFF7DD3FC) else AccentWhite.copy(alpha = 0.92f),
+                                    modifier = Modifier.size(16.dp)
                                 )
                                 Text(
                                     text = audioDevice.name,
                                     style = MaterialTheme.typography.labelSmall.copy(
                                         fontFamily = FontFamily.SansSerif,
-                                        color = AccentWhite,
+                                        color = AccentWhite.copy(alpha = 0.92f),
                                         fontSize = 12.sp,
                                         fontWeight = FontWeight.SemiBold
                                     ),
@@ -1030,300 +1336,207 @@ fun FullPlayerSheet(
                     }
                 }
 
-                // Swipe-up gesture interaction area at bottom of player to reveal QueueSheet (Zero visible buttons/icons)
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(32.dp)
-                        .pointerInput(Unit) {
-                            var swipeUpDrag = 0f
-                            detectVerticalDragGestures(
-                                onDragStart = { swipeUpDrag = 0f },
-                                onDragEnd = { swipeUpDrag = 0f },
-                                onDragCancel = { swipeUpDrag = 0f },
-                                onVerticalDrag = { change, dragAmount ->
-                                    swipeUpDrag += dragAmount
-                                    if (swipeUpDrag < -25f) {
-                                        change.consume()
-                                        haptics.play(Haptic.Expand)
-                                        showQueueSheet = true
-                                        swipeUpDrag = 0f
-                                    }
-                                }
-                            )
-                        }
-                )
-            }
-        }
-
-        // Queue Modal Bottom Sheet
-        if (showQueueSheet) {
-            QueueSheet(
-                playbackEngine = playbackEngine,
-                onDismiss = { showQueueSheet = false }
-            )
-        }
-
-        // Lyrics Modal Bottom Sheet
-        // Lyrics Modal Bottom Sheet
-        if (showLyricsSheet) {
-            LyricsSheet(
-                playbackEngine = playbackEngine,
-                onDismiss = { showLyricsSheet = false }
-            )
-        }
-
-        // Player Actions (3-Dots) Options Bottom Sheet
-        if (showActionsSheet) {
-            val haptics = com.lofiq.ui.haptics.rememberHaptics()
-            val neonCyan = Color(0xFF00E5FF)
-            val neonPurple = Color(0xFF8C52FF)
-            val cardBg = Color(0xFF141419)
-            val cardBorder = Color(0xFF26262F)
-
-            ModalBottomSheet(
-                onDismissRequest = { showActionsSheet = false },
-                containerColor = Color(0xFF0F0F14),
-                contentColor = AccentWhite,
-                dragHandle = {
+                // Swipe-up gesture interaction area at bottom of normal player to reveal Queue (plus TalkBack/click fallback)
+                if (!presentation.isOverlayContentActive) {
                     Box(
                         modifier = Modifier
-                            .padding(vertical = 12.dp)
-                            .width(36.dp)
-                            .height(4.dp)
-                            .clip(RoundedCornerShape(2.dp))
-                            .background(Color.White.copy(alpha = 0.35f))
+                            .fillMaxWidth()
+                            .defaultMinSize(minHeight = 36.dp)
+                            .semantics {
+                                role = Role.Button
+                                contentDescription = "Open Up Next Queue"
+                            }
+                            .clickable(
+                                role = Role.Button,
+                                onClickLabel = "Open Up Next Queue"
+                            ) {
+                                haptics.play(Haptic.Expand)
+                                updatePresentation(presentation.openQueue())
+                            }
+                            .pointerInput(Unit) {
+                                var swipeUpDrag = 0f
+                                detectVerticalDragGestures(
+                                    onDragStart = { swipeUpDrag = 0f },
+                                    onDragEnd = { swipeUpDrag = 0f },
+                                    onDragCancel = { swipeUpDrag = 0f },
+                                    onVerticalDrag = { change, dragAmount ->
+                                        swipeUpDrag += dragAmount
+                                        if (swipeUpDrag < -25f) {
+                                            change.consume()
+                                            haptics.play(Haptic.Expand)
+                                            updatePresentation(presentation.openQueue())
+                                            swipeUpDrag = 0f
+                                        }
+                                    }
+                                )
+                            }
                     )
                 }
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 20.dp)
-                        .padding(bottom = 32.dp),
-                    verticalArrangement = Arrangement.spacedBy(14.dp)
-                ) {
-                    // Current Song Header Preview
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(cardBg)
-                            .border(1.dp, cardBorder, RoundedCornerShape(14.dp))
-                            .padding(12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        AsyncImage(
-                            model = ImageRequest.Builder(LocalContext.current)
-                                .data(currentSong.artworkUrl.ifEmpty { currentSong.highResArtworkUrl })
-                                .crossfade(true)
-                                .build(),
-                            contentDescription = currentSong.title,
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier
-                                .size(48.dp)
-                                .clip(RoundedCornerShape(8.dp))
-                        )
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = currentSong.title,
-                                style = MaterialTheme.typography.titleMedium.copy(
-                                    fontWeight = FontWeight.Bold,
-                                    color = AccentWhite,
-                                    fontSize = 15.sp
-                                ),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Spacer(modifier = Modifier.height(2.dp))
-                            Text(
-                                text = currentSong.artist,
-                                style = MaterialTheme.typography.bodySmall.copy(
-                                    color = TextSecondary,
-                                    fontSize = 12.sp
-                                ),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(neonCyan.copy(alpha = 0.15f))
-                                .padding(horizontal = 6.dp, vertical = 2.dp)
-                        ) {
-                            Text(
-                                text = currentSong.quality.name,
-                                color = neonCyan,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
-                    }
+            }
+            }
+        }
+        } // End LocalAppBackdrop provider
+        } // End blurred player background wrapper
 
-                    // Action Items List
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(16.dp))
-                            .background(cardBg)
-                            .border(1.dp, cardBorder, RoundedCornerShape(16.dp))
-                    ) {
-                        // 1. Favorite / Liked Song Action
-                        PlayerActionRow(
-                            icon = if (isFavorite) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
-                            iconTint = if (isFavorite) Color(0xFFE91E63) else AccentWhite,
-                            title = if (isFavorite) "Liked Track" else "Like Track",
-                            subtitle = if (isFavorite) "Saved in your Liked Songs library" else "Add to your Liked Songs library",
-                            onClick = {
-                                haptics.play(Haptic.Select)
-                                coroutineScope.launch {
-                                    libraryRepository?.toggleFavorite(currentSong)
-                                }
-                            }
-                        )
+        // Premium Blurred Liquid Glass Player Overflow Menu
+        if (actionsOverflowTransition.currentState || actionsOverflowTransition.targetState) {
+            val downloadSubtitle = when {
+                downloadInfo.state == com.lofiq.data.download.DownloadState.WAITING_FOR_WIFI -> "Waiting for Wi-Fi to resume..."
+                downloadInfo.state == com.lofiq.data.download.DownloadState.WAITING_FOR_NETWORK -> "Waiting for internet to resume..."
+                downloadInfo.state == com.lofiq.data.download.DownloadState.PAUSED -> "Download paused — tap to resume"
+                downloadInfo.state == com.lofiq.data.download.DownloadState.QUEUED -> "Queued for offline download..."
+                downloadInfo.state == com.lofiq.data.download.DownloadState.RESOLVING -> "Preparing offline stream..."
+                downloadInfo.state == com.lofiq.data.download.DownloadState.VERIFYING -> "Verifying audio file..."
+                isDownloading -> "Downloading ${(downloadProgress * 100).toInt()}%..."
+                isDownloaded -> "Saved with cover art (playable in external players)"
+                else -> "Save to Music/LofiQ with album cover art"
+            }
+            val timerSubtitle = if (timerState.isActive) {
+                if (timerState.isEndOfTrack) "Stops at end of this track"
+                else String.format("%02d:%02d remaining", timerState.remainingSeconds / 60, timerState.remainingSeconds % 60)
+            } else {
+                "Auto-stop music with rotary dial"
+            }
 
-                        HorizontalDivider(color = cardBorder, thickness = 0.8.dp)
-
-                        // 2. Download Action (with circular progress & public device storage)
-                        val downloadSubtitle = when {
-                            isDownloading -> "Downloading ${(downloadProgress * 100).toInt()}%..."
-                            isDownloaded -> "Saved with cover art (playable in external players)"
-                            else -> "Save to Music/LofiQ with album cover art"
-                        }
-                        PlayerActionRow(
-                            icon = if (isDownloaded) Icons.Rounded.CheckCircle else Icons.Rounded.Download,
-                            iconTint = if (isDownloaded) Color(0xFF34C759) else if (isDownloading) neonPurple else neonCyan,
-                            title = if (isDownloaded) "Downloaded to Device" else if (isDownloading) "Downloading..." else "Download Track",
-                            subtitle = downloadSubtitle,
-                            isDownloading = isDownloading,
-                            downloadProgress = downloadProgress,
-                            onClick = {
-                                if (isDownloaded) {
-                                    haptics.play(Haptic.Select)
-                                    val localPath = downloadInfo.localFilePath.orEmpty()
-                                    val destMsg = if (localPath.contains("Music/LofiQ")) {
-                                        "Saved in Music/LofiQ on device storage"
-                                    } else {
-                                        "Saved in in-app storage"
-                                    }
-                                    Toast.makeText(
-                                        context,
-                                        destMsg,
-                                        Toast.LENGTH_SHORT
-                                    ).show()
-                                } else if (!isDownloading) {
-                                    haptics.play(Haptic.Select)
-                                    val needsStoragePermission = Build.VERSION.SDK_INT <= Build.VERSION_CODES.Q &&
-                                        ContextCompat.checkSelfPermission(
-                                            context,
-                                            android.Manifest.permission.WRITE_EXTERNAL_STORAGE
-                                        ) != PackageManager.PERMISSION_GRANTED
-
-                                    if (needsStoragePermission) {
-                                        storagePermissionLauncher.launch(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)
-                                    } else {
-                                        downloadManager?.downloadSong(currentSong, saveToPublicStorage = true)
-                                        Toast.makeText(
-                                            context,
-                                            "Downloading '${currentSong.title}' to Music/LofiQ...",
-                                            Toast.LENGTH_SHORT
-                                        ).show()
-                                    }
-                                }
-                            }
-                        )
-
-                        HorizontalDivider(color = cardBorder, thickness = 0.8.dp)
-
-                        // 2. Equalizer & Audio DSP Action (Opens in-place EqualizerBottomSheet)
-                        PlayerActionRow(
-                            icon = Icons.Rounded.Tune,
-                            iconTint = neonCyan,
-                            title = "Equalizer & Audio DSP",
-                            subtitle = "Multi-band EQ, bass boost & 3D surround",
-                            onClick = {
-                                haptics.play(Haptic.Select)
-                                showActionsSheet = false
-                                if (effectsController != null) {
-                                    showEqualizerSheet = true
-                                } else {
-                                    onOpenEqualizer?.invoke()
-                                }
-                            }
-                        )
-
-                        HorizontalDivider(color = cardBorder, thickness = 0.8.dp)
-
-                        // 3. Sleep Timer Action
-                        val timerSubtitle = if (timerState.isActive) {
-                            if (timerState.isEndOfTrack) "⏳ Stops at end of this track"
-                            else String.format("⏳ %02d:%02d remaining", timerState.remainingSeconds / 60, timerState.remainingSeconds % 60)
-                        } else {
-                            "Auto-stop music with rotary dial"
-                        }
-                        PlayerActionRow(
-                            icon = Icons.Rounded.Timer,
-                            iconTint = neonPurple,
-                            title = "Sleep Timer",
-                            subtitle = timerSubtitle,
-                            onClick = {
-                                haptics.play(Haptic.Select)
-                                showActionsSheet = false
-                                showSleepTimerSheet = true
-                            }
-                        )
-
-                        HorizontalDivider(color = cardBorder, thickness = 0.8.dp)
-
-                        // 4. Add to Playlist (Opens real playlist picker & creator)
-                        PlayerActionRow(
-                            icon = Icons.AutoMirrored.Rounded.PlaylistAdd,
-                            iconTint = Color(0xFFFF9500),
-                            title = "Add to Playlist",
-                            subtitle = "Save track to custom playlists",
-                            onClick = {
-                                haptics.play(Haptic.Select)
-                                showActionsSheet = false
-                                showAddToPlaylistDialog = true
-                            }
-                        )
-
-                        HorizontalDivider(color = cardBorder, thickness = 0.8.dp)
-
-                        // 5. View Album (Opens album songs sheet)
-                        PlayerActionRow(
-                            icon = Icons.Rounded.Album,
-                            iconTint = TextSecondary,
-                            title = "View Album",
-                            subtitle = currentSong.album.ifEmpty { "Single Release" },
-                            onClick = {
-                                haptics.play(Haptic.Tap)
-                                showActionsSheet = false
-                                showAlbumSheet = true
-                            }
-                        )
-
-                        if (syncManager != null) {
-                            HorizontalDivider(color = cardBorder, thickness = 0.8.dp)
-
-                            // 6. Listen Together Action
-                            PlayerActionRow(
-                                icon = Icons.Rounded.GroupWork,
-                                iconTint = Color(0xFF00E5FF),
-                                title = "Listen Together",
-                                subtitle = "Join or host a live sync room with friends",
-                                onClick = {
-                                    haptics.play(Haptic.Select)
-                                    showActionsSheet = false
-                                    showListenTogetherSheet = true
-                                }
-                            )
-                        }
-                    }
+            val anchorFractionY = remember(showActionsSheet) {
+                val root = overlayBoundsTracker.rootBounds
+                val btn = overlayBoundsTracker.moreButtonBounds
+                if (root != null && btn != null && root.height > 0f) {
+                    ((btn.center.y - root.top) / root.height).coerceIn(0.03f, 0.88f)
+                } else {
+                    null
                 }
             }
+
+            PlayerOverflowMenuOverlay(
+                transition = actionsOverflowTransition,
+                song = currentSong,
+                isFavorite = isFavorite,
+                isDisliked = isDisliked,
+                isDownloaded = isDownloaded,
+                isDownloading = isDownloading,
+                downloadProgress = downloadProgress,
+                downloadSubtitle = downloadSubtitle,
+                timerSubtitle = timerSubtitle,
+                hasLyrics = currentLyrics != null,
+                hasAlbumAction = musicRepository != null,
+                hasSyncManager = syncManager != null,
+                backdrop = playerMenuBackdrop,
+                anchorFractionY = anchorFractionY,
+                onDismiss = { showActionsSheet = false },
+                onLikeClick = {
+                    if (!isFavorite) {
+                        dislikedSongIds = dislikedSongIds - currentSong.id
+                    }
+                    coroutineScope.launch {
+                        libraryRepository?.toggleFavorite(currentSong)
+                    }
+                },
+                onDislikeClick = {
+                    val nowDisliked = !isDisliked
+                    dislikedSongIds = if (nowDisliked) {
+                        dislikedSongIds + currentSong.id
+                    } else {
+                        dislikedSongIds - currentSong.id
+                    }
+                    if (nowDisliked) {
+                        playbackEngine.markSongDisliked(currentSong, skipIfCurrent = false)
+                        if (isFavorite) {
+                            coroutineScope.launch {
+                                libraryRepository?.toggleFavorite(currentSong)
+                            }
+                        }
+                    }
+                    Toast.makeText(
+                        context,
+                        if (nowDisliked) "We'll suggest less like '${currentSong.title}'" else "Dislike removed",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                },
+                onShareClick = {
+                    showActionsSheet = false
+                    runCatching {
+                        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                            type = "text/plain"
+                            putExtra(Intent.EXTRA_SUBJECT, currentSong.title)
+                            putExtra(Intent.EXTRA_TEXT, buildSongShareText(currentSong))
+                        }
+                        context.startActivity(Intent.createChooser(shareIntent, "Share Song"))
+                    }
+                },
+                onPlayNextClick = {
+                    playbackEngine.playNextInQueue(currentSong)
+                    Toast.makeText(context, "Playing next: ${currentSong.title}", Toast.LENGTH_SHORT).show()
+                    showActionsSheet = false
+                },
+                onAddToQueueClick = {
+                    playbackEngine.addToQueue(currentSong)
+                    Toast.makeText(context, "Added to queue: ${currentSong.title}", Toast.LENGTH_SHORT).show()
+                    showActionsSheet = false
+                },
+                onAddToPlaylistClick = {
+                    showActionsSheet = false
+                    showAddToPlaylistDialog = true
+                },
+                onDownloadClick = {
+                    if (isDownloaded) {
+                        haptics.play(Haptic.Select)
+                        val localPath = downloadInfo.localFilePath.orEmpty()
+                        val destMsg = if (localPath.contains("Music/LofiQ")) {
+                            "Saved in Music/LofiQ on device storage"
+                        } else {
+                            "Saved in in-app storage"
+                        }
+                        Toast.makeText(context, destMsg, Toast.LENGTH_SHORT).show()
+                    } else if (!isDownloading) {
+                        haptics.play(Haptic.Select)
+                        val needsStoragePermission = Build.VERSION.SDK_INT <= Build.VERSION_CODES.Q &&
+                            ContextCompat.checkSelfPermission(
+                                context,
+                                android.Manifest.permission.WRITE_EXTERNAL_STORAGE
+                            ) != PackageManager.PERMISSION_GRANTED
+
+                        if (needsStoragePermission) {
+                            storagePermissionLauncher.launch(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                        } else {
+                            downloadManager?.downloadSong(currentSong, saveToPublicStorage = true)
+                            Toast.makeText(
+                                context,
+                                "Downloading '${currentSong.title}' to Music/LofiQ...",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    }
+                },
+                onViewAlbumClick = {
+                    showActionsSheet = false
+                    showAlbumSheet = true
+                },
+                onLyricsClick = {
+                    showActionsSheet = false
+                    updatePresentation(presentation.openLyrics())
+                },
+                onEqualizerClick = {
+                    showActionsSheet = false
+                    if (effectsController != null) {
+                        showEqualizerSheet = true
+                    } else {
+                        onOpenEqualizer?.invoke()
+                    }
+                },
+                onSleepTimerClick = {
+                    showActionsSheet = false
+                    showSleepTimerSheet = true
+                },
+                onAudioPipelineClick = {
+                    showActionsSheet = false
+                    showAudioPipelineDialog = true
+                },
+                onListenTogetherClick = {
+                    showActionsSheet = false
+                    showListenTogetherSheet = true
+                }
+            )
         }
 
         // In-Place Equalizer Modal Bottom Sheet
@@ -1387,91 +1600,8 @@ fun FullPlayerSheet(
             com.lofiq.feature.player.pipeline.AudioPipelineDialog(
                 pipelineInfo = pipelineInfo,
                 onDismissRequest = { showAudioPipelineDialog = false },
-                onOpenEqualizer = onOpenEqualizer
-            )
-        }
-    }
-}
-
-@Composable
-private fun PlayerActionRow(
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
-    iconTint: Color,
-    title: String,
-    subtitle: String,
-    isDownloading: Boolean = false,
-    downloadProgress: Float = 0f,
-    onClick: () -> Unit
-) {
-    val neonCyan = Color(0xFF00E5FF)
-
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onClick)
-            .padding(horizontal = 16.dp, vertical = 13.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(14.dp)
-    ) {
-        Box(
-            modifier = Modifier
-                .size(38.dp)
-                .clip(CircleShape)
-                .background(iconTint.copy(alpha = 0.15f)),
-            contentAlignment = Alignment.Center
-        ) {
-            if (isDownloading) {
-                CircularProgressIndicator(
-                    progress = { downloadProgress },
-                    color = neonCyan,
-                    strokeWidth = 2.5.dp,
-                    trackColor = Color.White.copy(alpha = 0.15f),
-                    modifier = Modifier.size(24.dp)
-                )
-            } else {
-                Icon(
-                    imageVector = icon,
-                    contentDescription = null,
-                    tint = iconTint,
-                    modifier = Modifier.size(20.dp)
-                )
-            }
-        }
-
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.bodyMedium.copy(
-                    fontWeight = FontWeight.SemiBold,
-                    color = AccentWhite,
-                    fontSize = 14.sp
-                )
-            )
-            Spacer(modifier = Modifier.height(2.dp))
-            Text(
-                text = subtitle,
-                style = MaterialTheme.typography.bodySmall.copy(
-                    color = if (isDownloading) neonCyan else TextSecondary,
-                    fontSize = 12.sp
-                ),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-        }
-
-        if (isDownloading) {
-            Text(
-                text = "${(downloadProgress * 100).toInt()}%",
-                color = neonCyan,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Bold
-            )
-        } else {
-            Icon(
-                imageVector = Icons.Rounded.ChevronRight,
-                contentDescription = null,
-                tint = Color.White.copy(alpha = 0.3f),
-                modifier = Modifier.size(18.dp)
+                onOpenEqualizer = onOpenEqualizer,
+                extractedPalette = extractedPalette
             )
         }
     }
@@ -1482,21 +1612,30 @@ private fun FullPlayerLyricLine(
     playbackEngine: PlaybackEngine,
     currentLyrics: com.lofiq.data.lyrics.model.Lyrics?,
     isLyricsLoading: Boolean,
+    isObscured: Boolean,
     onShowLyrics: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val playbackProgress by playbackEngine.playbackProgress.collectAsState()
-    val activeLyricText = remember(currentLyrics, playbackProgress.positionMs, isLyricsLoading) {
-        val lines = currentLyrics?.lines
-        if (!lines.isNullOrEmpty() && currentLyrics.syncType == LyricsSyncType.LINE_SYNCED) {
-            var foundText: String? = null
-            for (i in lines.indices.reversed()) {
-                if (playbackProgress.positionMs >= lines[i].timeMs) {
-                    foundText = lines[i].text
-                    break
-                }
+    val timingOffsetMs by playbackEngine.lyricsTimingOffsetMs.collectAsStateWithLifecycle()
+    val isSyncedLyrics = currentLyrics?.syncType == LyricsSyncType.LINE_SYNCED ||
+        currentLyrics?.syncType == LyricsSyncType.WORD_SYNCED
+
+    var syncedActiveLineIdx by remember(currentLyrics) { mutableIntStateOf(-1) }
+    LaunchedEffect(playbackEngine, currentLyrics, timingOffsetMs, isSyncedLyrics, isObscured) {
+        val lyricsObj = currentLyrics
+        if (!isSyncedLyrics || lyricsObj == null || isObscured) return@LaunchedEffect
+        playbackEngine.playbackProgress.collect { progress ->
+            val resolved = lyricsObj.resolveActiveLineIndex(progress.positionMs, timingOffsetMs)
+            if (resolved != syncedActiveLineIdx) {
+                syncedActiveLineIdx = resolved
             }
-            foundText ?: lines.firstOrNull()?.text ?: "Lyrics available"
+        }
+    }
+
+    val activeLyricText = remember(currentLyrics, syncedActiveLineIdx, isLyricsLoading, isSyncedLyrics) {
+        val lines = currentLyrics?.lines
+        if (currentLyrics != null && !lines.isNullOrEmpty() && isSyncedLyrics) {
+            lines.getOrNull(syncedActiveLineIdx)?.text ?: lines.firstOrNull()?.text ?: "Lyrics available"
         } else if (isLyricsLoading) {
             "Fetching synced lyrics..."
         } else if (!lines.isNullOrEmpty()) {
@@ -1516,7 +1655,7 @@ private fun FullPlayerLyricLine(
         Icon(
             imageVector = Icons.Rounded.FormatQuote,
             contentDescription = null,
-            tint = if (currentLyrics?.syncType == LyricsSyncType.LINE_SYNCED) Color(0xFFC084FC) else Color.White.copy(alpha = 0.5f),
+            tint = if (isSyncedLyrics) Color(0xFFC084FC) else Color.White.copy(alpha = 0.5f),
             modifier = Modifier.size(16.dp)
         )
         Spacer(modifier = Modifier.width(6.dp))
@@ -1524,9 +1663,9 @@ private fun FullPlayerLyricLine(
             text = activeLyricText,
             style = MaterialTheme.typography.bodySmall.copy(
                 fontFamily = FontFamily.SansSerif,
-                color = if (currentLyrics?.syncType == LyricsSyncType.LINE_SYNCED) AccentWhite else Color.White.copy(alpha = 0.70f),
+                color = if (isSyncedLyrics) AccentWhite else Color.White.copy(alpha = 0.70f),
                 fontSize = 13.sp,
-                fontWeight = if (currentLyrics?.syncType == LyricsSyncType.LINE_SYNCED) FontWeight.Medium else FontWeight.Normal
+                fontWeight = if (isSyncedLyrics) FontWeight.Medium else FontWeight.Normal
             ),
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
@@ -1539,17 +1678,26 @@ private fun FullPlayerSeekbarSection(
     playbackEngine: PlaybackEngine,
     durationMs: Long,
     isPlaying: Boolean,
+    isObscured: Boolean,
     seekbarStyle: SeekbarStyle,
     extractedPalette: com.lofiq.ui.theme.ArtworkAtmospherePalette?,
     onSeekbarStyleClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val playbackProgress by playbackEngine.playbackProgress.collectAsState()
+    var observedProgress by remember { mutableStateOf(playbackEngine.playbackProgress.value) }
+    LaunchedEffect(playbackEngine, isObscured) {
+        if (!isObscured) {
+            observedProgress = playbackEngine.playbackProgress.value
+            playbackEngine.playbackProgress.collect { progress ->
+                observedProgress = progress
+            }
+        }
+    }
     var isUserSeeking by remember { mutableStateOf(false) }
     var seekPositionMs by remember { mutableFloatStateOf(0f) }
 
-    val currentPos = if (isUserSeeking) seekPositionMs.toLong() else playbackProgress.positionMs
-    val duration = (if (durationMs > 0) durationMs else playbackProgress.durationMs).coerceAtLeast(1L)
+    val currentPos = if (isUserSeeking) seekPositionMs.toLong() else observedProgress.positionMs
+    val duration = (if (durationMs > 0) durationMs else observedProgress.durationMs).coerceAtLeast(1L)
     val progressFraction = (currentPos.toFloat() / duration.toFloat()).coerceIn(0f, 1f)
     val remainingMs = (duration - currentPos).coerceAtLeast(0L)
 
@@ -1589,20 +1737,76 @@ private fun FullPlayerSeekbarSection(
             Text(
                 text = TimeFormatUtils.formatMs(currentPos),
                 style = MaterialTheme.typography.labelSmall.copy(
-                    color = Color.White.copy(alpha = 0.70f),
+                    color = Color.White.copy(alpha = 0.72f),
                     fontWeight = FontWeight.Medium,
-                    fontSize = 11.sp
+                    fontSize = 11.sp,
+                    fontFeatureSettings = "tnum"
                 )
             )
-            Text(
-                text = "-${TimeFormatUtils.formatMs(remainingMs)}",
-                style = MaterialTheme.typography.labelSmall.copy(
-                    color = Color.White.copy(alpha = 0.70f),
-                    fontWeight = FontWeight.Medium,
-                    fontSize = 11.sp
+                Text(
+                    text = "-${TimeFormatUtils.formatMs(remainingMs)}",
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        color = Color.White.copy(alpha = 0.72f),
+                        fontWeight = FontWeight.Medium,
+                        fontSize = 11.sp,
+                        fontFeatureSettings = "tnum"
+                    )
                 )
-            )
         }
     }
 }
+
+@Composable
+private fun PlayerCircularGlassActionButton(
+    onClick: () -> Unit,
+    contentDescription: String,
+    backdrop: LayerBackdrop,
+    captureBackdrop: Boolean,
+    modifier: Modifier = Modifier,
+    visualModifier: Modifier = Modifier,
+    content: @Composable BoxScope.() -> Unit
+) {
+    Box(
+        modifier = modifier
+            .size(48.dp)
+            .clip(CircleShape)
+            .clickable(
+                role = Role.Button,
+                onClickLabel = contentDescription,
+                onClick = onClick
+            ),
+        contentAlignment = Alignment.Center
+    ) {
+        Box(
+            modifier = visualModifier
+                .size(40.dp)
+                .then(
+                    if (captureBackdrop) {
+                        Modifier.liquidGlass(
+                            shape = CircleShape,
+                            backdrop = backdrop,
+                            tintAlpha = 0.22f,
+                            enableShadow = false,
+                            highlightAlpha = 0.44f,
+                            rimColor = Color.White.copy(alpha = 0.20f),
+                            classicSurfaceColor = Color.White.copy(alpha = 0.14f),
+                            classicBorderColor = Color.White.copy(alpha = 0.16f)
+                        )
+                    } else {
+                        Modifier
+                            .clip(CircleShape)
+                            .background(Color.White.copy(alpha = 0.14f))
+                            .border(0.75.dp, Color.White.copy(alpha = 0.18f), CircleShape)
+                    }
+                ),
+            contentAlignment = Alignment.Center,
+            content = content
+        )
+    }
+}
+
+private class PlayerOverlayBoundsTracker(
+    var rootBounds: Rect? = null,
+    var moreButtonBounds: Rect? = null
+)
 

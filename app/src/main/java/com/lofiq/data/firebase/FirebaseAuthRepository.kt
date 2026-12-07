@@ -95,7 +95,7 @@ class FirebaseAuthRepository @Inject constructor(
             )
             saveUserToFirestore(user)
             setOnboardingCompleted(true)
-            LofiQLogger.i(LofiQLogger.Category.APP, "Google Firebase Sign-In successful for: ${profile.displayName}")
+            LofiQLogger.i(LofiQLogger.Category.APP, "Google Firebase Sign-In successful")
             Result.success(profile)
         } catch (e: Exception) {
             LofiQLogger.e(LofiQLogger.Category.APP, "Google Sign-In failed: ${e.message}", e)
@@ -116,7 +116,7 @@ class FirebaseAuthRepository @Inject constructor(
             )
             saveUserToFirestore(user)
             setOnboardingCompleted(true)
-            LofiQLogger.i(LofiQLogger.Category.APP, "Email Firebase Sign-In successful for: ${profile.displayName}")
+            LofiQLogger.i(LofiQLogger.Category.APP, "Email Firebase Sign-In successful")
             Result.success(profile)
         } catch (e: Exception) {
             LofiQLogger.e(LofiQLogger.Category.APP, "Email Sign-In failed: ${e.message}", e)
@@ -143,7 +143,7 @@ class FirebaseAuthRepository @Inject constructor(
             )
             saveUserToFirestore(user)
             setOnboardingCompleted(true)
-            LofiQLogger.i(LofiQLogger.Category.APP, "Email Firebase Sign-Up successful for: ${profile.displayName}")
+            LofiQLogger.i(LofiQLogger.Category.APP, "Email Firebase Sign-Up successful")
             Result.success(profile)
         } catch (e: Exception) {
             LofiQLogger.e(LofiQLogger.Category.APP, "Email Sign-Up failed: ${e.message}", e)

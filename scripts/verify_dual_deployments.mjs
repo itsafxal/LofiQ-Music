@@ -1,7 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
 import crypto from 'node:crypto';
 import https from 'node:https';
+import { execFileSync } from 'node:child_process';
 
 const ROOT_DIR = process.cwd();
 const MANIFEST_PATH = path.join(ROOT_DIR, 'web', 'version.json');
@@ -9,6 +11,18 @@ const APK_PATH = path.join(ROOT_DIR, 'web', 'downloads', 'LofiQ.apk');
 
 const PRIMARY_URL = 'https://lofiq-web.vercel.app';
 const SECONDARY_URL = 'https://mybackuplofiq.netlify.app';
+const GITHUB_RELEASE_REPO = process.env.GITHUB_REPOSITORY || 'itsafxal/LofiQ-Music';
+const CHECK_GITHUB_RELEASE = process.env.CHECK_GITHUB_RELEASE === 'true';
+const EXPECT_PRODUCTION_KEY = process.env.EXPECT_PRODUCTION_KEY === 'true';
+const EXPECTED_CERT_SHA256 = '9b327e56f77912c15438c7087de424052098fe90142d01484056e446e2a941a8';
+const TRUSTED_REDIRECT_HOSTS = new Set([
+  'lofiq-web.vercel.app',
+  'mybackuplofiq.netlify.app',
+  'github.com',
+  'objects.githubusercontent.com',
+  'release-assets.githubusercontent.com',
+  'github-releases.githubusercontent.com'
+]);
 
 console.log('======================================================================');
 console.log('🌐 LOFIQ DUAL HOSTING RELEASE SYNCHRONIZATION AUDIT');
@@ -60,34 +74,139 @@ function httpRequest(url, options = {}) {
   });
 }
 
-function streamDownloadAndComputeSha256(url) {
-  return new Promise((resolve, reject) => {
-    const hash = crypto.createHash('sha256');
-    let totalBytes = 0;
+function isTrustedHttpsUrl(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    return TRUSTED_REDIRECT_HOSTS.has(host) || host.endsWith('.githubusercontent.com');
+  } catch {
+    return false;
+  }
+}
 
-    const req = https.get(url, (res) => {
+function streamDownloadToTempAndVerify(url, redirectsRemaining = 5) {
+  return new Promise((resolve, reject) => {
+    if (!isTrustedHttpsUrl(url)) {
+      return reject(new Error(`Untrusted or non-HTTPS download origin blocked: ${url}`));
+    }
+    const req = https.get(url, { headers: { 'Cache-Control': 'no-cache' } }, (res) => {
+      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+        res.resume();
+        if (redirectsRemaining <= 0) {
+          return reject(new Error(`Exceeded redirect limit for ${url}`));
+        }
+        const nextUrl = new URL(res.headers.location, url).toString();
+        return streamDownloadToTempAndVerify(nextUrl, redirectsRemaining - 1).then(resolve, reject);
+      }
       if (res.statusCode !== 200) {
+        res.resume();
         return reject(new Error(`HTTP ${res.statusCode} from ${url}`));
       }
+
+      const hash = crypto.createHash('sha256');
+      let totalBytes = 0;
+      const headBytes = [];
+      const tmpFile = path.join(os.tmpdir(), `lofiq_verify_${Date.now()}_${Math.random().toString(16).slice(2)}.apk`);
+      const outStream = fs.createWriteStream(tmpFile);
+
       res.on('data', (chunk) => {
         hash.update(chunk);
         totalBytes += chunk.length;
+        if (headBytes.length < 4) {
+          for (let i = 0; i < chunk.length && headBytes.length < 4; i++) {
+            headBytes.push(chunk[i]);
+          }
+        }
       });
-      res.on('end', () => {
-        resolve({
-          sha256: hash.digest('hex').toLowerCase(),
-          bytesReceived: totalBytes,
-          headers: res.headers
+      res.pipe(outStream);
+
+      outStream.on('finish', () => {
+        outStream.close(() => {
+          const validZipHeader = headBytes.length >= 4 &&
+            headBytes[0] === 0x50 && headBytes[1] === 0x4b &&
+            headBytes[2] === 0x03 && headBytes[3] === 0x04;
+          resolve({
+            sha256: hash.digest('hex').toLowerCase(),
+            bytesReceived: totalBytes,
+            validZipHeader,
+            tmpFile,
+            headers: res.headers
+          });
         });
+      });
+      outStream.on('error', (err) => {
+        fs.rmSync(tmpFile, { force: true });
+        reject(err);
       });
     });
 
     req.on('error', reject);
-    req.setTimeout(45000, () => {
+    req.setTimeout(60000, () => {
       req.destroy();
       reject(new Error(`Timeout downloading ${url}`));
     });
   });
+}
+
+function findSdkBinary(name) {
+  const sdkRoots = [
+    process.env.ANDROID_HOME,
+    process.env.ANDROID_SDK_ROOT,
+    path.join(process.env.LOCALAPPDATA || '', 'Android', 'Sdk'),
+    path.join(process.env.HOME || '', 'Android', 'Sdk')
+  ].filter(Boolean);
+  for (const root of sdkRoots) {
+    const btDir = path.join(root, 'build-tools');
+    if (fs.existsSync(btDir)) {
+      for (const v of fs.readdirSync(btDir).sort().reverse()) {
+        const candidate = path.join(btDir, v, process.platform === 'win32' ? (name === 'apksigner' ? 'apksigner.bat' : `${name}.exe`) : name);
+        if (fs.existsSync(candidate)) return candidate;
+      }
+    }
+  }
+  return null;
+}
+
+function inspectDownloadedApk(tmpFile, expectedCode, expectedName) {
+  const errors = [];
+  const aaptBin = findSdkBinary('aapt');
+  if (aaptBin) {
+    try {
+      const badging = execFileSync(aaptBin, ['dump', 'badging', tmpFile], { encoding: 'utf8' });
+      const pkgMatch = badging.match(/package:\s*name='([^']+)'\s*versionCode='([^']+)'\s*versionName='([^']+)'/);
+      if (!pkgMatch) {
+        errors.push('Could not parse package badging from downloaded APK');
+      } else {
+        const [, pkg, codeStr, name] = pkgMatch;
+        if (pkg !== 'com.sargamify.app') errors.push(`Downloaded APK package mismatch: ${pkg}`);
+        if (parseInt(codeStr, 10) !== expectedCode) errors.push(`Downloaded APK versionCode ${codeStr} != ${expectedCode}`);
+        if (name !== expectedName) errors.push(`Downloaded APK versionName "${name}" != "${expectedName}"`);
+      }
+    } catch (e) {
+      errors.push(`aapt inspection failed: ${e.message}`);
+    }
+  }
+  if (EXPECT_PRODUCTION_KEY) {
+    const apksignerBin = findSdkBinary('apksigner');
+    if (!apksignerBin) {
+      errors.push('apksigner unavailable to verify live production certificate');
+    } else {
+      try {
+        const out = execFileSync(apksignerBin, ['verify', '--min-sdk-version', '21', '--verbose', '--print-certs', tmpFile], { encoding: 'utf8' });
+        if (out.includes('CN=Android Debug')) errors.push('Downloaded APK carries CN=Android Debug');
+        if (!out.toLowerCase().includes(EXPECTED_CERT_SHA256)) errors.push('Downloaded APK certificate fingerprint mismatch');
+        if (!out.includes('Verified using v1 scheme (JAR signing): true') ||
+            !out.includes('Verified using v2 scheme (APK Signature Scheme v2): true') ||
+            !out.includes('Verified using v3 scheme (APK Signature Scheme v3): true')) {
+          errors.push('Downloaded APK missing V1/V2/V3 signature verification');
+        }
+      } catch (e) {
+        errors.push(`apksigner inspection failed: ${e.message}`);
+      }
+    }
+  }
+  return errors;
 }
 
 async function probeHost(hostName, baseUrl) {
@@ -129,6 +248,17 @@ async function probeHost(hostName, baseUrl) {
     if (manifestRes.statusCode === 200) {
       try {
         result.manifest = JSON.parse(manifestRes.body);
+        if (result.manifest?.android) {
+          if (result.manifest.android.versionCode !== result.manifest.versionCode) {
+            result.errors.push(`Nested android.versionCode mismatch on ${hostName}`);
+          }
+          if (result.manifest.android.versionName !== result.manifest.versionName) {
+            result.errors.push(`Nested android.versionName mismatch on ${hostName}`);
+          }
+          if (result.manifest.android.checksum?.toLowerCase() !== result.manifest.checksum?.toLowerCase()) {
+            result.errors.push(`Nested android.checksum mismatch on ${hostName}`);
+          }
+        }
       } catch (e) {
         result.errors.push(`version.json returned invalid JSON: ${e.message}`);
       }
@@ -154,16 +284,29 @@ async function probeHost(hostName, baseUrl) {
   }
 
   try {
-    // 4. Download APK Stream & compute full SHA-256
-    console.log(`⏳ Downloading & computing SHA-256 for ${hostName} APK...`);
-    const apkStream = await streamDownloadAndComputeSha256(`${baseUrl}/downloads/LofiQ.apk?_nocache=${Date.now()}`);
-    result.apkSha256 = apkStream.sha256;
-    result.apkSha256Match = (result.apkSha256 === expectedChecksum);
-    if (!result.apkSha256Match) {
-      result.errors.push(`APK SHA-256 mismatch: got ${result.apkSha256}, expected ${expectedChecksum}`);
+    // 4. Download APK Stream, check ZIP header, compute SHA-256, and inspect package/cert parity
+    console.log(`⏳ Downloading & verifying ${hostName} APK...`);
+    const apkStream = await streamDownloadToTempAndVerify(`${baseUrl}/downloads/LofiQ.apk?_nocache=${Date.now()}`);
+    try {
+      result.apkSha256 = apkStream.sha256;
+      result.apkContentLength = result.apkContentLength || apkStream.bytesReceived;
+      result.apkSha256Match = (result.apkSha256 === expectedChecksum);
+      if (!apkStream.validZipHeader) {
+        result.errors.push(`Invalid ZIP/APK magic header downloaded from ${hostName}`);
+      }
+      if (expectedSize && apkStream.bytesReceived !== expectedSize) {
+        result.errors.push(`APK byte size mismatch: got ${apkStream.bytesReceived}, expected ${expectedSize}`);
+      }
+      if (!result.apkSha256Match) {
+        result.errors.push(`APK SHA-256 mismatch: got ${result.apkSha256}, expected ${expectedChecksum}`);
+      }
+      const inspectErrors = inspectDownloadedApk(apkStream.tmpFile, expectedCode, expectedName);
+      result.errors.push(...inspectErrors);
+    } finally {
+      fs.rmSync(apkStream.tmpFile, { force: true });
     }
   } catch (e) {
-    result.errors.push(`APK stream SHA-256 computation failed: ${e.message}`);
+    result.errors.push(`APK stream verification failed: ${e.message}`);
   }
 
   return result;
@@ -189,9 +332,32 @@ async function run() {
     }
 
     console.log(`📡 Probing endpoints in parallel (Attempt ${attempt}/${maxAttempts})...\n`);
-    const [primary, secondary] = await Promise.all([
+    const githubReleaseUrl = `https://github.com/${GITHUB_RELEASE_REPO}/releases/download/v${expectedName}/LofiQ.apk`;
+    const [primary, secondary, githubRelease] = await Promise.all([
       probeHost('Primary (Vercel)', PRIMARY_URL),
-      probeHost('Secondary (Netlify)', SECONDARY_URL)
+      probeHost('Secondary (Netlify)', SECONDARY_URL),
+      CHECK_GITHUB_RELEASE
+        ? (async () => {
+            try {
+              const dl = await streamDownloadToTempAndVerify(githubReleaseUrl);
+              try {
+                const errList = inspectDownloadedApk(dl.tmpFile, expectedCode, expectedName);
+                if (!dl.validZipHeader) errList.push('GitHub Release APK invalid ZIP header');
+                if (expectedSize && dl.bytesReceived !== expectedSize) {
+                  errList.push(`GitHub Release size ${dl.bytesReceived} != ${expectedSize}`);
+                }
+                if (dl.sha256 !== expectedChecksum) {
+                  errList.push(`GitHub Release SHA-256 ${dl.sha256} != ${expectedChecksum}`);
+                }
+                return { sha256: dl.sha256, bytesReceived: dl.bytesReceived, errors: errList };
+              } finally {
+                fs.rmSync(dl.tmpFile, { force: true });
+              }
+            } catch (e) {
+              return { sha256: null, bytesReceived: null, errors: [e.message] };
+            }
+          })()
+        : Promise.resolve(null)
     ]);
 
     finalPrimary = primary;
@@ -225,8 +391,13 @@ async function run() {
       discrepancies.push(`APK file size divergence: Primary=${primary.apkContentLength} vs Secondary=${secondary.apkContentLength}`);
     }
 
-    const primaryMatchesGit = (primary.manifest?.versionCode === expectedCode && primary.apkSha256Match);
-    const secondaryMatchesGit = (secondary.manifest?.versionCode === expectedCode && secondary.apkSha256Match);
+    if (githubRelease && (githubRelease.errors.length > 0 || githubRelease.sha256 !== expectedChecksum)) {
+      isConsistent = false;
+      githubRelease.errors.forEach(e => discrepancies.push(`GitHub Release discrepancy: ${e}`));
+    }
+
+    const primaryMatchesGit = (primary.manifest?.versionCode === expectedCode && primary.apkSha256Match && primary.errors.length === 0);
+    const secondaryMatchesGit = (secondary.manifest?.versionCode === expectedCode && secondary.apkSha256Match && secondary.errors.length === 0);
 
     finalConsistent = isConsistent;
     finalPrimaryMatchesGit = primaryMatchesGit;

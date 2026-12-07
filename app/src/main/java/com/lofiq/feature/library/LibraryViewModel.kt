@@ -157,6 +157,18 @@ class LibraryViewModel @Inject constructor(
     private val _isAuthenticating = MutableStateFlow(false)
     val isAuthenticating: StateFlow<Boolean> = _isAuthenticating.asStateFlow()
 
+    val downloadStates: StateFlow<Map<String, com.lofiq.data.download.TrackDownloadInfo>>
+        get() = trackDownloadManager.downloads
+
+    fun getDownloadSongSnapshot(songId: String): Song? {
+        val state = _uiState.value
+        return state.favorites.firstOrNull { it.id == songId }
+            ?: state.downloads.firstOrNull { it.id == songId }
+            ?: state.history.firstOrNull { it.id == songId }
+            ?: state.selectedPlaylistSongs.firstOrNull { it.id == songId }
+            ?: trackDownloadManager.getPersistedSongSnapshot(songId)
+    }
+
     private val _uiState = MutableStateFlow(LibraryUiState())
     val uiState: StateFlow<LibraryUiState> = _uiState.asStateFlow()
 
@@ -389,6 +401,22 @@ class LibraryViewModel @Inject constructor(
         trackDownloadManager.downloadSong(song)
     }
 
+    fun pauseDownload(songId: String) {
+        trackDownloadManager.pauseDownload(songId)
+    }
+
+    fun resumeDownload(songId: String) {
+        trackDownloadManager.resumeDownload(songId)
+    }
+
+    fun retryDownload(songId: String) {
+        trackDownloadManager.retryDownload(songId)
+    }
+
+    fun cancelDownload(songId: String) {
+        trackDownloadManager.cancelDownload(songId)
+    }
+
     fun openPlaylist(playlist: Playlist) {
         _uiState.update { it.copy(selectedPlaylist = playlist) }
         viewModelScope.launch {
@@ -402,9 +430,13 @@ class LibraryViewModel @Inject constructor(
         _uiState.update { it.copy(selectedPlaylist = null, selectedPlaylistSongs = emptyList()) }
     }
 
-    fun playSong(song: Song, queue: List<Song>) {
+    fun playSong(
+        song: Song,
+        queue: List<Song>,
+        sourceType: com.lofiq.core.model.QueueSourceType = com.lofiq.core.model.QueueSourceType.PLAYLIST
+    ) {
         val index = queue.indexOfFirst { it.id == song.id }.coerceAtLeast(0)
-        playbackEngine.playQueue(queue, index)
+        playbackEngine.playQueue(queue, index, sourceType = sourceType)
     }
 
     fun createPlaylist(name: String) {

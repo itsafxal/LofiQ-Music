@@ -11,10 +11,13 @@ import com.lofiq.core.model.SeekbarStyle
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
+import kotlinx.serialization.encodeToString
 import java.io.IOException
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -23,13 +26,20 @@ import javax.inject.Singleton
 class LofiQPreferences @Inject constructor(
     @ApplicationContext private val context: Context
 ) {
+    private val dataStoreScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val dataStore: DataStore<Preferences> = PreferenceDataStoreFactory.create(
-        scope = CoroutineScope(Dispatchers.IO + SupervisorJob()),
+        scope = dataStoreScope,
         produceFile = { context.preferencesDataStoreFile("lofiq_user_preferences") }
     )
 
+    internal suspend fun closeStoreForTest() {
+        dataStoreScope.coroutineContext[Job]?.cancelAndJoin()
+    }
+
     private object PreferencesKeys {
         val AUDIO_QUALITY = stringPreferencesKey("audio_quality")
+        val WIFI_AUDIO_QUALITY = stringPreferencesKey("wifi_audio_quality")
+        val MOBILE_AUDIO_QUALITY = stringPreferencesKey("mobile_audio_quality")
         val REPEAT_MODE = stringPreferencesKey("repeat_mode")
         val SHUFFLE_ENABLED = booleanPreferencesKey("shuffle_enabled")
         val LAST_PLAYED_SONG_ID = stringPreferencesKey("last_played_song_id")
@@ -47,6 +57,19 @@ class LofiQPreferences @Inject constructor(
         val SEEKBAR_STYLE = stringPreferencesKey("seekbar_style")
         val PERFORMANCE_MODE_ENABLED = booleanPreferencesKey("performance_mode_enabled")
         val WAS_EXPLICITLY_STOPPED = booleanPreferencesKey("was_explicitly_stopped")
+        val SMART_AUTOPLAY_ENABLED = booleanPreferencesKey("smart_autoplay_enabled")
+        val QUEUE_SESSION_METADATA_JSON = stringPreferencesKey("queue_session_metadata_v1")
+        val ONBOARDING_COMPLETED = booleanPreferencesKey("music_onboarding_completed_v1")
+        val PREFERRED_LANGUAGES_CSV = stringPreferencesKey("preferred_music_languages_v1")
+        val PREFERRED_ARTISTS_CSV = stringPreferencesKey("preferred_music_artists_v1")
+        val PREFERENCE_ACCOUNT_SCOPE = stringPreferencesKey("preferred_music_account_scope_v1")
+        val DSP_SETTINGS_JSON = stringPreferencesKey("dsp_settings_v1")
+        val DOWNLOAD_QUALITY = stringPreferencesKey("download_quality_v1")
+        val DOWNLOAD_SAF_TREE_URI = stringPreferencesKey("download_saf_tree_uri_v1")
+        val DOWNLOAD_WIFI_ONLY = booleanPreferencesKey("download_wifi_only_v1")
+        val DOWNLOAD_AUTO_RESUME = booleanPreferencesKey("download_auto_resume_v1")
+        val LYRICS_TIMING_OFFSETS_JSON = stringPreferencesKey("lyrics_timing_offsets_v1")
+        val LYRICS_TRANSLATION_LANGUAGE = stringPreferencesKey("lyrics_translation_lang_v1")
     }
 
     val crossfadeDurationSec: Flow<Int> = dataStore.data
@@ -61,6 +84,43 @@ class LofiQPreferences @Inject constructor(
         .catch { emit(emptyPreferences()) }
         .map { prefs ->
             AudioQuality.fromString(prefs[PreferencesKeys.AUDIO_QUALITY])
+        }
+
+    val wifiAudioQuality: Flow<AudioQuality> = dataStore.data
+        .catch { emit(emptyPreferences()) }
+        .map { prefs ->
+            migrateNetworkAudioQuality(
+                specificRaw = prefs[PreferencesKeys.WIFI_AUDIO_QUALITY],
+                legacyRaw = prefs[PreferencesKeys.AUDIO_QUALITY]
+            )
+        }
+
+    val downloadQuality: Flow<AudioQuality> = dataStore.data
+        .catch { emit(emptyPreferences()) }
+        .map { prefs ->
+            val raw = prefs[PreferencesKeys.DOWNLOAD_QUALITY]
+            if (raw != null) AudioQuality.fromString(raw) else AudioQuality.HIGH
+        }
+
+    val downloadSafTreeUri: Flow<String?> = dataStore.data
+        .catch { emit(emptyPreferences()) }
+        .map { prefs -> prefs[PreferencesKeys.DOWNLOAD_SAF_TREE_URI]?.takeIf { it.isNotBlank() } }
+
+    val downloadWifiOnly: Flow<Boolean> = dataStore.data
+        .catch { emit(emptyPreferences()) }
+        .map { prefs -> prefs[PreferencesKeys.DOWNLOAD_WIFI_ONLY] ?: false }
+
+    val downloadAutoResume: Flow<Boolean> = dataStore.data
+        .catch { emit(emptyPreferences()) }
+        .map { prefs -> prefs[PreferencesKeys.DOWNLOAD_AUTO_RESUME] ?: true }
+
+    val mobileAudioQuality: Flow<AudioQuality> = dataStore.data
+        .catch { emit(emptyPreferences()) }
+        .map { prefs ->
+            migrateNetworkAudioQuality(
+                specificRaw = prefs[PreferencesKeys.MOBILE_AUDIO_QUALITY],
+                legacyRaw = prefs[PreferencesKeys.AUDIO_QUALITY]
+            )
         }
 
     val repeatMode: Flow<PlaybackRepeatMode> = dataStore.data
@@ -96,7 +156,7 @@ class LofiQPreferences @Inject constructor(
 
     val fullScreenArtworkEnabled: Flow<Boolean> = dataStore.data
         .catch { emit(emptyPreferences()) }
-        .map { prefs -> prefs[PreferencesKeys.FULL_SCREEN_ARTWORK_ENABLED] ?: true }
+        .map { prefs -> prefs[PreferencesKeys.FULL_SCREEN_ARTWORK_ENABLED] ?: false }
 
     val isYouTubeBannerPermanentlyDismissed: Flow<Boolean> = dataStore.data
         .catch { emit(emptyPreferences()) }
@@ -119,6 +179,14 @@ class LofiQPreferences @Inject constructor(
         .catch { emit(emptyPreferences()) }
         .map { prefs -> prefs[PreferencesKeys.WAS_EXPLICITLY_STOPPED] ?: false }
 
+    val smartAutoplayEnabled: Flow<Boolean> = dataStore.data
+        .catch { emit(emptyPreferences()) }
+        .map { prefs -> prefs[PreferencesKeys.SMART_AUTOPLAY_ENABLED] ?: true }
+
+    val queueSessionMetadataJson: Flow<String?> = dataStore.data
+        .catch { emit(emptyPreferences()) }
+        .map { prefs -> prefs[PreferencesKeys.QUEUE_SESSION_METADATA_JSON] }
+
     val appIconTheme: Flow<String> = dataStore.data
         .catch { emit(emptyPreferences()) }
         .map { prefs -> prefs[PreferencesKeys.APP_ICON_THEME] ?: "purple" }
@@ -126,6 +194,61 @@ class LofiQPreferences @Inject constructor(
     val customBrandColor: Flow<String?> = dataStore.data
         .catch { emit(emptyPreferences()) }
         .map { prefs -> prefs[PreferencesKeys.CUSTOM_BRAND_COLOR] }
+
+    val onboardingCompletedRaw: Flow<Boolean?> = dataStore.data
+        .catch { emit(emptyPreferences()) }
+        .map { prefs -> prefs[PreferencesKeys.ONBOARDING_COMPLETED] }
+
+    val onboardingCompleted: Flow<Boolean> = onboardingCompletedRaw.map { it ?: false }
+
+    val preferenceAccountScope: Flow<String> = dataStore.data
+        .catch { emit(emptyPreferences()) }
+        .map { prefs -> prefs[PreferencesKeys.PREFERENCE_ACCOUNT_SCOPE]?.takeIf { it.isNotBlank() } ?: "guest" }
+
+    val equalizerEnabled: Flow<Boolean> = dataStore.data
+        .catch { emit(emptyPreferences()) }
+        .map { prefs -> prefs[PreferencesKeys.EQUALIZER_ENABLED] ?: false }
+
+    val dspSettings: Flow<com.lofiq.core.audio.dsp.PersistedDspSettings> = dataStore.data
+        .catch { emit(emptyPreferences()) }
+        .map { prefs ->
+            val rawJson = prefs[PreferencesKeys.DSP_SETTINGS_JSON]
+            val legacyEnabled = prefs[PreferencesKeys.EQUALIZER_ENABLED] ?: false
+            decodePersistedDspSettings(rawJson, legacyEnabled)
+        }
+
+    suspend fun setEqualizerEnabled(enabled: Boolean) {
+        dataStore.edit { prefs ->
+            prefs[PreferencesKeys.EQUALIZER_ENABLED] = enabled
+            val current = decodePersistedDspSettings(prefs[PreferencesKeys.DSP_SETTINGS_JSON], enabled)
+            prefs[PreferencesKeys.DSP_SETTINGS_JSON] = dspJson.encodeToString(current.copy(isEnabled = enabled))
+        }
+    }
+
+    suspend fun saveDspSettings(settings: com.lofiq.core.audio.dsp.PersistedDspSettings) {
+        dataStore.edit { prefs ->
+            prefs[PreferencesKeys.EQUALIZER_ENABLED] = settings.isEnabled
+            prefs[PreferencesKeys.DSP_SETTINGS_JSON] = dspJson.encodeToString(settings)
+        }
+    }
+
+    val preferredMusicLanguages: Flow<List<String>> = dataStore.data
+        .catch { emit(emptyPreferences()) }
+        .map { prefs ->
+            val scope = prefs[PreferencesKeys.PREFERENCE_ACCOUNT_SCOPE]?.takeIf { it.isNotBlank() } ?: "guest"
+            val scopedKey = stringPreferencesKey("preferred_music_languages_$scope")
+            val raw = prefs[scopedKey] ?: prefs[PreferencesKeys.PREFERRED_LANGUAGES_CSV]
+            parsePreferenceList(raw)
+        }
+
+    val preferredMusicArtists: Flow<List<String>> = dataStore.data
+        .catch { emit(emptyPreferences()) }
+        .map { prefs ->
+            val scope = prefs[PreferencesKeys.PREFERENCE_ACCOUNT_SCOPE]?.takeIf { it.isNotBlank() } ?: "guest"
+            val scopedKey = stringPreferencesKey("preferred_music_artists_$scope")
+            val raw = prefs[scopedKey] ?: prefs[PreferencesKeys.PREFERRED_ARTISTS_CSV]
+            parsePreferenceList(raw)
+        }
 
     suspend fun setCrossfadeDurationSec(seconds: Int) {
         dataStore.edit { prefs ->
@@ -142,6 +265,18 @@ class LofiQPreferences @Inject constructor(
     suspend fun setAudioQuality(quality: AudioQuality) {
         dataStore.edit { prefs ->
             prefs[PreferencesKeys.AUDIO_QUALITY] = quality.name
+        }
+    }
+
+    suspend fun setWifiAudioQuality(quality: AudioQuality) {
+        dataStore.edit { prefs ->
+            prefs[PreferencesKeys.WIFI_AUDIO_QUALITY] = quality.name
+        }
+    }
+
+    suspend fun setMobileAudioQuality(quality: AudioQuality) {
+        dataStore.edit { prefs ->
+            prefs[PreferencesKeys.MOBILE_AUDIO_QUALITY] = quality.name
         }
     }
 
@@ -220,5 +355,192 @@ class LofiQPreferences @Inject constructor(
         dataStore.edit { prefs ->
             prefs[PreferencesKeys.WAS_EXPLICITLY_STOPPED] = stopped
         }
+    }
+
+    suspend fun setSmartAutoplayEnabled(enabled: Boolean) {
+        dataStore.edit { prefs ->
+            prefs[PreferencesKeys.SMART_AUTOPLAY_ENABLED] = enabled
+        }
+    }
+
+    suspend fun saveQueueSessionMetadata(jsonPayload: String?) {
+        dataStore.edit { prefs ->
+            if (jsonPayload.isNullOrBlank()) {
+                prefs.remove(PreferencesKeys.QUEUE_SESSION_METADATA_JSON)
+            } else {
+                prefs[PreferencesKeys.QUEUE_SESSION_METADATA_JSON] = jsonPayload
+            }
+        }
+    }
+
+    suspend fun saveMusicOnboardingPreferences(
+        languages: List<String>,
+        artists: List<String>,
+        completed: Boolean = true,
+        accountScope: String? = null
+    ) {
+        dataStore.edit { prefs ->
+            val activeScope = accountScope?.takeIf { it.isNotBlank() }
+                ?: prefs[PreferencesKeys.PREFERENCE_ACCOUNT_SCOPE]?.takeIf { it.isNotBlank() }
+                ?: "guest"
+            prefs[PreferencesKeys.PREFERENCE_ACCOUNT_SCOPE] = activeScope
+            prefs[PreferencesKeys.ONBOARDING_COMPLETED] = completed
+
+            val cleanLangs = languages.map { it.trim() }.filter { it.isNotBlank() }.distinct()
+            val cleanArtists = artists.map { it.trim() }.filter { it.isNotBlank() }.distinct()
+
+            prefs[stringPreferencesKey("preferred_music_languages_$activeScope")] = cleanLangs.joinToString(LIST_DELIMITER)
+            prefs[stringPreferencesKey("preferred_music_artists_$activeScope")] = cleanArtists.joinToString(LIST_DELIMITER)
+            if (activeScope == "guest") {
+                prefs[PreferencesKeys.PREFERRED_LANGUAGES_CSV] = cleanLangs.joinToString(LIST_DELIMITER)
+                prefs[PreferencesKeys.PREFERRED_ARTISTS_CSV] = cleanArtists.joinToString(LIST_DELIMITER)
+            }
+        }
+    }
+
+    suspend fun bootstrapExistingUserIfNeeded(
+        inferredLanguages: List<String>,
+        inferredArtists: List<String>,
+        accountScope: String = "guest"
+    ) {
+        dataStore.edit { prefs ->
+            if (prefs[PreferencesKeys.ONBOARDING_COMPLETED] != null) return@edit
+            val scope = accountScope.takeIf { it.isNotBlank() } ?: "guest"
+            prefs[PreferencesKeys.PREFERENCE_ACCOUNT_SCOPE] = scope
+            prefs[PreferencesKeys.ONBOARDING_COMPLETED] = true
+
+            val langKey = stringPreferencesKey("preferred_music_languages_$scope")
+            if (prefs[langKey].isNullOrBlank() && inferredLanguages.isNotEmpty()) {
+                val joined = inferredLanguages.map { it.trim() }.filter { it.isNotBlank() }.distinct().joinToString(LIST_DELIMITER)
+                prefs[langKey] = joined
+                if (scope == "guest") prefs[PreferencesKeys.PREFERRED_LANGUAGES_CSV] = joined
+            }
+
+            val artistKey = stringPreferencesKey("preferred_music_artists_$scope")
+            if (prefs[artistKey].isNullOrBlank() && inferredArtists.isNotEmpty()) {
+                val joined = inferredArtists.map { it.trim() }.filter { it.isNotBlank() }.distinct().joinToString(LIST_DELIMITER)
+                prefs[artistKey] = joined
+                if (scope == "guest") prefs[PreferencesKeys.PREFERRED_ARTISTS_CSV] = joined
+            }
+        }
+    }
+
+    suspend fun setPreferenceAccountScope(scope: String) {
+        dataStore.edit { prefs ->
+            prefs[PreferencesKeys.PREFERENCE_ACCOUNT_SCOPE] = scope.takeIf { it.isNotBlank() } ?: "guest"
+        }
+    }
+
+    suspend fun setDownloadQuality(quality: AudioQuality) {
+        dataStore.edit { prefs ->
+            prefs[PreferencesKeys.DOWNLOAD_QUALITY] = quality.name
+        }
+    }
+
+    suspend fun setDownloadSafTreeUri(uriString: String?) {
+        dataStore.edit { prefs ->
+            if (uriString.isNullOrBlank()) {
+                prefs.remove(PreferencesKeys.DOWNLOAD_SAF_TREE_URI)
+            } else {
+                prefs[PreferencesKeys.DOWNLOAD_SAF_TREE_URI] = uriString
+            }
+        }
+    }
+
+    suspend fun setDownloadWifiOnly(wifiOnly: Boolean) {
+        dataStore.edit { prefs ->
+            prefs[PreferencesKeys.DOWNLOAD_WIFI_ONLY] = wifiOnly
+        }
+    }
+
+    suspend fun setDownloadAutoResume(autoResume: Boolean) {
+        dataStore.edit { prefs ->
+            prefs[PreferencesKeys.DOWNLOAD_AUTO_RESUME] = autoResume
+        }
+    }
+
+    val lyricsTranslationLanguage: Flow<String> = dataStore.data
+        .catch { emit(emptyPreferences()) }
+        .map { prefs -> prefs[PreferencesKeys.LYRICS_TRANSLATION_LANGUAGE]?.takeIf { it.isNotBlank() } ?: "en" }
+
+    suspend fun setLyricsTranslationLanguage(langTag: String) {
+        dataStore.edit { prefs ->
+            prefs[PreferencesKeys.LYRICS_TRANSLATION_LANGUAGE] = langTag.trim().lowercase().ifBlank { "en" }
+        }
+    }
+
+    suspend fun getLyricsTimingOffsetMs(canonicalKey: String): Long {
+        if (canonicalKey.isBlank()) return 0L
+        var result = 0L
+        dataStore.edit { prefs ->
+            val map = decodeLyricsOffsets(prefs[PreferencesKeys.LYRICS_TIMING_OFFSETS_JSON])
+            result = (map[canonicalKey] ?: 0L).coerceIn(-5_000L, 5_000L)
+        }
+        return result
+    }
+
+    suspend fun setLyricsTimingOffsetMs(canonicalKey: String, offsetMs: Long) {
+        if (canonicalKey.isBlank()) return
+        val clamped = offsetMs.coerceIn(-5_000L, 5_000L)
+        dataStore.edit { prefs ->
+            val map = decodeLyricsOffsets(prefs[PreferencesKeys.LYRICS_TIMING_OFFSETS_JSON]).toMutableMap()
+            if (clamped == 0L) {
+                map.remove(canonicalKey)
+            } else {
+                map[canonicalKey] = clamped
+                while (map.size > 100) {
+                    val oldestKey = map.keys.firstOrNull() ?: break
+                    map.remove(oldestKey)
+                }
+            }
+            prefs[PreferencesKeys.LYRICS_TIMING_OFFSETS_JSON] = dspJson.encodeToString(map)
+        }
+    }
+
+    private companion object {
+        const val LIST_DELIMITER = "||"
+        val dspJson = kotlinx.serialization.json.Json {
+            ignoreUnknownKeys = true
+            encodeDefaults = true
+        }
+
+        fun decodeLyricsOffsets(rawJson: String?): LinkedHashMap<String, Long> {
+            if (rawJson.isNullOrBlank()) return LinkedHashMap()
+            return runCatching {
+                dspJson.decodeFromString<Map<String, Long>>(rawJson)
+                    .entries
+                    .associateTo(LinkedHashMap()) { it.key to it.value }
+            }.getOrElse { LinkedHashMap() }
+        }
+
+        fun decodePersistedDspSettings(
+            rawJson: String?,
+            legacyEnabled: Boolean
+        ): com.lofiq.core.audio.dsp.PersistedDspSettings {
+            if (rawJson.isNullOrBlank()) {
+                return com.lofiq.core.audio.dsp.PersistedDspSettings(isEnabled = legacyEnabled)
+            }
+            return runCatching {
+                dspJson.decodeFromString<com.lofiq.core.audio.dsp.PersistedDspSettings>(rawJson)
+            }.getOrElse {
+                com.lofiq.core.audio.dsp.PersistedDspSettings(isEnabled = legacyEnabled)
+            }
+        }
+    }
+
+    private fun parsePreferenceList(raw: String?): List<String> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return raw.split(LIST_DELIMITER).map { it.trim() }.filter { it.isNotBlank() }.distinct()
+    }
+}
+
+internal fun migrateNetworkAudioQuality(
+    specificRaw: String?,
+    legacyRaw: String?
+): AudioQuality {
+    return when {
+        specificRaw != null -> AudioQuality.fromString(specificRaw)
+        legacyRaw != null -> AudioQuality.fromString(legacyRaw)
+        else -> AudioQuality.DEFAULT
     }
 }

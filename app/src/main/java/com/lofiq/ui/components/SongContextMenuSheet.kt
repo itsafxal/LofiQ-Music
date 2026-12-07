@@ -200,27 +200,61 @@ fun SongContextMenuSheet(
 
             Spacer(modifier = Modifier.height(8.dp))
 
+            // Action 2b: Start Song Radio
+            ContextMenuActionRow(
+                icon = Icons.Rounded.Radio,
+                title = "Start Song Radio",
+                subtitle = "Create a continuous context-matched queue",
+                iconTint = AccentWhite,
+                onClick = {
+                    haptics.play(Haptic.Select)
+                    playbackEngine.playSong(song, sourceType = com.lofiq.core.model.QueueSourceType.SONG_RADIO)
+                    Toast.makeText(context, "Starting radio: ${song.title}", Toast.LENGTH_SHORT).show()
+                    onDismiss()
+                }
+            )
+
+            Spacer(modifier = Modifier.height(8.dp))
+
             // Action 3: Download
-            val isDownloading = downloadInfo?.state == DownloadState.DOWNLOADING
-            val isFailed = downloadInfo?.state == DownloadState.FAILED
+            val dlState = downloadInfo?.state ?: DownloadState.IDLE
+            val isDownloading = dlState == DownloadState.DOWNLOADING ||
+                dlState == DownloadState.RESOLVING ||
+                dlState == DownloadState.VERIFYING ||
+                dlState == DownloadState.QUEUED
+            val isWaitingForNetwork = dlState == DownloadState.WAITING_FOR_NETWORK ||
+                dlState == DownloadState.WAITING_FOR_WIFI
+            val isPaused = dlState == DownloadState.PAUSED
+            val isFailed = dlState == DownloadState.FAILED
             val progress = downloadInfo?.progress ?: 0f
 
             val downloadTitle = when {
                 isDownloaded -> "Downloaded"
+                dlState == DownloadState.WAITING_FOR_WIFI -> "Waiting for Wi-Fi…"
+                isWaitingForNetwork -> "Waiting for internet…"
+                isPaused -> "Paused (${(progress * 100).toInt()}%)"
+                dlState == DownloadState.QUEUED -> "Queued for download"
+                dlState == DownloadState.RESOLVING -> "Preparing download…"
+                dlState == DownloadState.VERIFYING -> "Verifying audio…"
                 isDownloading -> "Downloading (${(progress * 100).toInt()}%)"
                 isFailed -> "Retry Download"
                 else -> "Download"
             }
 
             val downloadSubtitle = when {
-                isDownloaded -> "Available offline in Music/LofiQ"
-                isDownloading -> "Saving track to device storage..."
-                isFailed -> "Download failed. Tap to try again"
+                isDownloaded -> "Available offline in your LofiQ library"
+                dlState == DownloadState.WAITING_FOR_WIFI -> "Wi-Fi Only mode active — resumes automatically on Wi-Fi"
+                isWaitingForNetwork -> "Will resume automatically when back online"
+                isPaused -> "Tap to resume offline download"
+                isDownloading -> "Saving verified offline track..."
+                isFailed -> downloadInfo?.errorMessage ?: "Download failed. Tap to try again"
                 else -> "Save to device for offline playback"
             }
 
             val downloadIcon: ImageVector = when {
                 isDownloaded -> Icons.Rounded.CheckCircle
+                isWaitingForNetwork -> Icons.Rounded.CloudSync
+                isPaused -> Icons.Rounded.PlayArrow
                 isDownloading -> Icons.Rounded.Downloading
                 isFailed -> Icons.Rounded.ErrorOutline
                 else -> Icons.Rounded.CloudDownload
@@ -228,6 +262,8 @@ fun SongContextMenuSheet(
 
             val downloadIconTint = when {
                 isDownloaded -> BrandTeal
+                isWaitingForNetwork -> Color(0xFFFBBF24)
+                isPaused -> Color(0xFFFBBF24)
                 isDownloading -> Color(0xFFC084FC)
                 isFailed -> Color(0xFFEF4444)
                 else -> AccentWhite
@@ -253,8 +289,20 @@ fun SongContextMenuSheet(
                     if (isDownloaded) {
                         Toast.makeText(context, "'${song.title}' is already downloaded", Toast.LENGTH_SHORT).show()
                     } else if (downloadManager != null) {
-                        downloadManager.downloadSong(song)
-                        Toast.makeText(context, "Starting download: ${song.title}", Toast.LENGTH_SHORT).show()
+                        when {
+                            isPaused -> {
+                                downloadManager.resumeDownload(song.id)
+                                Toast.makeText(context, "Resuming download: ${song.title}", Toast.LENGTH_SHORT).show()
+                            }
+                            isDownloading -> {
+                                downloadManager.pauseDownload(song.id)
+                                Toast.makeText(context, "Paused download: ${song.title}", Toast.LENGTH_SHORT).show()
+                            }
+                            else -> {
+                                downloadManager.downloadSong(song)
+                                Toast.makeText(context, "Queued download: ${song.title}", Toast.LENGTH_SHORT).show()
+                            }
+                        }
                     } else {
                         Toast.makeText(context, "Download service unavailable", Toast.LENGTH_SHORT).show()
                     }

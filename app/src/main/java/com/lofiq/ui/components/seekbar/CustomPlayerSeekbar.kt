@@ -17,6 +17,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.setProgress
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
 import com.lofiq.core.model.SeekbarStyle
 import com.lofiq.ui.components.AnimatedWaveformSeekbar
@@ -63,7 +69,12 @@ fun CustomPlayerSeekbar(
                 secondaryColor = secondaryColor,
                 onSeek = onSeek,
                 onSeeking = onSeeking,
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .semantics {
+                        contentDescription = "Playback position"
+                        stateDescription = "${(progress.coerceIn(0f, 1f) * 100f).toInt()}%"
+                    }
             )
         }
         return
@@ -124,7 +135,12 @@ fun CustomPlayerSeekbar(
                     activeTrackColor = animActiveColor,
                     inactiveTrackColor = animInactiveColor
                 ),
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .semantics {
+                        contentDescription = "Playback position"
+                        stateDescription = "${(progress.coerceIn(0f, 1f) * 100f).toInt()}%"
+                    }
             )
         }
         return
@@ -159,6 +175,17 @@ fun CustomPlayerSeekbar(
         modifier = modifier
             .fillMaxWidth()
             .height(48.dp)
+            .semantics {
+                contentDescription = "Playback position"
+                stateDescription = "${(displayFraction * 100f).toInt()}%"
+                progressBarRangeInfo = ProgressBarRangeInfo(displayFraction, 0f..1f)
+                setProgress { target ->
+                    val clamped = target.coerceIn(0f, 1f)
+                    val dur = currentDuration.coerceAtLeast(1L)
+                    currentOnSeek((clamped * dur).toLong().coerceIn(0L, dur))
+                    true
+                }
+            }
             .pointerInput(currentDuration) {
                 detectTapGestures(
                     onPress = { offset ->

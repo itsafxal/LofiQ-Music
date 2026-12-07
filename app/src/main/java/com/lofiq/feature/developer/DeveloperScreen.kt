@@ -41,6 +41,7 @@ import com.lofiq.BuildConfig
 import com.lofiq.R
 import com.lofiq.ui.haptics.Haptic
 import com.lofiq.ui.haptics.rememberHaptics
+import com.lofiq.ui.components.glass.ApplyDialogWindowBackdropBlur
 import com.lofiq.ui.theme.*
 
 private val MonochromeCard = Color(0xFF0F0F0F)
@@ -61,9 +62,6 @@ fun DeveloperScreen(
 
     var adminTapCount by remember { mutableIntStateOf(0) }
     var lastTapTime by remember { mutableLongStateOf(0L) }
-    var showAdminPasscodeDialog by remember { mutableStateOf(false) }
-    var adminPasscodeInput by remember { mutableStateOf("") }
-    var adminPasscodeError by remember { mutableStateOf(false) }
 
     BackHandler {
         onNavigateBack()
@@ -406,28 +404,27 @@ fun DeveloperScreen(
             Spacer(modifier = Modifier.height(26.dp))
 
             // ==========================================
-            // ABOUT LOFIQ ARCHITECTURE CARD (Secret Diagnostics Entry)
+            // ABOUT LOFIQ ARCHITECTURE CARD
+            // Privileged engine diagnostics remain strictly confined to DEBUG builds (no hardcoded PIN).
             // ==========================================
             Surface(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(18.dp))
-                    .clickable {
-                        val now = System.currentTimeMillis()
-                        if (now - lastTapTime > 3000) {
-                            adminTapCount = 1
+                    .let { baseModifier ->
+                        if (BuildConfig.DEBUG && onNavigateToDiagnostics != null) {
+                            baseModifier.clickable {
+                                val now = System.currentTimeMillis()
+                                adminTapCount = if (now - lastTapTime > 3000) 1 else adminTapCount + 1
+                                lastTapTime = now
+                                if (adminTapCount >= 7) {
+                                    haptics.play(Haptic.ToggleOn)
+                                    adminTapCount = 0
+                                    onNavigateToDiagnostics.invoke()
+                                }
+                            }
                         } else {
-                            adminTapCount++
-                        }
-                        lastTapTime = now
-
-                        // Completely silent - NO countdown notifications or toasts!
-                        if (adminTapCount >= 7) {
-                            haptics.play(Haptic.ToggleOn)
-                            adminTapCount = 0
-                            adminPasscodeInput = ""
-                            adminPasscodeError = false
-                            showAdminPasscodeDialog = true
+                            baseModifier
                         }
                     },
                 shape = RoundedCornerShape(18.dp),
@@ -469,99 +466,6 @@ fun DeveloperScreen(
             }
 
             Spacer(modifier = Modifier.height(16.dp))
-        }
-
-        // Secret Admin Diagnostics Passcode Dialog
-        if (showAdminPasscodeDialog) {
-            AlertDialog(
-                onDismissRequest = {
-                    showAdminPasscodeDialog = false
-                    adminPasscodeInput = ""
-                    adminPasscodeError = false
-                },
-                title = {
-                    Text(
-                        text = "Admin Diagnostics",
-                        style = MaterialTheme.typography.titleMedium.copy(
-                            fontWeight = FontWeight.Bold,
-                            color = AccentWhite
-                        )
-                    )
-                },
-                text = {
-                    Column {
-                        Text(
-                            text = "Enter developer authorization key to open system & provider diagnostics.",
-                            style = MaterialTheme.typography.bodySmall.copy(
-                                color = TextSecondary,
-                                fontSize = 12.sp
-                            )
-                        )
-                        Spacer(modifier = Modifier.height(14.dp))
-                        OutlinedTextField(
-                            value = adminPasscodeInput,
-                            onValueChange = { input ->
-                                if (input.length <= 6 && input.all { it.isDigit() }) {
-                                    adminPasscodeInput = input
-                                    adminPasscodeError = false
-                                    if (input == "260626") {
-                                        showAdminPasscodeDialog = false
-                                        adminPasscodeInput = ""
-                                        onNavigateToDiagnostics?.invoke()
-                                    }
-                                }
-                            },
-                            visualTransformation = PasswordVisualTransformation(),
-                            singleLine = true,
-                            placeholder = { Text("6-digit PIN", color = TextSecondary) },
-                            isError = adminPasscodeError,
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedBorderColor = AccentWhite,
-                                unfocusedBorderColor = MonochromeBorder,
-                                focusedTextColor = AccentWhite,
-                                unfocusedTextColor = AccentWhite
-                            ),
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        if (adminPasscodeError) {
-                            Spacer(modifier = Modifier.height(6.dp))
-                            Text(
-                                text = "Invalid passcode",
-                                color = Color(0xFFFF453A),
-                                style = MaterialTheme.typography.labelSmall
-                            )
-                        }
-                    }
-                },
-                confirmButton = {
-                    TextButton(
-                        onClick = {
-                            if (adminPasscodeInput == "260626") {
-                                showAdminPasscodeDialog = false
-                                adminPasscodeInput = ""
-                                onNavigateToDiagnostics?.invoke()
-                            } else {
-                                adminPasscodeError = true
-                            }
-                        }
-                    ) {
-                        Text("Unlock", color = AccentWhite, fontWeight = FontWeight.Bold)
-                    }
-                },
-                dismissButton = {
-                    TextButton(
-                        onClick = {
-                            showAdminPasscodeDialog = false
-                            adminPasscodeInput = ""
-                            adminPasscodeError = false
-                        }
-                    ) {
-                        Text("Cancel", color = TextSecondary)
-                    }
-                },
-                containerColor = Color(0xFF141416),
-                shape = RoundedCornerShape(20.dp)
-            )
         }
     }
 }

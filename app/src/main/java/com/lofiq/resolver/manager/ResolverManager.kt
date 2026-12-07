@@ -2,6 +2,7 @@ package com.lofiq.resolver.manager
 
 import com.lofiq.core.common.DispatcherProvider
 import com.lofiq.core.common.LofiQLogger
+import com.lofiq.core.model.AudioQuality
 import com.lofiq.resolver.cache.ResolutionCache
 import com.lofiq.resolver.core.*
 import com.lofiq.resolver.providers.ProviderAdapter
@@ -23,20 +24,30 @@ class ResolverManager @Inject constructor(
     private val inFlightResolutions = ConcurrentHashMap<String, Deferred<ResolutionResult>>()
     private val managerScope = CoroutineScope(SupervisorJob() + dispatchers.io)
 
+    suspend fun invalidateCache(songId: String, quality: AudioQuality) {
+        cache.invalidate("${songId}_${quality.name}")
+    }
+
     override suspend fun resolve(request: ResolveRequest): ResolutionResult = withContext(dispatchers.io) {
         val reqId = request.requestId ?: UUID.randomUUID().toString().take(8)
         val cacheKey = "${request.songId}_${request.preferredQuality.name}"
         val startTime = System.currentTimeMillis()
 
-        // 1. Check Resolution Cache (Memory + DB)
+        // 1. Check Resolution Cache (Memory + DB) with strict recording & policy identity validation
         val cached = cache.get(cacheKey)
-        if (cached != null) {
+        if (cached != null && isCacheEntryCompatible(request, cached)) {
             val duration = System.currentTimeMillis() - startTime
             LofiQLogger.i(
                 LofiQLogger.Category.RESOLVER,
                 "[RESOLVER][reqId=$reqId] CACHE_HIT songId=${request.songId} provider=${cached.providerId} duration=${duration}ms bitrate=${cached.bitrateKbps}kbps mime=${cached.mimeType}"
             )
             return@withContext cached.copy(requestId = reqId)
+        } else if (cached != null) {
+            LofiQLogger.w(
+                LofiQLogger.Category.RESOLVER,
+                "[RESOLVER][reqId=$reqId] CACHE_REJECTED_IDENTITY songId=${request.songId} cachedSongId=${cached.songId} cachedProvider=${cached.providerId}"
+            )
+            cache.invalidate(cacheKey)
         }
 
         // 2. In-flight Request Deduplication
@@ -74,27 +85,36 @@ class ResolverManager @Inject constructor(
         )
 
         return withTimeoutOrNull(request.timeoutMs) {
-            val isYouTubeId = request.songId.length == 11 && !request.songId.contains(" ") && !request.songId.all { it.isDigit() }
-            val isJioSaavnId = request.providerHint == "jiosaavn" || (request.songId.all { it.isDigit() } && request.songId.length >= 6)
+            val extractedYoutubeId = TrackIdentityMatcher.extractYouTubeVideoId(request.songId)
+            val isExplicitYtId = TrackIdentityMatcher.isExplicitYouTubeId(request.songId)
+            val isJioSaavnId = request.providerHint == "jiosaavn" ||
+                (!isExplicitYtId && request.songId.all { it.isDigit() } && request.songId.length >= 6)
 
-            // Strict Priority Order:
-            // Priority 1: JioSaavn (320kbps Direct High Fidelity)
-            // Priority 2: Custom InnerTube (Instant 600ms Authenticated YouTube extraction)
-            // Priority 3: Piped Mirror / Direct HTTP Provider
+            // Priority preserves user-selected source first (exact YouTube ID for YouTube tracks,
+            // direct JioSaavn 320kbps ID/match for JioSaavn tracks), falling back strictly via identity verification.
             val eligibleProviders = providers
                 .filter { it.canHandle(request) }
                 .sortedWith(
                     compareBy { provider ->
                         when {
                             request.providerHint != null && provider.providerId == request.providerHint -> 0
-                            request.providerHint != null && provider.providerId != request.providerHint -> 10
-                            // Priority 0: JioSaavn 320kbps Direct High Fidelity (Zero bot restrictions, sub-second resolution)
-                            request.songTitle.isNotBlank() && provider.providerId == "jiosaavn" -> 1
+                            isExplicitYtId && provider.providerId == "youtube" -> 1
                             isJioSaavnId && provider.providerId == "jiosaavn" -> 1
-                            provider.providerId == "youtube" -> 2
-                            provider.providerId == "piped" -> 3
-                            provider.providerId == "direct_http" -> 4
-                            else -> 5
+                            request.providerHint != null && provider.providerId != request.providerHint -> {
+                                when (provider.providerId) {
+                                    "jiosaavn" -> 10
+                                    "youtube" -> 11
+                                    "piped" -> 12
+                                    "direct_http" -> 13
+                                    else -> 14
+                                }
+                            }
+                            request.songTitle.isNotBlank() && provider.providerId == "jiosaavn" -> 2
+                            extractedYoutubeId != null && provider.providerId == "youtube" -> 2
+                            provider.providerId == "youtube" -> 3
+                            provider.providerId == "piped" -> 4
+                            provider.providerId == "direct_http" -> 5
+                            else -> 6
                         }
                     }
                 )
@@ -107,16 +127,22 @@ class ResolverManager @Inject constructor(
 
             val attemptSummaries = mutableListOf<ProviderAttemptSummary>()
 
-            for (provider in eligibleProviders) {
+            for ((providerIndex, provider) in eligibleProviders.withIndex()) {
+                val hasRemainingFallback = request.allowFallback && providerIndex < eligibleProviders.lastIndex
                 val providerStart = System.currentTimeMillis()
                 var retryCount = 0
-                val maxRetries = 1 // Single retry bounded for transient network glitched connections
+                // Do not double-retry slow/blocked YouTube extractions when fallback providers (e.g., JioSaavn) await
+                val maxRetries = if (provider.providerId == "youtube" && hasRemainingFallback) 0 else 1
 
                 while (retryCount <= maxRetries) {
                     try {
                         val currentRemaining = request.timeoutMs - (System.currentTimeMillis() - pipelineStart)
                         val providerTimeout = when (provider.providerId) {
-                            "youtube" -> maxOf(8_000L, minOf(12_000L, currentRemaining))
+                            "youtube" -> if (hasRemainingFallback) {
+                                minOf(7_500L, maxOf(4_500L, currentRemaining - 3_500L))
+                            } else {
+                                maxOf(8_000L, minOf(12_000L, currentRemaining))
+                            }
                             else -> minOf(4_500L, maxOf(2_500L, currentRemaining))
                         }
 
@@ -152,8 +178,14 @@ class ResolverManager @Inject constructor(
                             break // Fall back to next eligible provider in priority chain
                         }
 
-                        // Store in ResolutionCache and return verified result
-                        val finalResult = result.copy(requestId = reqId)
+                        // Store in ResolutionCache anchored to request.songId and return verified result
+                        val finalResult = result.copy(
+                            songId = request.songId,
+                            requestId = reqId,
+                            resolvedTitle = result.resolvedTitle.ifBlank { request.songTitle },
+                            resolvedArtist = result.resolvedArtist.ifBlank { request.artistName },
+                            cachePolicyVersion = ResolutionResult.CURRENT_POLICY_VERSION
+                        )
                         cache.put(cacheKey, finalResult)
 
                         val totalDuration = System.currentTimeMillis() - pipelineStart
@@ -214,6 +246,35 @@ class ResolverManager @Inject constructor(
             )
             throw ResolverException.AllProvidersFailed(request.songId, attemptSummaries)
         } ?: throw ResolverException.Timeout(request.timeoutMs)
+    }
+
+    private fun isCacheEntryCompatible(request: ResolveRequest, cached: ResolutionResult): Boolean {
+        val songIdMatches = cached.songId == request.songId ||
+            cached.songId == TrackIdentityMatcher.extractYouTubeVideoId(request.songId)
+        if (!songIdMatches) return false
+        if (cached.isExpired || cached.cachePolicyVersion < ResolutionResult.CURRENT_POLICY_VERSION) return false
+        if (!request.allowFallback && request.providerHint != null && cached.providerId != request.providerHint) {
+            return false
+        }
+        if (cached.resolvedTitle.isNotBlank() && request.songTitle.isNotBlank()) {
+            val eval = TrackIdentityMatcher.evaluate(
+                requestedTitle = request.songTitle,
+                requestedArtist = request.artistName,
+                requestedDurationSec = request.durationSeconds,
+                candidate = TrackIdentityMatcher.CandidateTrack(
+                    providerId = cached.providerId,
+                    providerTrackId = cached.songId,
+                    title = cached.resolvedTitle,
+                    artist = cached.resolvedArtist,
+                    durationSeconds = cached.durationMs / 1000L,
+                    language = request.language
+                ),
+                requestedLanguage = request.language,
+                requestedAlbum = request.albumName
+            )
+            if (!eval.isAccepted) return false
+        }
+        return true
     }
 }
 

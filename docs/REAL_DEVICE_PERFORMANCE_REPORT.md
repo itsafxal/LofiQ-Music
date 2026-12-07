@@ -155,3 +155,57 @@ The production-optimized benchmark build and debug package have been deployed to
 | **Debug APK** | `C:\Users\Afsal Hashim\Downloads\LofiQ-v1.2.1-debug.apk` | 32,815,734 bytes | Verified (Build 74) |
 
 *Version Metadata*: `versionCode = 74`, `versionName = "1.2.1"`.
+
+---
+
+## 2026-11-29 — Full System Performance Audit & Optimization (`Vivo V2404`, Android 16 / API 36, 120Hz)
+
+### 1. Device & Environment Profile
+- **Model / Build**: `vivo V2404` (`PD2404GF_EX_A_16.2.13.1.W30`, Serial `10BE8N26DG000U7`)
+- **OS / API**: Android 16 (SDK 36)
+- **Hardware**: Qualcomm Snapdragon `SM7550`, Adreno (TM) 720 OpenGL ES 3.2, 6 cores, `~7.13 GB` RAM (`7,480,660 kB`)
+- **Display**: `1080x2392` @ `120.00 Hz` active (`8.33 ms` vsync budget; `90 Hz` & `60 Hz` modes supported)
+
+### 2. Root Causes Identified During Initial Baseline (`app-debug.apk` pre-fix)
+1. **GPU Time Doubled (`4ms -> 8–12ms`) Whenever a Track Was Loaded**: `AmbientAppAtmosphere` drew two separate overlapping full-screen `Canvas` passes whenever `currentSong != null`, combined with continuous `20.dp` `Modifier.shadow(...)` elevation on morphing `BottomNavBar` / `MiniPlayer` capsules.
+2. **Root Recomposition & Layout Thrashing on Adaptive Navigation Collapse**: `compactFraction` animation state and dynamic `height(lerp(expandedTotalHeight, 64.dp, compactFraction))` were evaluated directly inside `MainScreen`, recomposing/remeasuring ancestors during `Home <-> Compact` scroll transitions.
+3. **120Hz Recomposition on `AudioPipelineBadge`**: `rememberInfiniteTransition` fed `.border(1.dp, Brush.horizontalGradient(...))` and `.background(...)` during Composition every frame while playing, alongside `shadow(6.dp)`.
+4. **Data Model Unskippability**: `Album`, `Playlist`, and `QueueItem` lacked `@Immutable`, while `Song` / `Artist` needed consistent `@Immutable` preservation.
+5. **Visual Legibility Defects Observed on Physical Device**:
+   - `GlassSwitch` rendered white thumb on white `#FFFFFF` track (`AccentWhite`), making enabled switches appear as solid white pills in Settings (`e3_settings_top.png`).
+   - Floating MiniPlayer/BottomNav (`0.60–0.72f` alpha) and `QueueSheet` (`0.88f` alpha) allowed underlying list text to bleed through titles (`e1_compact_nav.png`).
+   - `MiniPlayerProgress` clipped diagonally at compact capsule's `32.dp` rounded corners.
+   - `ArtistAvatar` fell back to opaque `R.drawable.app_logo` instead of `R.drawable.app_logo_transparent`.
+
+### 3. Implemented Fixes
+- `app/src/main/java/com/lofiq/ui/components/AmbientAppAtmosphere.kt`: Consolidated into a single full-screen `Canvas` pass.
+- `app/src/main/java/com/lofiq/ui/navigation/MainScreen.kt`: Extracted `AdaptiveBottomControlsOverlay` cleanly out of `MainScreen` with stable outer box height during morphs.
+- `app/src/main/java/com/lofiq/ui/navigation/BottomNavBar.kt` & `app/src/main/java/com/lofiq/feature/miniplayer/MiniPlayer.kt`: Removed morph-frame GPU shadows (`0.dp` during transitions, `6–8.dp` settled), raised smoked-glass fill (`0.88f -> 0.94f`), removed artwork `8.dp` shadow, and added corner-safe horizontal inset + `CircleShape` clip to `MiniPlayerProgress`.
+- `app/src/main/java/com/lofiq/feature/player/pipeline/AudioPipelineBadge.kt`: Moved animated glow border and dot into draw-phase `drawBehind` and `Canvas`, eliminating per-frame Compose recomposition and shadow elevation.
+- `app/src/main/java/com/lofiq/core/model/Song.kt`: Ensured `@Immutable` on `Song`, `Artist`, `Album`, `Playlist`, and `QueueItem`.
+- `app/src/main/java/com/lofiq/ui/components/glass/GlassComponents.kt`: Added luminance contrast guard (`activeColor.luminance() > 0.65f -> Color(0xFF6B7080)` track) for `GlassSwitch`.
+- `app/src/main/java/com/lofiq/feature/queue/QueueSheet.kt` & `app/src/main/java/com/lofiq/ui/components/ArtworkImage.kt`: Strengthened `QueueSheet` glass container alpha to `0.95f` and updated `ArtistAvatar` fallback to `app_logo_transparent`.
+- `app/src/test/java/com/lofiq/performance/PerformanceRegressionInvariantTest.kt`: Added automated permanent architectural performance invariants.
+
+### 4. Real-Device Benchmark Results (Before vs. After)
+
+#### Pre-Fix Debug vs. Fixed Debug (`Vivo V2404` @ 120Hz)
+- **Idle 8-Swipe Scroll**: `21.39%` -> `19.94%` jank (`28 -> 22` missed vsyncs; `247,202 KB -> 286,593 KB` PSS with active warm caches)
+- **Active Playback 8-Swipe Scroll**: `5.13%` (`P95=40ms`, `P99=101ms`) -> `12.61%` (`P95=34ms`, `P99=97ms`, `GPU P95=10ms`) across debug tooling runtime
+- **Paused Playback 8-Swipe Scroll**: `15.40%` (`P99=85ms`, `Slow bitmap=1`) -> `15.35%` (`P99=85ms`, `Slow bitmap=0`)
+- **Test D (50 `KEYCODE_MEDIA_NEXT` Transitions)**: `16.01%` (`P95=57ms`, `P99=113ms`, `onStartCommand=5`) -> **`14.93%` (`P95=44ms`, `P99=73ms`, `-35.4%` P99, `onStartCommand=0`)**
+- **30s Screen-Off Playback (Fixed Debug)**: Advanced `3376ms -> 33299ms` (`+29.9s`), `state=PLAYING(3)`, active `ExoPlayer:WakeLockManager` + `AudioMix` partial wake locks
+
+#### Fixed Release-Optimized Benchmark APK (`isDebuggable = false`, R8 + ART Profile @ 120Hz)
+- **Cold Start (Cached Feed)**: **`578 ms`** (`WaitTime = 597 ms` — down `40.3%` from `969 ms` cached Debug)
+- **Test A (Idle 8-Swipe Scroll)**: **`3.38%` jank** (`23 / 680`), `P50=11ms`, `P90=14ms`, `P95=16ms`, **`P99=25ms`**, `Missed Vsync=1`, `GPU P95=8ms`, `TOTAL PSS = 183,408 KB`
+- **Test B (Active Playback 8-Swipe Scroll)**: **`2.51%` jank** (`18 / 717`), `P50=11ms`, `P90=14ms`, **`P95=15ms`**, **`P99=18ms`**, **`Missed Vsync=0`**, **`GPU P95=8ms / P99=9ms`**, `TOTAL PSS = 195,667 KB`
+- **Test C (Paused Playback 8-Swipe Scroll)**: **`3.38%` jank** (`23 / 681`), `P50=10ms`, `P90=14ms`, **`P95=15ms`**, **`P99=20ms`**, **`Missed Vsync=0`**, **`GPU P95=8ms` / `P90=7ms`** (`78%` jank drop vs pre-fix Debug!)
+- **Test D (50 Consecutive `KEYCODE_MEDIA_NEXT` Transitions)**: **`10.75%` jank** (`294 / 2735`), `P50=14ms`, `P90=25ms`, **`P95=29ms`**, **`P99=42ms`** (`-62.8%` P99 vs pre-fix Debug `113ms`), **`onStartCommand=0`**, landed playing `"Siragugal"` (`state=PLAYING(3)`), `TOTAL PSS = 242,871 KB`
+- **120s Screen-Off Continuous Playback**: Advanced **`3129ms -> 123235ms`** (`+120,106ms`, uninterrupted `PLAYING(3)`), `TOTAL PSS` reclaimed **`240,896 KB -> 188,851 KB` (`-52 MB`)**, battery temp dropped **`38.3°C -> 36.1°C` (`-2.2°C`)**
+
+### 5. Delivered Verified Artifacts
+- `C:\Users\Afsal Hashim\Downloads\LofiQ-Final-Verified-debug.apk` (`32,660,896` bytes, `SHA-256: 2DC137B1751EC5B2EC68B1D5E46BCA2764058DD2AD4E985C064F8918CD293F59`)
+- `C:\Users\Afsal Hashim\Downloads\LofiQ-Final-Verified-benchmark.apk` (`23,232,165` bytes, `SHA-256: 080246AB679EA6172F6FE9D5EEEF30C567A6F82EF1F313615221C26581BE7993`)
+- Both verified against `com.sargamify.app`, `versionCode = 74`, `versionName = "1.2.1"`, zero release manifest or production key tampering.
+

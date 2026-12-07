@@ -1,10 +1,15 @@
 package com.lofiq.data.spotify
 
 import android.content.Context
+import androidx.annotation.VisibleForTesting
 import androidx.datastore.core.DataStore
-import androidx.datastore.preferences.core.*
+import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.emptyPreferences
+import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStoreFile
-import kotlinx.coroutines.SupervisorJob
 import com.lofiq.auth.ProviderSyncStatus
 import com.lofiq.core.common.DispatcherProvider
 import com.lofiq.core.common.LofiQLogger
@@ -14,16 +19,29 @@ import com.lofiq.core.database.dao.SongDao
 import com.lofiq.core.database.entities.FavoriteEntity
 import com.lofiq.core.database.entities.PlaylistEntity
 import com.lofiq.core.database.entities.PlaylistSongCrossRef
-import com.lofiq.core.model.Song
+import com.lofiq.core.security.SecureCredentialStore
+import com.lofiq.core.security.SecureStorageException
+import com.lofiq.core.security.SecureStorageStatus
+import com.lofiq.core.security.SecurityRedactor
 import com.lofiq.data.repository.MusicRepository
 import com.lofiq.data.repository.toEntity
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -42,8 +60,8 @@ data class SpotifyAccount(
 }
 
 @Singleton
-class SpotifyAuthRepository @Inject constructor(
-    @ApplicationContext private val context: Context,
+class SpotifyAuthRepository @VisibleForTesting internal constructor(
+    private val context: Context,
     private val songDao: SongDao,
     private val favoriteDao: FavoriteDao,
     private val playlistDao: PlaylistDao,
@@ -51,15 +69,81 @@ class SpotifyAuthRepository @Inject constructor(
     private val spotifyImportHelper: SpotifyImportHelper,
     val tokenManager: SpotifyTokenManager,
     val spotifyWebClient: SpotifyWebClient,
-    private val dispatchers: DispatcherProvider
+    private val dispatchers: DispatcherProvider,
+    private val dataStore: DataStore<Preferences>,
+    private val secureCredentialStore: SecureCredentialStore,
+    private val transactionRunner: com.lofiq.core.database.safety.DatabaseTransactionRunner =
+        com.lofiq.core.database.safety.DatabaseTransactionRunner.DIRECT
 ) {
-    private val dataStore: DataStore<Preferences> = PreferenceDataStoreFactory.create(
-        scope = CoroutineScope(dispatchers.io + SupervisorJob()),
-        produceFile = { context.preferencesDataStoreFile("lofiq_spotify_preferences") }
+    @Inject
+    constructor(
+        @ApplicationContext context: Context,
+        songDao: SongDao,
+        favoriteDao: FavoriteDao,
+        playlistDao: PlaylistDao,
+        musicRepository: MusicRepository,
+        spotifyImportHelper: SpotifyImportHelper,
+        tokenManager: SpotifyTokenManager,
+        spotifyWebClient: SpotifyWebClient,
+        dispatchers: DispatcherProvider,
+        secureCredentialStore: SecureCredentialStore,
+        transactionRunner: com.lofiq.core.database.safety.DatabaseTransactionRunner
+    ) : this(
+        context = context,
+        songDao = songDao,
+        favoriteDao = favoriteDao,
+        playlistDao = playlistDao,
+        musicRepository = musicRepository,
+        spotifyImportHelper = spotifyImportHelper,
+        tokenManager = tokenManager,
+        spotifyWebClient = spotifyWebClient,
+        dispatchers = dispatchers,
+        dataStore = PreferenceDataStoreFactory.create(
+            scope = CoroutineScope(dispatchers.io + SupervisorJob()),
+            produceFile = { context.preferencesDataStoreFile("lofiq_spotify_preferences") }
+        ),
+        secureCredentialStore = secureCredentialStore,
+        transactionRunner = transactionRunner
     )
+
+    @VisibleForTesting
+    internal constructor(
+        context: Context,
+        songDao: SongDao,
+        favoriteDao: FavoriteDao,
+        playlistDao: PlaylistDao,
+        musicRepository: MusicRepository,
+        spotifyImportHelper: SpotifyImportHelper,
+        tokenManager: SpotifyTokenManager,
+        spotifyWebClient: SpotifyWebClient,
+        dispatchers: DispatcherProvider
+    ) : this(
+        context = context,
+        songDao = songDao,
+        favoriteDao = favoriteDao,
+        playlistDao = playlistDao,
+        musicRepository = musicRepository,
+        spotifyImportHelper = spotifyImportHelper,
+        tokenManager = tokenManager,
+        spotifyWebClient = spotifyWebClient,
+        dispatchers = dispatchers,
+        dataStore = PreferenceDataStoreFactory.create(
+            scope = CoroutineScope(dispatchers.io + SupervisorJob()),
+            produceFile = { context.preferencesDataStoreFile("lofiq_spotify_preferences") }
+        ),
+        secureCredentialStore = SecureCredentialStore.getOrCreateForJvmTest(context, dispatchers)
+    )
+
+    companion object {
+        internal const val SECURE_KEY_SPOTIFY_COOKIES = "spotify_session_cookies"
+        internal const val SECURE_KEY_SPOTIFY_EMAIL = "spotify_user_email"
+        internal const val SECURE_KEY_SPOTIFY_USER_ID = "spotify_user_id"
+    }
 
     private val _spotifySyncStatus = MutableStateFlow<ProviderSyncStatus>(ProviderSyncStatus.Idle)
     val spotifySyncStatus: StateFlow<ProviderSyncStatus> = _spotifySyncStatus.asStateFlow()
+
+    val secureStorageStatus: StateFlow<SecureStorageStatus> = secureCredentialStore.status
 
     private object PreferencesKeys {
         val COOKIES = stringPreferencesKey("spotify_cookies")
@@ -71,47 +155,104 @@ class SpotifyAuthRepository @Inject constructor(
         val IS_LOGGED_IN = booleanPreferencesKey("spotify_is_logged_in")
     }
 
+    private val migrationMutex = Mutex()
+    private val sessionGeneration = AtomicLong(0L)
+
+    @Volatile
+    private var migrationAttempted = false
+
     @Volatile
     private var inMemoryCookies: String? = null
 
+    private data class SensitiveSpotifyMetadata(
+        val email: String? = null,
+        val id: String? = null
+    )
+
+    private val sensitiveMetadataFlow = MutableStateFlow(SensitiveSpotifyMetadata())
+
     init {
-        CoroutineScope(dispatchers.io).launch {
-            dataStore.data.catch { }.collect { prefs ->
-                inMemoryCookies = prefs[PreferencesKeys.COOKIES]
-                val isLoggedIn = prefs[PreferencesKeys.IS_LOGGED_IN] ?: false
-                if (!isLoggedIn && _spotifySyncStatus.value !is ProviderSyncStatus.Idle) {
-                    _spotifySyncStatus.value = ProviderSyncStatus.NotConnected
+        CoroutineScope(dispatchers.io + SupervisorJob()).launch {
+            runCatching { ensureInitializedAndMigrated() }
+        }
+    }
+
+    suspend fun ensureInitializedAndMigrated() = withContext(dispatchers.io) {
+        if (migrationAttempted && inMemoryCookies != null) return@withContext
+        migrationMutex.withLock {
+            if (!migrationAttempted) {
+                val cookiesMigrated = secureCredentialStore.migrateLegacySecret(
+                    migrationId = "spotify_cookies_v1",
+                    keyName = SECURE_KEY_SPOTIFY_COOKIES,
+                    legacyReader = { dataStore.data.catch { emit(emptyPreferences()) }.firstOrNull()?.get(PreferencesKeys.COOKIES) },
+                    legacyRemover = { dataStore.edit { it.remove(PreferencesKeys.COOKIES) } }
+                )
+                val emailMigrated = secureCredentialStore.migrateLegacySecret(
+                    migrationId = "spotify_email_v1",
+                    keyName = SECURE_KEY_SPOTIFY_EMAIL,
+                    legacyReader = { dataStore.data.catch { emit(emptyPreferences()) }.firstOrNull()?.get(PreferencesKeys.USER_EMAIL) },
+                    legacyRemover = { dataStore.edit { it.remove(PreferencesKeys.USER_EMAIL) } }
+                )
+                val uidMigrated = secureCredentialStore.migrateLegacySecret(
+                    migrationId = "spotify_uid_v1",
+                    keyName = SECURE_KEY_SPOTIFY_USER_ID,
+                    legacyReader = { dataStore.data.catch { emit(emptyPreferences()) }.firstOrNull()?.get(PreferencesKeys.USER_ID) },
+                    legacyRemover = { dataStore.edit { it.remove(PreferencesKeys.USER_ID) } }
+                )
+                if (cookiesMigrated && emailMigrated && uidMigrated) {
+                    migrationAttempted = true
                 }
+            }
+
+            val decryptedCookies = secureCredentialStore.getSecret(SECURE_KEY_SPOTIFY_COOKIES)
+            val decryptedEmail = secureCredentialStore.getSecret(SECURE_KEY_SPOTIFY_EMAIL)
+            val decryptedId = secureCredentialStore.getSecret(SECURE_KEY_SPOTIFY_USER_ID)
+            inMemoryCookies = decryptedCookies
+            sensitiveMetadataFlow.value = SensitiveSpotifyMetadata(
+                email = decryptedEmail,
+                id = decryptedId
+            )
+
+            val wasLoggedIn = dataStore.data.catch { emit(emptyPreferences()) }.firstOrNull()?.get(PreferencesKeys.IS_LOGGED_IN) == true
+            if (wasLoggedIn && decryptedCookies.isNullOrBlank() && secureCredentialStore.status.value == SecureStorageStatus.REAUTH_REQUIRED) {
+                dataStore.edit { it[PreferencesKeys.IS_LOGGED_IN] = false }
+                _spotifySyncStatus.value = ProviderSyncStatus.Failed("Secure storage changed. Please reconnect Spotify.")
+            } else if (!wasLoggedIn && _spotifySyncStatus.value !is ProviderSyncStatus.Idle) {
+                _spotifySyncStatus.value = ProviderSyncStatus.NotConnected
             }
         }
     }
 
-    val spotifyAccount: Flow<SpotifyAccount> = dataStore.data
-        .catch { exception ->
+    val spotifyAccount: Flow<SpotifyAccount> = combine(
+        dataStore.data.catch { exception ->
             if (exception is IOException) emit(emptyPreferences()) else throw exception
+        },
+        sensitiveMetadataFlow
+    ) { prefs, sensitive ->
+        val isLoggedIn = prefs[PreferencesKeys.IS_LOGGED_IN] ?: false
+        if (!isLoggedIn) {
+            SpotifyAccount.GUEST
+        } else {
+            SpotifyAccount(
+                name = prefs[PreferencesKeys.USER_NAME] ?: "Spotify User",
+                email = sensitive.email ?: prefs[PreferencesKeys.USER_EMAIL],
+                avatarUrl = prefs[PreferencesKeys.USER_AVATAR],
+                id = sensitive.id ?: prefs[PreferencesKeys.USER_ID],
+                product = prefs[PreferencesKeys.USER_PRODUCT],
+                isLoggedIn = true
+            )
         }
-        .map { prefs ->
-            val isLoggedIn = prefs[PreferencesKeys.IS_LOGGED_IN] ?: false
-            if (!isLoggedIn) {
-                SpotifyAccount.GUEST
-            } else {
-                SpotifyAccount(
-                    name = prefs[PreferencesKeys.USER_NAME] ?: "Spotify User",
-                    email = prefs[PreferencesKeys.USER_EMAIL],
-                    avatarUrl = prefs[PreferencesKeys.USER_AVATAR],
-                    id = prefs[PreferencesKeys.USER_ID],
-                    product = prefs[PreferencesKeys.USER_PRODUCT],
-                    isLoggedIn = true
-                )
-            }
-        }
+    }
 
     suspend fun getCookies(): String? = withContext(dispatchers.io) {
-        inMemoryCookies ?: dataStore.data.map { it[PreferencesKeys.COOKIES] }.firstOrNull()
+        ensureInitializedAndMigrated()
+        inMemoryCookies ?: secureCredentialStore.getSecret(SECURE_KEY_SPOTIFY_COOKIES)?.also {
+            inMemoryCookies = it
+        }
     }
 
     /**
-     * Obtains an active Bearer access token using user session cookies (sp_dc)
+     * Obtains an active Bearer access token using user session cookies (sp_dc).
      */
     suspend fun getAccessToken(): String? = withContext(dispatchers.io) {
         val rawCookies = getCookies() ?: return@withContext null
@@ -119,42 +260,81 @@ class SpotifyAuthRepository @Inject constructor(
     }
 
     /**
-     * Saves captured Spotify web session cookies and fetches user profile.
+     * Saves captured Spotify web session cookies encrypted at rest and fetches user profile.
      */
     suspend fun saveCookiesAndSyncProfile(cookies: String): Result<SpotifyAccount> = withContext(dispatchers.io) {
+        val generation = sessionGeneration.incrementAndGet()
         try {
+            ensureInitializedAndMigrated()
             val cleanCookie = tokenManager.extractSpDc(cookies)
-            inMemoryCookies = cleanCookie
+            if (cleanCookie.isBlank()) {
+                return@withContext Result.failure(IllegalArgumentException("Spotify session token not found"))
+            }
+            if (sessionGeneration.get() != generation) {
+                return@withContext Result.failure(IllegalStateException("Spotify session superseded"))
+            }
+
             _spotifySyncStatus.value = ProviderSyncStatus.LoadingProfile
+            // Fail closed: persist ONLY in Keystore-encrypted SecureCredentialStore
+            secureCredentialStore.putSecret(SECURE_KEY_SPOTIFY_COOKIES, cleanCookie)
+            inMemoryCookies = cleanCookie
 
             dataStore.edit { prefs ->
-                prefs[PreferencesKeys.COOKIES] = cleanCookie
+                prefs.remove(PreferencesKeys.COOKIES)
                 prefs[PreferencesKeys.IS_LOGGED_IN] = true
             }
 
             val profile = spotifyWebClient.fetchUserProfile(cleanCookie)
+            if (sessionGeneration.get() != generation) {
+                return@withContext Result.failure(IllegalStateException("Spotify session signed out during sync"))
+            }
+
+            if (profile.email != null) {
+                secureCredentialStore.putSecret(SECURE_KEY_SPOTIFY_EMAIL, profile.email)
+            } else {
+                secureCredentialStore.removeSecret(SECURE_KEY_SPOTIFY_EMAIL)
+            }
+            if (profile.id != null) {
+                secureCredentialStore.putSecret(SECURE_KEY_SPOTIFY_USER_ID, profile.id)
+            } else {
+                secureCredentialStore.removeSecret(SECURE_KEY_SPOTIFY_USER_ID)
+            }
+            sensitiveMetadataFlow.value = SensitiveSpotifyMetadata(email = profile.email, id = profile.id)
 
             dataStore.edit { prefs ->
-                prefs[PreferencesKeys.COOKIES] = cleanCookie
+                prefs.remove(PreferencesKeys.COOKIES)
+                prefs.remove(PreferencesKeys.USER_EMAIL)
+                prefs.remove(PreferencesKeys.USER_ID)
                 prefs[PreferencesKeys.USER_NAME] = profile.name
-                if (profile.email != null) prefs[PreferencesKeys.USER_EMAIL] = profile.email
                 if (profile.avatarUrl != null) prefs[PreferencesKeys.USER_AVATAR] = profile.avatarUrl
-                if (profile.id != null) prefs[PreferencesKeys.USER_ID] = profile.id
                 if (profile.product != null) prefs[PreferencesKeys.USER_PRODUCT] = profile.product
                 prefs[PreferencesKeys.IS_LOGGED_IN] = true
             }
 
-            LofiQLogger.i(LofiQLogger.Category.NETWORK, "[ACCOUNT][SPOTIFY] Auth saved for userId=${profile.id} name=${profile.name}")
+            LofiQLogger.i(
+                LofiQLogger.Category.NETWORK,
+                "[ACCOUNT][SPOTIFY] Encrypted session saved id=${SecurityRedactor.redactIdentifier(profile.id)}"
+            )
 
-            // Automatically sync in background
             CoroutineScope(dispatchers.io).launch {
-                syncAllSpotifyData()
+                if (sessionGeneration.get() == generation) {
+                    syncAllSpotifyData()
+                }
             }
 
             Result.success(profile)
+        } catch (e: SecureStorageException) {
+            if (sessionGeneration.get() == generation) {
+                inMemoryCookies = null
+                tokenManager.invalidate()
+                runCatching { dataStore.edit { it[PreferencesKeys.IS_LOGGED_IN] = false } }
+                _spotifySyncStatus.value = ProviderSyncStatus.Failed("Secure credential storage is unavailable. Please reconnect Spotify.")
+            }
+            LofiQLogger.e(LofiQLogger.Category.NETWORK, "Spotify secure credential save failed")
+            Result.failure(IllegalStateException("Secure credential storage is unavailable. Please reconnect Spotify."))
         } catch (e: Exception) {
             _spotifySyncStatus.value = ProviderSyncStatus.Failed(e.message ?: "Spotify auth failed")
-            LofiQLogger.e(LofiQLogger.Category.NETWORK, "Spotify auth save failed: ${e.message}", e)
+            LofiQLogger.e(LofiQLogger.Category.NETWORK, "Spotify auth save failed: ${e.message}")
             Result.failure(e)
         }
     }
@@ -163,6 +343,7 @@ class SpotifyAuthRepository @Inject constructor(
      * Synchronizes all Spotify data (Profile -> Liked Songs -> Playlists + Tracks)
      */
     suspend fun syncAllSpotifyData(): Boolean = withContext(dispatchers.io) {
+        val generation = sessionGeneration.get()
         val cookies = getCookies()
         if (cookies.isNullOrBlank()) {
             _spotifySyncStatus.value = ProviderSyncStatus.NotConnected
@@ -172,11 +353,19 @@ class SpotifyAuthRepository @Inject constructor(
         try {
             _spotifySyncStatus.value = ProviderSyncStatus.LoadingProfile
             val profile = spotifyWebClient.fetchUserProfile(cookies)
+            if (sessionGeneration.get() != generation) return@withContext false
+
+            if (profile.email != null) {
+                runCatching { secureCredentialStore.putSecret(SECURE_KEY_SPOTIFY_EMAIL, profile.email) }
+            }
+            if (profile.id != null) {
+                runCatching { secureCredentialStore.putSecret(SECURE_KEY_SPOTIFY_USER_ID, profile.id) }
+            }
+            sensitiveMetadataFlow.value = SensitiveSpotifyMetadata(email = profile.email, id = profile.id)
+
             dataStore.edit { prefs ->
                 prefs[PreferencesKeys.USER_NAME] = profile.name
-                if (profile.email != null) prefs[PreferencesKeys.USER_EMAIL] = profile.email
                 if (profile.avatarUrl != null) prefs[PreferencesKeys.USER_AVATAR] = profile.avatarUrl
-                if (profile.id != null) prefs[PreferencesKeys.USER_ID] = profile.id
                 if (profile.product != null) prefs[PreferencesKeys.USER_PRODUCT] = profile.product
             }
 
@@ -184,11 +373,13 @@ class SpotifyAuthRepository @Inject constructor(
             val likedCount = syncSpotifyLikedSongs { current, total ->
                 _spotifySyncStatus.value = ProviderSyncStatus.SyncingLikedSongs(current, total)
             }
+            if (sessionGeneration.get() != generation) return@withContext false
 
             _spotifySyncStatus.value = ProviderSyncStatus.SyncingPlaylists(0, 0)
             val plCount = syncSpotifyPlaylists { current, total ->
                 _spotifySyncStatus.value = ProviderSyncStatus.SyncingPlaylists(current, total)
             }
+            if (sessionGeneration.get() != generation) return@withContext false
 
             _spotifySyncStatus.value = ProviderSyncStatus.Completed(
                 likedCount = likedCount,
@@ -198,38 +389,26 @@ class SpotifyAuthRepository @Inject constructor(
             true
         } catch (e: Exception) {
             _spotifySyncStatus.value = ProviderSyncStatus.Failed(e.message ?: "Spotify sync failed")
-            LofiQLogger.e(LofiQLogger.Category.NETWORK, "syncAllSpotifyData failed: ${e.message}", e)
+            LofiQLogger.e(LofiQLogger.Category.NETWORK, "syncAllSpotifyData failed: ${e.message}")
             false
         }
     }
 
-    /**
-     * Gets user's Spotify playlists
-     */
     suspend fun getPlaylists(): List<SpotifyPlaylist> = withContext(dispatchers.io) {
         val cookies = getCookies() ?: return@withContext emptyList()
         spotifyWebClient.fetchPlaylists(cookies).first
     }
 
-    /**
-     * Gets user's Spotify liked songs
-     */
     suspend fun getLikedSongs(offset: Int = 0, limit: Int = 50): Pair<List<SpotifyTrack>, Int> = withContext(dispatchers.io) {
         val cookies = getCookies() ?: return@withContext Pair(emptyList(), 0)
         spotifyWebClient.fetchLikedSongs(cookies, offset, limit)
     }
 
-    /**
-     * Gets tracks for any playlist (or liked songs)
-     */
     suspend fun getPlaylistTracks(playlistId: String, offset: Int = 0, limit: Int = 100): Pair<List<SpotifyTrack>, Int> = withContext(dispatchers.io) {
         val cookies = getCookies() ?: return@withContext Pair(emptyList(), 0)
         spotifyWebClient.fetchPlaylistTracks(cookies, playlistId, offset, limit)
     }
 
-    /**
-     * Syncs user's Spotify Liked Songs directly into the Room database Favorites
-     */
     suspend fun syncSpotifyLikedSongs(onProgress: (current: Int, total: Int) -> Unit = { _, _ -> }): Int = withContext(dispatchers.io) {
         val cookies = getCookies() ?: return@withContext 0
         var totalSynced = 0
@@ -268,9 +447,6 @@ class SpotifyAuthRepository @Inject constructor(
         totalSynced
     }
 
-    /**
-     * Syncs user's Spotify Playlists directly into Room database Playlists
-     */
     suspend fun syncSpotifyPlaylists(onProgress: (current: Int, total: Int) -> Unit = { _, _ -> }): Int = withContext(dispatchers.io) {
         val cookies = getCookies() ?: return@withContext 0
         var playlistsSynced = 0
@@ -310,9 +486,11 @@ class SpotifyAuthRepository @Inject constructor(
                             )
                         }
 
-                        songDao.insertOrUpdateAll(playlistSongs)
-                        playlistDao.clearPlaylistSongs(localPlaylistId)
-                        playlistDao.addSongsToPlaylist(crossRefs)
+                        transactionRunner.runInTransaction {
+                            songDao.insertOrUpdateAll(playlistSongs)
+                            playlistDao.clearPlaylistSongs(localPlaylistId)
+                            playlistDao.addSongsToPlaylist(crossRefs)
+                        }
                     }
                 } catch (e: Exception) {
                     LofiQLogger.w(LofiQLogger.Category.NETWORK, "Playlist track sync failed for ${pl.name}: ${e.message}")
@@ -328,15 +506,22 @@ class SpotifyAuthRepository @Inject constructor(
     }
 
     /**
-     * Disconnects Spotify account and clears stored credentials.
+     * Disconnects Spotify account independently of YouTube Music and clears encrypted credentials.
      */
     suspend fun signOut() = withContext(dispatchers.io) {
+        sessionGeneration.incrementAndGet()
+        inMemoryCookies = null
+        sensitiveMetadataFlow.value = SensitiveSpotifyMetadata()
+        secureCredentialStore.clearAllForNamespace(
+            listOf(SECURE_KEY_SPOTIFY_COOKIES, SECURE_KEY_SPOTIFY_EMAIL, SECURE_KEY_SPOTIFY_USER_ID)
+        )
         dataStore.edit { prefs ->
             prefs.clear()
         }
-        inMemoryCookies = null
         _spotifySyncStatus.value = ProviderSyncStatus.NotConnected
-        tokenManager.clearSession()
-        LofiQLogger.i(LofiQLogger.Category.NETWORK, "Spotify account disconnected")
+        withContext(dispatchers.main) {
+            tokenManager.clearSession()
+        }
+        LofiQLogger.i(LofiQLogger.Category.NETWORK, "Spotify account disconnected and encrypted credentials cleared")
     }
 }

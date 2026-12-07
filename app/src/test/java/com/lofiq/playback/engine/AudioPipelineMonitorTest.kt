@@ -5,6 +5,12 @@ import android.media.AudioManager
 import androidx.media3.common.Format
 import androidx.media3.common.MimeTypes
 import androidx.media3.exoplayer.ExoPlayer
+import com.lofiq.core.audio.pipeline.AudioPipelineInfo
+import com.lofiq.core.audio.pipeline.DecoderStage
+import com.lofiq.core.audio.pipeline.DspStage
+import com.lofiq.core.audio.pipeline.OutputStage
+import com.lofiq.core.audio.pipeline.ResamplerStage
+import com.lofiq.core.audio.pipeline.TrackInfoStage
 import com.lofiq.core.common.AudioOutputDevice
 import com.lofiq.core.common.AudioOutputRouteType
 import com.lofiq.core.common.AudioRoutingManager
@@ -12,6 +18,8 @@ import com.lofiq.core.common.DispatcherProvider
 import com.lofiq.core.model.PlaybackState
 import com.lofiq.core.model.Song
 import com.lofiq.feature.equalizer.AudioEffectsController
+import com.lofiq.feature.player.pipeline.buildPipelineStageSpecs
+import com.lofiq.feature.player.pipeline.computePulseEnvelopeAlpha
 import io.mockk.*
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -164,7 +172,7 @@ class AudioPipelineMonitorTest {
         val info = monitor.pipelineInfo.value
         assertEquals("Midnight Lofi Keys", info.trackTitle)
         assertEquals("Lofi Artist", info.trackArtist)
-        assertEquals("HQ", info.trackInfo.qualityBadge)
+        assertEquals("Unknown", info.trackInfo.qualityBadge)
         assertEquals("JioSaavn Official Stream", info.trackInfo.sourceProvider)
         assertTrue(info.isLiveActive)
     }
@@ -279,7 +287,72 @@ class AudioPipelineMonitorTest {
         }
 
         val info = monitor.pipelineInfo.value
-        assertEquals("Unknown (VBR)", info.trackInfo.formattedBitrate)
+        assertEquals("Unknown", info.trackInfo.formattedBitrate)
+        assertEquals("—", info.trackInfo.formattedBitrateOrDash)
+        assertEquals("Lossy (N/A)", info.trackInfo.bitDepth)
+        assertEquals("—", info.trackInfo.formattedPcmDataRate)
         assertFalse("Must never falsely claim lossless for unknown bitrate AAC", info.trackInfo.isLossless == true)
+    }
+
+    @Test
+    fun `test pipeline stages preserve exact five-stage order and honest diagnostic labels`() {
+        val sampleInfo = AudioPipelineInfo(
+            isLiveActive = true,
+            trackInfo = TrackInfoStage(
+                sourceProvider = "YouTube Music CDN",
+                codec = "Opus",
+                bitrateBps = 141000,
+                sampleRateHz = 48000,
+                channelCount = 2,
+                bitDepth = "—",
+                pcmDataRateBps = -1,
+                isLossless = false
+            ),
+            decoder = DecoderStage(
+                decoderName = "c2.android.opus.decoder",
+                outputPcmEncoding = "16-bit Int",
+                outputSampleRateHz = 48000,
+                outputChannels = 2
+            ),
+            resampler = ResamplerStage(
+                inputSampleRateHz = 48000,
+                outputSampleRateHz = 48000,
+                isResamplingRequired = false
+            ),
+            dsp = DspStage(
+                pcmFormat = "16-bit PCM",
+                sampleRateHz = 48000,
+                isEqEnabled = false,
+                virtualizerPercent = 0,
+                audioBufferInfo = "960 frames",
+                outputApi = "Android AudioTrack",
+                bitExactStatus = "No (System Mixer)"
+            ),
+            output = OutputStage(
+                routeType = "Built-in Speaker",
+                deviceName = "Phone Speaker",
+                sampleRateHz = 48000,
+                hardwareEncoding = "16-bit PCM",
+                transportLabel = "Internal DAC",
+                directSupportLabel = "Standard Mixer"
+            )
+        )
+
+        val stages = buildPipelineStageSpecs(sampleInfo)
+        assertEquals(
+            listOf("TRACK INFO", "DECODER", "RESAMPLER", "DSP", "OUTPUT DEVICE"),
+            stages.map { it.title }
+        )
+
+        val resamplerRows = stages[2].rows.toMap()
+        assertEquals("48 kHz → 48 kHz", resamplerRows["I/O Rate"])
+        assertEquals("None (Rate Matched; System Mixer)", resamplerRows["Type"])
+        assertEquals("—", resamplerRows["Cutoff"])
+        assertEquals("System Mixer Pass", resamplerRows["Quality"])
+
+        assertEquals("Opus • 48 kHz", sampleInfo.outputEntrySummary)
+        assertEquals(0f, computePulseEnvelopeAlpha(0f), 0.001f)
+        assertEquals(1f, computePulseEnvelopeAlpha(0.5f), 0.001f)
+        assertEquals(0f, computePulseEnvelopeAlpha(1f), 0.001f)
     }
 }

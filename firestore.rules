@@ -40,7 +40,7 @@ service cloud.firestore {
         docDiff.affectedKeys().hasOnly([
           'active', 'listenerCount', 'songId', 'songTitle', 'songArtist',
           'songAlbum', 'songArtworkUrl', 'songDurationSeconds', 'songProviderId',
-          'isPlaying', 'positionMs', 'lastUpdatedMs', 'recentReactions',
+          'isPlaying', 'positionMs', 'lastUpdatedMs', 'expiresAtMs', 'recentReactions',
           'participants', 'roomName', 'hostName'
         ]) &&
         // If room remains active, host participant entry must remain present with immutable id and role 'host'
@@ -76,10 +76,11 @@ service cloud.firestore {
           (request.resource.data.listenerCount == 0 || request.resource.data.listenerCount == resource.data.listenerCount));
     }
 
-    // Validates a new guest joining an active room
+    // Validates a new guest joining an active, non-expired room (bounded listener count)
     function isValidGuestJoin() {
       return resource.data.active == true &&
         request.resource.data.active == true &&
+        (!('expiresAtMs' in resource.data) || !(resource.data.expiresAtMs is int) || resource.data.expiresAtMs >= request.time.toMillis()) &&
         ('participants' in resource.data) &&
         ('participants' in request.resource.data) &&
         !(request.auth.uid in resource.data.participants) &&
@@ -100,8 +101,9 @@ service cloud.firestore {
          !(resource.data.hostId in resource.data.participants) ||
          (resource.data.hostId in request.resource.data.participants &&
           request.resource.data.participants[resource.data.hostId] == resource.data.participants[resource.data.hostId])) &&
-        // Listener count increments by exactly 1
+        // Listener count increments by exactly 1 and stays bounded
         request.resource.data.listenerCount == resource.data.listenerCount + 1 &&
+        request.resource.data.listenerCount <= 50 &&
         // Playback and room configuration keys are completely untouched
         request.resource.data.diff(resource.data).affectedKeys().hasOnly(['listenerCount', 'participants']);
     }
@@ -268,19 +270,23 @@ service cloud.firestore {
     // Path: /listen_together_rooms/{roomCode}
     // =========================================================================
     match /listen_together_rooms/{roomCode} {
-      // Active rooms are readable by authenticated users; Inactive rooms are restricted to host and participants
-      allow read: if isAuthenticated() && (
+      // Exact room lookup ('get') permitted for authenticated users on active rooms (protects legacy & 8-char room join by code).
+      // Collection queries ('list') are restricted strictly to the room's own host so attackers cannot enumerate all active rooms.
+      allow get: if isAuthenticated() && (
         resource.data.active == true ||
         isRoomHost(resource.data) ||
         (('participants' in resource.data) && (request.auth.uid in resource.data.participants))
       );
+      allow list: if isAuthenticated() && isRoomHost(resource.data);
 
-      // Authenticated users can create a room, designating themselves as the host with valid schema
+      // Authenticated users can create a room with valid high-entropy format, designated host, and optional TTL
       allow create: if isAuthenticated() &&
+        roomCode.matches('^SRG-[A-Z0-9]{4,12}$') &&
         request.resource.data.active == true &&
         request.resource.data.listenerCount == 1 &&
         request.resource.data.hostId == request.auth.uid &&
         request.resource.data.roomCode == roomCode &&
+        (!('expiresAtMs' in request.resource.data) || (request.resource.data.expiresAtMs is int && request.resource.data.expiresAtMs > request.time.toMillis())) &&
         ('participants' in request.resource.data) &&
         (request.auth.uid in request.resource.data.participants) &&
         request.resource.data.participants[request.auth.uid].role == 'host' &&

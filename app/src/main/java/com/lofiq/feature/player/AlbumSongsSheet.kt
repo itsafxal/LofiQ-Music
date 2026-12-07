@@ -176,7 +176,7 @@ fun AlbumSongsSheet(
                                 .combinedClickable(
                                     onClick = {
                                         haptics.play(Haptic.Tap)
-                                        playbackEngine.playQueue(albumSongs, index)
+                                        playbackEngine.playQueue(albumSongs, index, sourceType = com.lofiq.core.model.QueueSourceType.ALBUM)
                                         onDismiss()
                                     },
                                     onLongClick = {

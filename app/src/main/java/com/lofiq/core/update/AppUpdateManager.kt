@@ -5,6 +5,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
 import android.net.Uri
@@ -143,6 +144,15 @@ class AppUpdateManager @Inject constructor(
             type = EndpointType.SECONDARY,
             metadataUrl = SECONDARY_UPDATE_ENDPOINT,
             defaultApkUrl = SECONDARY_DEFAULT_APK_URL
+        )
+
+        // Pin production APK signing certificate SHA-256 (lowercase hex, no colons)
+        const val PRODUCTION_CERT_SHA256 =
+            "9b327e56f77912c15438c7087de424052098fe90142d01484056e446e2a941a8"
+
+        private val TRUSTED_UPDATE_HOSTS = setOf(
+            "lofiq-web.vercel.app",
+            "mybackuplofiq.netlify.app"
         )
 
         // User-facing neutral message constants (guaranteed free of hostnames/URLs)
@@ -286,10 +296,32 @@ class AppUpdateManager @Inject constructor(
         apkUrl: String,
         expectedChecksum: String? = null,
         endpointType: EndpointType = EndpointType.PRIMARY,
+        expectedVersionCode: Int? = null,
         onProgress: (Float) -> Unit
     ): Result<File> = withContext(Dispatchers.IO) {
         val updatesDir = File(context.cacheDir, "updates").apply { mkdirs() }
         val destinationFile = File(updatesDir, "LofiQ-latest.apk")
+
+        // Fail closed: require an explicit, well-formed SHA-256 digest before accepting any OTA binary
+        val normalizedExpectedChecksum = expectedChecksum?.trim().orEmpty()
+        if (!normalizedExpectedChecksum.matches(Regex("^[a-fA-F0-9]{64}$"))) {
+            if (destinationFile.exists()) destinationFile.delete()
+            logDiagnostic(
+                endpoint = endpointType,
+                requestType = "APK_DOWNLOAD",
+                status = "FAILURE",
+                category = FailureCategory.INTEGRITY_CHECKSUM_MISMATCH,
+                extra = "Missing or malformed expected SHA-256 digest"
+            )
+            return@withContext Result.failure(SanitizedUpdateException(MSG_ERROR_INTEGRITY))
+        }
+
+        // Reject untrusted or non-HTTPS APK download URLs before connecting
+        val endpointForCheck = if (endpointType == EndpointType.SECONDARY) SECONDARY_ENDPOINT else PRIMARY_ENDPOINT
+        if (!isTrustedApkUrl(apkUrl, endpointForCheck)) {
+            if (destinationFile.exists()) destinationFile.delete()
+            return@withContext Result.failure(SanitizedUpdateException(MSG_ERROR_PACKAGE))
+        }
 
         val initialUrl = apkUrl
         val fallbackUrl = if (endpointType == EndpointType.PRIMARY && initialUrl.contains("lofiq-web.vercel.app")) {
@@ -306,29 +338,27 @@ class AppUpdateManager @Inject constructor(
         val firstAttemptResult = executeApkDownload(
             url = initialUrl,
             destinationFile = destinationFile,
+            expectedEndpoint = endpointForCheck,
             onProgress = onProgress
         )
 
         if (firstAttemptResult.isSuccess) {
             // Verify SHA-256 integrity
-            if (!expectedChecksum.isNullOrBlank()) {
-                val checksumVerified = verifyChecksum(destinationFile, expectedChecksum)
-                if (!checksumVerified) {
-                    destinationFile.delete()
-                    logDiagnostic(
-                        endpoint = endpointType,
-                        requestType = "APK_DOWNLOAD",
-                        status = "FAILURE",
-                        category = FailureCategory.INTEGRITY_CHECKSUM_MISMATCH,
-                        durationMs = System.currentTimeMillis() - startTime
-                    )
-                    // Checksum mismatch must NOT fallback to secondary (Section 6)
-                    return@withContext Result.failure(SanitizedUpdateException(MSG_ERROR_INTEGRITY))
-                }
+            val checksumVerified = verifyChecksum(destinationFile, normalizedExpectedChecksum)
+            if (!checksumVerified) {
+                destinationFile.delete()
+                logDiagnostic(
+                    endpoint = endpointType,
+                    requestType = "APK_DOWNLOAD",
+                    status = "FAILURE",
+                    category = FailureCategory.INTEGRITY_CHECKSUM_MISMATCH,
+                    durationMs = System.currentTimeMillis() - startTime
+                )
+                return@withContext Result.failure(SanitizedUpdateException(MSG_ERROR_INTEGRITY))
             }
 
-            // Verify package identity, archive integrity, and strict version progression
-            if (!verifyApkPackage(context, destinationFile)) {
+            // Verify package identity, archive integrity, signing certificate, and strict version progression
+            if (!verifyApkPackage(context, destinationFile, expectedVersionCode = expectedVersionCode)) {
                 destinationFile.delete()
                 logDiagnostic(
                     endpoint = endpointType,
@@ -336,7 +366,7 @@ class AppUpdateManager @Inject constructor(
                     status = "FAILURE",
                     category = FailureCategory.PACKAGE_IDENTITY_MISMATCH
                 )
-                return@withContext Result.failure(SanitizedUpdateException("The downloaded package is not newer than the installed version. Update aborted."))
+                return@withContext Result.failure(SanitizedUpdateException(MSG_ERROR_PACKAGE))
             }
 
             logDiagnostic(
@@ -380,28 +410,25 @@ class AppUpdateManager @Inject constructor(
         val fallbackResult = executeApkDownload(
             url = fallbackUrl,
             destinationFile = destinationFile,
+            expectedEndpoint = SECONDARY_ENDPOINT,
             onProgress = onProgress
         )
 
         if (fallbackResult.isSuccess) {
-            // Verify SHA-256 integrity on fallback download
-            if (!expectedChecksum.isNullOrBlank()) {
-                val checksumVerified = verifyChecksum(destinationFile, expectedChecksum)
-                if (!checksumVerified) {
-                    destinationFile.delete()
-                    logDiagnostic(
-                        endpoint = EndpointType.SECONDARY,
-                        requestType = "APK_DOWNLOAD",
-                        status = "FAILURE",
-                        category = FailureCategory.INTEGRITY_CHECKSUM_MISMATCH,
-                        durationMs = System.currentTimeMillis() - fallbackStartTime
-                    )
-                    return@withContext Result.failure(SanitizedUpdateException(MSG_ERROR_INTEGRITY))
-                }
+            val checksumVerified = verifyChecksum(destinationFile, normalizedExpectedChecksum)
+            if (!checksumVerified) {
+                destinationFile.delete()
+                logDiagnostic(
+                    endpoint = EndpointType.SECONDARY,
+                    requestType = "APK_DOWNLOAD",
+                    status = "FAILURE",
+                    category = FailureCategory.INTEGRITY_CHECKSUM_MISMATCH,
+                    durationMs = System.currentTimeMillis() - fallbackStartTime
+                )
+                return@withContext Result.failure(SanitizedUpdateException(MSG_ERROR_INTEGRITY))
             }
 
-            // Verify package identity and version progression on fallback download
-            if (!verifyApkPackage(context, destinationFile)) {
+            if (!verifyApkPackage(context, destinationFile, expectedVersionCode = expectedVersionCode)) {
                 destinationFile.delete()
                 logDiagnostic(
                     endpoint = EndpointType.SECONDARY,
@@ -409,7 +436,7 @@ class AppUpdateManager @Inject constructor(
                     status = "FAILURE",
                     category = FailureCategory.PACKAGE_IDENTITY_MISMATCH
                 )
-                return@withContext Result.failure(SanitizedUpdateException("The downloaded package is not newer than the installed version. Update aborted."))
+                return@withContext Result.failure(SanitizedUpdateException(MSG_ERROR_PACKAGE))
             }
 
             logDiagnostic(
@@ -437,6 +464,52 @@ class AppUpdateManager @Inject constructor(
         Result.failure(SanitizedUpdateException(MSG_ERROR_DOWNLOAD, firstException))
     }
 
+    suspend fun downloadApk(
+        context: Context,
+        apkUrl: String,
+        expectedChecksum: String? = null,
+        endpointType: EndpointType = EndpointType.PRIMARY,
+        onProgress: (Float) -> Unit
+    ): Result<File> = downloadApk(
+        context = context,
+        apkUrl = apkUrl,
+        expectedChecksum = expectedChecksum,
+        endpointType = endpointType,
+        expectedVersionCode = null,
+        onProgress = onProgress
+    )
+
+    /**
+     * Overridable strictly in JVM unit tests for deterministic synthetic X.509 signer fixtures.
+     * Production builds always pin exclusively to [PRODUCTION_CERT_SHA256].
+     */
+    @androidx.annotation.VisibleForTesting
+    internal var trustedSignerSha256s: Set<String> = setOf(PRODUCTION_CERT_SHA256)
+
+    private fun appendNoCacheParam(url: String): String {
+        val separator = if ("?" in url) "&" else "?"
+        return "${url}${separator}_nocache=${System.currentTimeMillis()}"
+    }
+
+    internal fun isTrustedApkUrl(url: String, endpoint: UpdateEndpoint): Boolean {
+        val origin = com.lofiq.core.security.AuthWebViewPolicy.parseHttpsOrigin(url) ?: return false
+        val host = origin.second
+        val endpointHost = com.lofiq.core.security.AuthWebViewPolicy.parseHttpsOrigin(endpoint.metadataUrl)?.second
+        return TRUSTED_UPDATE_HOSTS.any { com.lofiq.core.security.AuthWebViewPolicy.isExactOrSubdomain(host, it) } ||
+            (endpointHost != null && host == endpointHost)
+    }
+
+    internal fun resolveMetadataApkUrl(rawApkUrl: String, endpoint: UpdateEndpoint): String {
+        val trimmed = rawApkUrl.trim()
+        if (trimmed.isBlank()) return endpoint.defaultApkUrl
+        if (trimmed.startsWith("https://", ignoreCase = true) || trimmed.startsWith("http://", ignoreCase = true)) {
+            return trimmed
+        }
+        return runCatching {
+            java.net.URI(endpoint.metadataUrl).resolve(trimmed).toString()
+        }.getOrDefault(endpoint.defaultApkUrl)
+    }
+
     /**
      * Backward-compatible overload for [downloadApk] defaulting to [EndpointType.PRIMARY].
      */
@@ -456,27 +529,28 @@ class AppUpdateManager @Inject constructor(
     /**
      * Fetches and parses release metadata from a given [UpdateEndpoint].
      */
-    private fun fetchMetadataFromEndpoint(
+    internal fun fetchMetadataFromEndpoint(
         endpoint: UpdateEndpoint,
         currentVersionCode: Int = BuildConfig.VERSION_CODE,
         currentVersionName: String = BuildConfig.VERSION_NAME
     ): Result<UpdateInfo> {
         return try {
             val request = Request.Builder()
-                .url(endpoint.metadataUrl)
+                .url(appendNoCacheParam(endpoint.metadataUrl))
                 .header("User-Agent", "LofiQ-Android/${BuildConfig.VERSION_NAME}")
                 .header("Cache-Control", "no-cache, no-store, must-revalidate")
                 .header("Pragma", "no-cache")
                 .build()
 
-            val response = okHttpClient.newCall(request).execute()
-            if (!response.isSuccessful) {
-                return Result.failure(HttpException(response.code, "HTTP ${response.code} from ${endpoint.type}"))
-            }
+            okHttpClient.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    return Result.failure(HttpException(response.code, "HTTP ${response.code} from ${endpoint.type}"))
+                }
 
-            val body = response.body?.string() ?: return Result.failure(IOException("Empty response body"))
-            val info = parseAndValidateMetadata(body, endpoint, currentVersionCode, currentVersionName)
-            Result.success(info)
+                val body = response.body?.string() ?: return Result.failure(IOException("Empty response body"))
+                val info = parseAndValidateMetadata(body, endpoint, currentVersionCode, currentVersionName)
+                Result.success(info)
+            }
         } catch (e: Throwable) {
             Result.failure(e)
         }
@@ -485,46 +559,54 @@ class AppUpdateManager @Inject constructor(
     /**
      * Downloads an APK byte stream into [destinationFile] and verifies content-length.
      */
-    private fun executeApkDownload(
+    internal fun executeApkDownload(
         url: String,
         destinationFile: File,
+        expectedEndpoint: UpdateEndpoint? = null,
         onProgress: (Float) -> Unit
     ): Result<Unit> {
         return try {
             val request = Request.Builder()
-                .url(url)
+                .url(appendNoCacheParam(url))
                 .header("User-Agent", "LofiQ-Android/${BuildConfig.VERSION_NAME}")
+                .header("Cache-Control", "no-cache, no-store, must-revalidate")
+                .header("Pragma", "no-cache")
                 .build()
 
-            val response = okHttpClient.newCall(request).execute()
-            if (!response.isSuccessful) {
-                return Result.failure(HttpException(response.code, "HTTP ${response.code} downloading APK"))
-            }
-
-            val body = response.body ?: return Result.failure(IOException("Empty response body"))
-            val contentLength = body.contentLength()
-
-            body.byteStream().use { input ->
-                FileOutputStream(destinationFile).use { output ->
-                    val buffer = ByteArray(8 * 1024)
-                    var bytesRead: Int
-                    var totalRead = 0L
-
-                    while (input.read(buffer).also { bytesRead = it } != -1) {
-                        output.write(buffer, 0, bytesRead)
-                        totalRead += bytesRead
-                        if (contentLength > 0) {
-                            val progress = (totalRead.toFloat() / contentLength.toFloat()).coerceIn(0f, 1f)
-                            onProgress(progress)
-                        }
-                    }
-                    output.flush()
+            okHttpClient.newCall(request).execute().use { response ->
+                val finalUrl = response.request.url.toString()
+                if (expectedEndpoint != null && !isTrustedApkUrl(finalUrl, expectedEndpoint)) {
+                    return Result.failure(SecurityException("Rejected untrusted APK redirect target"))
                 }
-            }
+                if (!response.isSuccessful) {
+                    return Result.failure(HttpException(response.code, "HTTP ${response.code} downloading APK"))
+                }
 
-            if (contentLength > 0 && destinationFile.length() < contentLength) {
-                destinationFile.delete()
-                return Result.failure(IOException("Incomplete download: expected $contentLength bytes, received ${destinationFile.length()}"))
+                val body = response.body ?: return Result.failure(IOException("Empty response body"))
+                val contentLength = body.contentLength()
+
+                body.byteStream().use { input ->
+                    FileOutputStream(destinationFile).use { output ->
+                        val buffer = ByteArray(8 * 1024)
+                        var bytesRead: Int
+                        var totalRead = 0L
+
+                        while (input.read(buffer).also { bytesRead = it } != -1) {
+                            output.write(buffer, 0, bytesRead)
+                            totalRead += bytesRead
+                            if (contentLength > 0) {
+                                val progress = (totalRead.toFloat() / contentLength.toFloat()).coerceIn(0f, 1f)
+                                onProgress(progress)
+                            }
+                        }
+                        output.flush()
+                    }
+                }
+
+                if (contentLength > 0 && destinationFile.length() < contentLength) {
+                    destinationFile.delete()
+                    return Result.failure(IOException("Incomplete download: expected $contentLength bytes, received ${destinationFile.length()}"))
+                }
             }
 
             Result.success(Unit)
@@ -571,13 +653,10 @@ class AppUpdateManager @Inject constructor(
             throw MetadataValidationException("Malformed SHA-256 checksum: must be a 64-character hex string")
         }
 
-        val baseDomain = endpoint.metadataUrl.substringBefore("/version.json")
-        val fullApkUrl = if (rawApkUrl.startsWith("http://") || rawApkUrl.startsWith("https://")) {
-            rawApkUrl
-        } else if (rawApkUrl.isNotBlank()) {
-            if (rawApkUrl.startsWith("/")) "$baseDomain$rawApkUrl" else "$baseDomain/$rawApkUrl"
-        } else {
-            endpoint.defaultApkUrl
+        val fullApkUrl = resolveMetadataApkUrl(rawApkUrl, endpoint)
+
+        if (!isTrustedApkUrl(fullApkUrl, endpoint)) {
+            throw MetadataValidationException("Untrusted or non-HTTPS 'apkUrl' origin in release metadata")
         }
 
         val releaseDate = json.optString("releaseDate", "")
@@ -643,8 +722,51 @@ class AppUpdateManager @Inject constructor(
     }
 
     /**
-     * Inspects the APK package to verify packageName, valid archive structure,
-     * and strict version progression above currently installed versionCode.
+     * Extracts SHA-256 certificate digests from a [PackageInfo] across API 28+ SigningInfo and
+     * legacy PackageInfo.signatures.
+     */
+    internal fun extractCertificateSha256s(
+        packageInfo: PackageInfo?,
+        includeSigningHistory: Boolean = false
+    ): Set<String> {
+        if (packageInfo == null) return emptySet()
+        val digests = linkedSetOf<String>()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val signingInfo = packageInfo.signingInfo
+            if (signingInfo != null) {
+                val signers = if (!includeSigningHistory || signingInfo.hasMultipleSigners()) {
+                    signingInfo.apkContentsSigners
+                } else {
+                    signingInfo.signingCertificateHistory
+                }
+                signers?.forEach { sig ->
+                    computeCertSha256(sig)?.let { digests.add(it) }
+                }
+            }
+        }
+        @Suppress("DEPRECATION")
+        packageInfo.signatures?.forEach { sig ->
+            computeCertSha256(sig)?.let { digests.add(it) }
+        }
+        return digests
+    }
+
+    private fun computeCertSha256(signature: android.content.pm.Signature?): String? {
+        if (signature == null) return null
+        val bytes = runCatching { signature.toByteArray() }.getOrNull() ?: return null
+        if (bytes.isEmpty()) return null
+        return MessageDigest.getInstance("SHA-256")
+            .digest(bytes)
+            .joinToString("") { "%02x".format(it) }
+            .lowercase()
+    }
+
+    /**
+     * Fail-closed APK verification checking:
+     * 1. Non-null PackageManager & valid archive structure
+     * 2. Exact application ID match
+     * 3. Version progression above installed build (& exact expected versionCode match when provided)
+     * 4. Valid signing certificate matching trusted production key and/or installed app certificates
      */
     fun verifyApkPackage(
         context: Context,
@@ -654,7 +776,10 @@ class AppUpdateManager @Inject constructor(
         minVersionCode: Long? = null
     ): Boolean {
         return try {
-            val pm = context.packageManager ?: return true
+            val pm = context.packageManager ?: run {
+                Log.e(TAG, "PackageManager unavailable; refusing unverified APK installation")
+                return false
+            }
             val archiveInfo = pm.getPackageArchiveInfo(apkFile.absolutePath, 0) ?: run {
                 Log.e(TAG, "Downloaded file is not a valid Android APK archive")
                 return false
@@ -680,6 +805,33 @@ class AppUpdateManager @Inject constructor(
             }
             if (archiveVersionCode <= installedCode) {
                 Log.e(TAG, "Downloaded APK version code ($archiveVersionCode) is not newer than installed version ($installedCode). Aborting install to prevent infinite loop.")
+                return false
+            }
+
+            // Fail-closed signing certificate identity verification
+            val certFlag = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                PackageManager.GET_SIGNING_CERTIFICATES
+            } else {
+                @Suppress("DEPRECATION")
+                PackageManager.GET_SIGNATURES
+            }
+            val signedArchiveInfo = pm.getPackageArchiveInfo(apkFile.absolutePath, certFlag) ?: archiveInfo
+            val apkCerts = extractCertificateSha256s(signedArchiveInfo, includeSigningHistory = false)
+                .ifEmpty { extractCertificateSha256s(archiveInfo, includeSigningHistory = false) }
+            if (apkCerts.isEmpty()) {
+                Log.e(TAG, "Downloaded APK exposes zero signing certificates; aborting installation")
+                return false
+            }
+
+            val installedInfo = runCatching { pm.getPackageInfo(expectedPackageName, certFlag) }.getOrNull()
+            val installedCerts = extractCertificateSha256s(installedInfo, includeSigningHistory = true)
+            if (installedCerts.isNotEmpty() && apkCerts.none { it in installedCerts }) {
+                Log.e(TAG, "Downloaded APK signing certificate does not match installed application certificate")
+                return false
+            }
+
+            if (!BuildConfig.DEBUG && apkCerts.none { it in trustedSignerSha256s }) {
+                Log.e(TAG, "Downloaded APK signing certificate does not match pinned release certificate")
                 return false
             }
             true

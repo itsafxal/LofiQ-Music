@@ -121,11 +121,11 @@ fun SongRow(
         if (onFavoriteClick != null) {
             IconButton(
                 onClick = onFavoriteClick,
-                modifier = Modifier.size(36.dp)
+                modifier = Modifier.size(44.dp)
             ) {
                 Icon(
                     imageVector = if (song.isFavorite) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
-                    contentDescription = "Favorite",
+                    contentDescription = if (song.isFavorite) "Remove from favorites" else "Add to favorites",
                     tint = if (song.isFavorite) AccentRed else Color.White.copy(alpha = 0.70f),
                     modifier = Modifier.size(20.dp)
                 )
@@ -139,7 +139,7 @@ fun SongRow(
         }
         IconButton(
             onClick = effectiveMoreClick,
-            modifier = Modifier.size(36.dp)
+            modifier = Modifier.size(44.dp)
         ) {
             Icon(
                 imageVector = Icons.Rounded.MoreVert,

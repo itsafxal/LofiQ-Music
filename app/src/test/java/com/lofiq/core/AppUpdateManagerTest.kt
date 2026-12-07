@@ -646,17 +646,37 @@ class AppUpdateManagerTest {
         val validBytes = "Valid APK Payload".toByteArray()
         val validHash = MessageDigest.getInstance("SHA-256").digest(validBytes).joinToString("") { "%02x".format(it) }
 
-        // Mock valid package info so package verification passes
+        val dummyCertBytes = "TEST_CERT_BYTES".toByteArray()
+        val dummyCertHash = MessageDigest.getInstance("SHA-256").digest(dummyCertBytes).joinToString("") { "%02x".format(it) }
+        val mockSig = mockk<android.content.pm.Signature> {
+            every { toByteArray() } returns dummyCertBytes
+        }
+
+        // Mock installed package info (versionCode 74) vs incoming APK (versionCode 999) with matching signer
+        val installedInfo = PackageInfo().apply {
+            packageName = "com.sargamify.app"
+            @Suppress("DEPRECATION")
+            versionCode = 74
+            @Suppress("DEPRECATION")
+            signatures = arrayOf(mockSig)
+            try {
+                longVersionCode = 74L
+            } catch (_: Throwable) {
+            }
+        }
         val packageInfo = PackageInfo().apply {
             packageName = "com.sargamify.app"
             @Suppress("DEPRECATION")
             versionCode = 999
+            @Suppress("DEPRECATION")
+            signatures = arrayOf(mockSig)
             try {
                 longVersionCode = 999L
             } catch (_: Throwable) {
             }
         }
         every { mockPackageManager.getPackageArchiveInfo(any<String>(), any<Int>()) } returns packageInfo
+        every { mockPackageManager.getPackageInfo("com.sargamify.app", any<Int>()) } returns installedInfo
 
         val client = createMockClient { req ->
             val url = req.url.toString()
@@ -671,7 +691,9 @@ class AppUpdateManagerTest {
             }
         }
 
-        val manager = AppUpdateManager(client)
+        val manager = AppUpdateManager(client).apply {
+            trustedSignerSha256s = setOf(dummyCertHash)
+        }
         val result = manager.downloadApk(
             context = mockContext,
             apkUrl = "https://lofiq-web.vercel.app/downloads/LofiQ.apk",
@@ -713,7 +735,14 @@ class AppUpdateManagerTest {
 
     @Test
     fun `verifyApkPackage validates matching package and rejects mismatched package`() {
-        val manager = AppUpdateManager(OkHttpClient())
+        val validCertBytes = "TEST_SIG_VALID".toByteArray()
+        val validCertHash = MessageDigest.getInstance("SHA-256").digest(validCertBytes).joinToString("") { "%02x".format(it) }
+        val mockSig = mockk<android.content.pm.Signature> {
+            every { toByteArray() } returns validCertBytes
+        }
+        val manager = AppUpdateManager(OkHttpClient()).apply {
+            trustedSignerSha256s = setOf(validCertHash)
+        }
         val dummyFile = File(tempDir, "test.apk").apply { writeText("dummy") }
 
         // Valid match
@@ -721,8 +750,11 @@ class AppUpdateManagerTest {
             packageName = "com.sargamify.app"
             @Suppress("DEPRECATION")
             versionCode = 65
+            @Suppress("DEPRECATION")
+            signatures = arrayOf(mockSig)
         }
-        every { mockPackageManager.getPackageArchiveInfo(dummyFile.absolutePath, 0) } returns validPackageInfo
+        every { mockPackageManager.getPackageArchiveInfo(dummyFile.absolutePath, any<Int>()) } returns validPackageInfo
+        every { mockPackageManager.getPackageInfo("com.sargamify.app", any<Int>()) } returns validPackageInfo
         assertTrue(manager.verifyApkPackage(mockContext, dummyFile, "com.sargamify.app", 65, minVersionCode = 64L))
 
         // Mismatched package name

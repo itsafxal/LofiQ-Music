@@ -40,6 +40,7 @@ class PlaybackAudioFocusManager @Inject constructor(
     private val managerScope = CoroutineScope(SupervisorJob() + dispatchers.main)
 
     var onPausePlayback: (() -> Unit)? = null
+    var onPermanentPausePlayback: (() -> Unit)? = null
     var onResumePlayback: (() -> Unit)? = null
     var onDuckVolume: ((scale: Float) -> Unit)? = null
 
@@ -86,7 +87,12 @@ class PlaybackAudioFocusManager @Inject constructor(
         override fun onReceive(context: Context, intent: Intent) {
             if (intent.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) {
                 diagnosticLogger.logAudioFocus("NOISY_BECOMING", "Headphones/Bluetooth disconnected -> pausing")
-                onPausePlayback?.invoke()
+                pausedByTransientLoss = false
+                if (onPermanentPausePlayback != null) {
+                    onPermanentPausePlayback?.invoke()
+                } else {
+                    onPausePlayback?.invoke()
+                }
             }
         }
     }
@@ -192,7 +198,11 @@ class PlaybackAudioFocusManager @Inject constructor(
                 hasFocus = false
                 pausedByTransientLoss = false
                 unregisterNoisyReceiver()
-                onPausePlayback?.invoke()
+                if (onPermanentPausePlayback != null) {
+                    onPermanentPausePlayback?.invoke()
+                } else {
+                    onPausePlayback?.invoke()
+                }
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
                 diagnosticLogger.logAudioFocus("FOCUS_CHANGE", "AUDIOFOCUS_LOSS_TRANSIENT -> pausing temporarily")

@@ -49,7 +49,7 @@ class SpotifyTokenManager @Inject constructor(
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) " +
                 "Chrome/128.0.0.0 Safari/537.36"
 
-        private val SPOTIFY_COOKIE_URLS = listOf(
+        private val ALLOWED_EXACT_COOKIES = setOf(
             "https://open.spotify.com",
             "https://accounts.spotify.com",
             "https://www.spotify.com",
@@ -86,7 +86,7 @@ class SpotifyTokenManager @Inject constructor(
         invalidate()
         try {
             val cookies = CookieManager.getInstance()
-            for (url in SPOTIFY_COOKIE_URLS) {
+            for (url in ALLOWED_EXACT_COOKIES) {
                 val names = cookies.getCookie(url)?.split(";")
                     ?.map { it.substringBefore("=").trim() }
                     ?.filter { it.isNotEmpty() }
@@ -143,7 +143,7 @@ class SpotifyTokenManager @Inject constructor(
             cachedAccessToken = harvested.token
             accessTokenExpiresAtMs = harvested.expiresAt
             harvested.clientId?.let { cachedClientId = it }
-            LofiQLogger.i(LofiQLogger.Category.NETWORK, "Spotify access token successfully harvested, valid until: ${harvested.expiresAt}")
+            LofiQLogger.i(LofiQLogger.Category.NETWORK, "Spotify access token refreshed")
             harvested.token
         }
     }
@@ -162,23 +162,59 @@ class SpotifyTokenManager @Inject constructor(
         runCatching { WebStorage.getInstance().deleteAllData() }
 
         var webView: WebView? = null
+        var currentCommittedUrl: String? = "https://open.spotify.com/"
         return try {
             webView = WebView(context).apply {
                 settings.javaScriptEnabled = true
                 settings.domStorageEnabled = true
+                settings.allowFileAccess = false
+                settings.allowContentAccess = false
+                settings.mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_NEVER_ALLOW
                 settings.userAgentString = WEB_PLAYER_UA
                 cookieManager.setAcceptThirdPartyCookies(this, true)
-                addJavascriptInterface(TokenBridge(deferred), BRIDGE_NAME)
+                addJavascriptInterface(
+                    TokenBridge(deferred) {
+                        com.lofiq.core.security.AuthWebViewPolicy.isAllowedSpotifyTokenWebViewUrl(currentCommittedUrl)
+                    },
+                    BRIDGE_NAME
+                )
 
                 webViewClient = object : WebViewClient() {
+                    override fun shouldOverrideUrlLoading(
+                        view: WebView?,
+                        request: android.webkit.WebResourceRequest?
+                    ): Boolean {
+                        val target = request?.url?.toString()
+                        val allowed = com.lofiq.core.security.AuthWebViewPolicy.isAllowedSpotifyTokenWebViewUrl(target)
+                        if (!allowed) {
+                            LofiQLogger.w(LofiQLogger.Category.NETWORK, "Blocked untrusted navigation inside Spotify token WebView")
+                        }
+                        return !allowed
+                    }
+
+                    override fun onReceivedSslError(
+                        view: WebView?,
+                        handler: android.webkit.SslErrorHandler?,
+                        error: android.net.http.SslError?
+                    ) {
+                        handler?.cancel()
+                        if (!deferred.isCompleted) deferred.complete(null)
+                    }
+
                     override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
                         super.onPageStarted(view, url, favicon)
-                        view.evaluateJavascript(HOOK_SCRIPT, null)
+                        currentCommittedUrl = url
+                        if (com.lofiq.core.security.AuthWebViewPolicy.isAllowedSpotifyTokenWebViewUrl(url)) {
+                            view.evaluateJavascript(HOOK_SCRIPT, null)
+                        }
                     }
 
                     override fun onPageFinished(view: WebView, url: String?) {
                         super.onPageFinished(view, url)
-                        view.evaluateJavascript(HOOK_SCRIPT, null)
+                        currentCommittedUrl = url
+                        if (com.lofiq.core.security.AuthWebViewPolicy.isAllowedSpotifyTokenWebViewUrl(url)) {
+                            view.evaluateJavascript(HOOK_SCRIPT, null)
+                        }
                     }
                 }
                 loadUrl("https://open.spotify.com/")
@@ -197,9 +233,13 @@ class SpotifyTokenManager @Inject constructor(
         }
     }
 
-    private class TokenBridge(private val deferred: CompletableDeferred<HarvestedToken?>) {
+    private class TokenBridge(
+        private val deferred: CompletableDeferred<HarvestedToken?>,
+        private val isTrustedOrigin: () -> Boolean
+    ) {
         @JavascriptInterface
         fun onTokenPayload(payload: String?) {
+            if (!isTrustedOrigin()) return
             if (payload.isNullOrBlank() || deferred.isCompleted) return
             runCatching {
                 val json = Json { ignoreUnknownKeys = true; isLenient = true }

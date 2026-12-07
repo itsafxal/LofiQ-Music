@@ -18,8 +18,8 @@ on:
         default: false
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: lofiq-production-release-pipeline
+  cancel-in-progress: false
 
 permissions:
   contents: write
@@ -47,36 +47,42 @@ jobs:
         with:
           node-version: '20'
 
-      - name: Configure Production Release Signing Keystore
+      - name: Configure Production Release Signing Keystore & Firebase Config
         id: setup_signing
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          RELEASE_KEYSTORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
         run: |
-          mkdir -p keystore
-          if [ -z "${{ secrets.RELEASE_KEYSTORE_BASE64 }}" ]; then
-            echo "::error::CRITICAL PRODUCTION SIGNING FAILURE: RELEASE_KEYSTORE_BASE64 secret is not configured in GitHub Secrets!"
+          mkdir -p keystore app/keystore
+          if [ -z "$RELEASE_KEYSTORE_BASE64" ] || [ -z "$RELEASE_KEYSTORE_PASSWORD" ] || [ -z "$RELEASE_KEY_ALIAS" ] || [ -z "$RELEASE_KEY_PASSWORD" ]; then
+            echo "::error::CRITICAL PRODUCTION SIGNING FAILURE: One or more signing secrets are missing in GitHub Secrets!"
             echo "::error::Automated fallback to ephemeral/debug keystores is permanently prohibited for production releases."
             echo "::error::Please configure RELEASE_KEYSTORE_BASE64, RELEASE_KEYSTORE_PASSWORD, RELEASE_KEY_ALIAS, and RELEASE_KEY_PASSWORD in Repository Secrets."
             exit 1
           fi
-          echo "Production release signing secrets detected. Decoding production keystore..."
-          echo "${{ secrets.RELEASE_KEYSTORE_BASE64 }}" | base64 --decode > keystore/lofiq-release.jks
-          echo "KEYSTORE_PASS=${{ secrets.RELEASE_KEYSTORE_PASSWORD }}" >> $GITHUB_ENV
-          echo "KEY_ALIAS=${{ secrets.RELEASE_KEY_ALIAS }}" >> $GITHUB_ENV
-          echo "KEY_PASS=${{ secrets.RELEASE_KEY_PASSWORD }}" >> $GITHUB_ENV
+          if [ -z "$GOOGLE_SERVICES_JSON_BASE64" ]; then
+            echo "::error::CRITICAL FIREBASE CONFIG FAILURE: GOOGLE_SERVICES_JSON_BASE64 secret is not configured in GitHub Secrets!"
+            echo "::error::Fallback to app/google-services.json.example is prohibited in production release workflows."
+            exit 1
+          fi
+          echo "Production secrets detected. Decoding keystore and Firebase config without logging contents..."
+          printf '%s' "$RELEASE_KEYSTORE_BASE64" | base64 --decode > keystore/lofiq-release.jks
+          cp keystore/lofiq-release.jks app/keystore/lofiq-release.jks
+          printf '%s' "$GOOGLE_SERVICES_JSON_BASE64" | base64 --decode > app/google-services.json
+          node scripts/validate_firebase_config.mjs
+          echo "KEYSTORE_PASS=$RELEASE_KEYSTORE_PASSWORD" >> $GITHUB_ENV
+          echo "KEY_ALIAS=$RELEASE_KEY_ALIAS" >> $GITHUB_ENV
+          echo "KEY_PASS=$RELEASE_KEY_PASSWORD" >> $GITHUB_ENV
           echo "is_production=true" >> $GITHUB_OUTPUT
-          echo "Production keystore successfully restored."
+          echo "Production keystore and authentic Firebase config validated successfully."
 
-      - name: Prepare Local Properties & Dummy Firebase Config (for CI)
+      - name: Prepare Local Properties (for CI)
         run: |
           cp local.properties.example local.properties
           sed -i 's|RELEASE_KEYSTORE_PATH=.*|RELEASE_KEYSTORE_PATH=keystore/lofiq-release.jks|' local.properties
-          sed -i "s|RELEASE_KEYSTORE_PASSWORD=.*|RELEASE_KEYSTORE_PASSWORD=$KEYSTORE_PASS|" local.properties
-          sed -i "s|RELEASE_KEY_ALIAS=.*|RELEASE_KEY_ALIAS=$KEY_ALIAS|" local.properties
-          sed -i "s|RELEASE_KEY_PASSWORD=.*|RELEASE_KEY_PASSWORD=$KEY_PASS|" local.properties
-          mkdir -p app/keystore && cp keystore/lofiq-release.jks app/keystore/lofiq-release.jks || true
-          if [ ! -f app/google-services.json ]; then
-            echo "Copying example google-services.json for CI compilation"
-            cp app/google-services.json.example app/google-services.json
-          fi
 
       - name: Grant Execute Permission to Gradle Wrapper
         run: chmod +x gradlew
@@ -106,7 +112,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: unit-test-reports
-          path: app/build/
+          path: |
+            app/build/reports/tests/
+            app/build/test-results/
           if-no-files-found: ignore
 
       - name: Assemble Signed Production Release APK
@@ -124,16 +132,20 @@ jobs:
           echo "Using Android Build-Tools: $BUILD_TOOLS_DIR"
           echo "path=$BUILD_TOOLS_DIR" >> $GITHUB_OUTPUT
 
-      - name: Cryptographically Verify APK Signatures (V1, V2, V3)
+      - name: Cryptographically Verify APK Signatures (V1, V2, V3) & Metadata
         run: |
           APK_FILE="app/build/outputs/apk/release/app-release.apk"
           APKSIGNER="${{ steps.build-tools.outputs.path }}/apksigner"
-          
+          AAPT="${{ steps.build-tools.outputs.path }}/aapt"
+
           echo "Verifying APK with apksigner..."
-          $APKSIGNER verify --verbose --print-certs "$APK_FILE" > apksigner_report.txt
+          $APKSIGNER verify --min-sdk-version 21 --verbose --print-certs "$APK_FILE" > apksigner_report.txt
           cat apksigner_report.txt
 
-          # Check for V2 and V3 signature schemes
+          grep -q "Verified using v1 scheme (JAR signing): true" apksigner_report.txt || {
+            echo "::error::APK failed V1 signature verification!"
+            exit 1
+          }
           grep -q "Verified using v2 scheme (APK Signature Scheme v2): true" apksigner_report.txt || {
             echo "::error::APK failed V2 signature verification!"
             exit 1
@@ -142,29 +154,24 @@ jobs:
             echo "::error::APK failed V3 signature verification!"
             exit 1
           }
+          if grep -qi "CN=Android Debug" apksigner_report.txt; then
+            echo "::error::APK is signed with Android Debug certificate! Aborting production release."
+            exit 1
+          fi
 
-          EXPECTED_SHA256="6231bd272c05446d273eb041a20d46cba0e908848c9bbab34f3c1542cedc0a11"
+          EXPECTED_SHA256="9b327e56f77912c15438c7087de424052098fe90142d01484056e446e2a941a8"
           grep -qi "$EXPECTED_SHA256" apksigner_report.txt || {
             echo "::error::APK certificate fingerprint does NOT match expected production certificate ($EXPECTED_SHA256)!"
             exit 1
           }
-          echo "Cryptographic signature and production certificate match verified successfully."
+          $AAPT dump badging "$APK_FILE" | head -n 5
+          echo "Cryptographic V1/V2/V3 signatures and production certificate match verified successfully."
 
       - name: Sync Release Artifact & Run Pre-flight Integrity Validation
         run: |
           mkdir -p web/downloads
           cp app/build/outputs/apk/release/app-release.apk web/downloads/LofiQ.apk
-          NEW_APK_SHA=$(sha256sum web/downloads/LofiQ.apk | awk '{print $1}')
-          echo "Syncing newly assembled APK SHA-256 ($NEW_APK_SHA) into manifest..."
-          node -e "
-            const fs = require('fs');
-            const file = 'web/version.json';
-            const v = JSON.parse(fs.readFileSync(file, 'utf8'));
-            v.checksum = '$NEW_APK_SHA';
-            if (v.android) v.android.checksum = '$NEW_APK_SHA';
-            fs.writeFileSync(file, JSON.stringify(v, null, 2) + '\n');
-          "
-          sed -i "s/^[a-fA-F0-9]\{64\} \*LofiQ\.apk/$NEW_APK_SHA \*LofiQ.apk/" web/downloads/SHA256SUMS.txt || true
+          node scripts/sync_release_metadata.mjs
           EXPECT_PRODUCTION_KEY="true" node scripts/validate_release_artifacts.mjs
 
       - name: Prepare Package Release Artifacts
@@ -213,7 +220,7 @@ jobs:
             ### Artifacts & Checksums
             - **Package**: `LofiQ-${{ steps.artifacts.outputs.tag_name }}.apk`
             - **Universal Download**: `LofiQ.apk`
-            - **Certificate SHA-256**: `62:31:BD:27:2C:05:44:6D:27:3E:B0:41:A2:0D:46:CB:A0:E9:08:84:8C:9B:BA:B3:4F:3C:15:42:CE:DC:0A:11`
+            - **Certificate SHA-256**: `9B:32:7E:56:F7:79:12:C1:54:38:C7:08:7D:E4:24:05:20:98:FE:90:14:2D:01:48:40:56:E4:46:E2:A9:41:A8`
             - **Signature Schemes**: V1 (JAR), V2 (APK v2), V3 (APK v3)
             - **Android TV / Leanback**: Supported
             - **Application ID**: `com.sargamify.app`
@@ -225,10 +232,15 @@ jobs:
           git add web/downloads/LofiQ.apk web/downloads/SHA256SUMS.txt web/version.json
           git commit -m "chore(release): publish compiled ${{ steps.artifacts.outputs.tag_name }} production APK and update manifest [skip ci]" || echo "No changes to commit"
           git fetch origin main
-          git rebase origin/main || true
+          git rebase origin/main
           git push origin HEAD:main
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Cleanup Sensitive Temporary Files
+        if: always()
+        run: |
+          rm -rf keystore app/keystore app/google-services.json local.properties apksigner_report.txt gradle_test.log
 
   deploy-web:
     name: Orchestrate Dual Website Deployment & Integrity Verification

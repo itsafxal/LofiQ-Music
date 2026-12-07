@@ -29,15 +29,16 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Before
-import org.junit.Ignore
 import org.junit.Test
 import java.io.File
+import java.lang.reflect.Proxy
 import java.nio.file.Files
 
 /**
@@ -51,12 +52,11 @@ import java.nio.file.Files
  * 4. Multiple (5+) consecutive track transitions without pause or gap.
  * 5. Audio focus interruption (transient loss, recovery, ducking).
  */
-@Ignore("Superseded by physical device playback verification; virtual time ticker loops exhaust CI test worker memory")
 @OptIn(ExperimentalCoroutinesApi::class)
 class ScreenOffPlaybackRegressionTest {
 
     private class FakeSlot(val name: String, val sessionId: Int) {
-        var listener: Player.Listener? = null
+        val listeners = mutableListOf<Player.Listener>()
         val items = mutableListOf<MediaItem>()
         var volume: Float = 1f
         var playWhenReady: Boolean = false
@@ -67,74 +67,120 @@ class ScreenOffPlaybackRegressionTest {
         var bufferedMs: Long = 30_000L
         var repeatMode: Int = Player.REPEAT_MODE_OFF
         val events = mutableListOf<String>()
+        var onStopHook: (() -> Unit)? = null
     }
 
     private fun createMockExoPlayer(state: FakeSlot): ExoPlayer {
-        val player = mockk<ExoPlayer>(relaxed = true)
-        every { player.audioSessionId } returns state.sessionId
-        every { player.addListener(any()) } answers { state.listener = firstArg() }
-        every { player.volume } answers { state.volume }
-        every { player.volume = any() } answers {
-            state.volume = firstArg()
-            state.events.add("${state.name}:volume=${state.volume}")
+        val handler = java.lang.reflect.InvocationHandler { proxy, method, args ->
+            when (method.name) {
+                "equals" -> proxy === args?.getOrNull(0)
+                "hashCode" -> System.identityHashCode(proxy)
+                "toString" -> "FakeExoPlayer(${state.name})"
+                "getAudioSessionId" -> state.sessionId
+                "addListener" -> {
+                    val l = args?.getOrNull(0) as? Player.Listener
+                    if (l != null && !state.listeners.contains(l)) state.listeners.add(l)
+                    Unit
+                }
+                "removeListener" -> {
+                    state.listeners.remove(args?.getOrNull(0) as? Player.Listener)
+                    Unit
+                }
+                "getVolume" -> state.volume
+                "setVolume" -> {
+                    state.volume = args!![0] as Float
+                    state.events.add("${state.name}:volume=${state.volume}")
+                    Unit
+                }
+                "getPlayWhenReady" -> state.playWhenReady
+                "setPlayWhenReady" -> {
+                    state.playWhenReady = args!![0] as Boolean
+                    Unit
+                }
+                "getPlaybackState" -> state.playbackState
+                "isPlaying" -> state.isPlaying
+                "getCurrentPosition" -> state.positionMs
+                "getDuration" -> state.durationMs
+                "getBufferedPosition" -> state.bufferedMs
+                "getMediaItemCount" -> state.items.size
+                "getCurrentMediaItem" -> state.items.firstOrNull()
+                "getRepeatMode" -> state.repeatMode
+                "setRepeatMode" -> {
+                    state.repeatMode = args!![0] as Int
+                    Unit
+                }
+                "setMediaItem" -> {
+                    state.items.clear()
+                    state.items.add(args!![0] as MediaItem)
+                    val second = args.getOrNull(1)
+                    if (second is Long) {
+                        state.positionMs = second
+                        state.events.add("${state.name}:setMediaItem(pos=${state.positionMs})")
+                    } else {
+                        state.events.add("${state.name}:setMediaItem")
+                    }
+                    Unit
+                }
+                "prepare" -> {
+                    state.playbackState = Player.STATE_READY
+                    state.events.add("${state.name}:prepare")
+                    state.listeners.toList().forEach { it.onPlaybackStateChanged(Player.STATE_READY) }
+                    Unit
+                }
+                "play" -> {
+                    state.playWhenReady = true
+                    state.isPlaying = true
+                    state.playbackState = Player.STATE_READY
+                    state.events.add("${state.name}:play")
+                    state.listeners.toList().forEach { it.onIsPlayingChanged(true) }
+                    Unit
+                }
+                "pause" -> {
+                    state.playWhenReady = false
+                    state.isPlaying = false
+                    state.events.add("${state.name}:pause")
+                    state.listeners.toList().forEach { it.onIsPlayingChanged(false) }
+                    Unit
+                }
+                "stop" -> {
+                    state.onStopHook?.invoke()
+                    state.playWhenReady = false
+                    state.isPlaying = false
+                    state.playbackState = Player.STATE_IDLE
+                    state.events.add("${state.name}:stop")
+                    state.listeners.toList().forEach { it.onPlaybackStateChanged(Player.STATE_IDLE) }
+                    Unit
+                }
+                "clearMediaItems" -> {
+                    state.items.clear()
+                    state.events.add("${state.name}:clearMediaItems")
+                    Unit
+                }
+                "seekTo" -> {
+                    val pos = args?.lastOrNull() as? Long
+                    if (pos != null) {
+                        state.positionMs = pos
+                        state.events.add("${state.name}:seekTo=${state.positionMs}")
+                    }
+                    Unit
+                }
+                else -> when (method.returnType) {
+                    java.lang.Boolean.TYPE -> false
+                    java.lang.Integer.TYPE -> 0
+                    java.lang.Long.TYPE -> 0L
+                    java.lang.Float.TYPE -> 0f
+                    java.lang.Double.TYPE -> 0.0
+                    java.lang.Short.TYPE -> 0.toShort()
+                    java.lang.Byte.TYPE -> 0.toByte()
+                    else -> null
+                }
+            }
         }
-        every { player.playWhenReady } answers { state.playWhenReady }
-        every { player.playWhenReady = any() } answers { state.playWhenReady = firstArg() }
-        every { player.playbackState } answers { state.playbackState }
-        every { player.isPlaying } answers { state.isPlaying }
-        every { player.currentPosition } answers { state.positionMs }
-        every { player.duration } answers { state.durationMs }
-        every { player.bufferedPosition } answers { state.bufferedMs }
-        every { player.mediaItemCount } answers { state.items.size }
-        every { player.currentMediaItem } answers { state.items.firstOrNull() }
-        every { player.repeatMode } answers { state.repeatMode }
-        every { player.repeatMode = any() } answers { state.repeatMode = firstArg() }
-
-        every { player.setMediaItem(any(), any<Boolean>()) } answers {
-            state.items.clear()
-            state.items.add(firstArg())
-            state.events.add("${state.name}:setMediaItem")
-        }
-        every { player.setMediaItem(any(), any<Long>()) } answers {
-            state.items.clear()
-            state.items.add(firstArg())
-            state.positionMs = secondArg()
-            state.events.add("${state.name}:setMediaItem(pos=${state.positionMs})")
-        }
-        every { player.prepare() } answers {
-            state.playbackState = Player.STATE_READY
-            state.events.add("${state.name}:prepare")
-            state.listener?.onPlaybackStateChanged(Player.STATE_READY)
-        }
-        every { player.play() } answers {
-            state.playWhenReady = true
-            state.isPlaying = true
-            state.playbackState = Player.STATE_READY
-            state.events.add("${state.name}:play")
-            state.listener?.onIsPlayingChanged(true)
-        }
-        every { player.pause() } answers {
-            state.playWhenReady = false
-            state.isPlaying = false
-            state.events.add("${state.name}:pause")
-            state.listener?.onIsPlayingChanged(false)
-        }
-        every { player.stop() } answers {
-            state.playWhenReady = false
-            state.isPlaying = false
-            state.playbackState = Player.STATE_IDLE
-            state.events.add("${state.name}:stop")
-            state.listener?.onPlaybackStateChanged(Player.STATE_IDLE)
-        }
-        every { player.clearMediaItems() } answers {
-            state.items.clear()
-            state.events.add("${state.name}:clearMediaItems")
-        }
-        every { player.seekTo(any<Long>()) } answers {
-            state.positionMs = firstArg()
-            state.events.add("${state.name}:seekTo=${state.positionMs}")
-        }
-        return player
+        return Proxy.newProxyInstance(
+            ExoPlayer::class.java.classLoader,
+            arrayOf(ExoPlayer::class.java),
+            handler
+        ) as ExoPlayer
     }
 
     private val testDispatcher = StandardTestDispatcher()
@@ -155,6 +201,11 @@ class ScreenOffPlaybackRegressionTest {
     private lateinit var wakeLockManager: PlaybackWakeLockManager
     private lateinit var screenStateMonitor: ScreenStateMonitor
     private lateinit var diagnosticLogger: PlaybackDiagnosticLogger
+
+    private var focusOnPause: (() -> Unit)? = null
+    private var focusOnPermanentPause: (() -> Unit)? = null
+    private var focusOnResume: (() -> Unit)? = null
+    private var focusOnDuck: ((Float) -> Unit)? = null
 
     private lateinit var engine: PlaybackEngine
 
@@ -188,10 +239,22 @@ class ScreenOffPlaybackRegressionTest {
         every { context.getExternalFilesDir(any()) } returns tempDir
 
         diagnosticLogger = mockk(relaxed = true)
+        focusOnPause = null
+        focusOnPermanentPause = null
+        focusOnResume = null
+        focusOnDuck = null
         audioFocusManager = mockk(relaxed = true)
         every { audioFocusManager.requestAudioFocus() } returns true
         every { audioFocusManager.ensureAudioFocus() } returns true
         every { audioFocusManager.isAudioFocusHeld } returns true
+        every { audioFocusManager.onPausePlayback = any() } answers { focusOnPause = firstArg() }
+        every { audioFocusManager.onPausePlayback } answers { focusOnPause }
+        every { audioFocusManager.onPermanentPausePlayback = any() } answers { focusOnPermanentPause = firstArg() }
+        every { audioFocusManager.onPermanentPausePlayback } answers { focusOnPermanentPause }
+        every { audioFocusManager.onResumePlayback = any() } answers { focusOnResume = firstArg() }
+        every { audioFocusManager.onResumePlayback } answers { focusOnResume }
+        every { audioFocusManager.onDuckVolume = any() } answers { focusOnDuck = firstArg() }
+        every { audioFocusManager.onDuckVolume } answers { focusOnDuck }
 
         wakeLockManager = mockk(relaxed = true)
         screenStateMonitor = mockk(relaxed = true)
@@ -204,6 +267,7 @@ class ScreenOffPlaybackRegressionTest {
         every { prefs.audioQuality } returns MutableStateFlow(AudioQuality.HIGH)
         every { prefs.wasExplicitlyStopped } returns MutableStateFlow(false)
         every { prefs.lastPlayedPositionMs } returns MutableStateFlow(0L)
+        every { prefs.smartAutoplayEnabled } returns MutableStateFlow(false)
 
         val resolverManager = mockk<ResolverManager>(relaxed = true)
         coEvery { resolverManager.resolve(any()) } answers {
@@ -250,8 +314,17 @@ class ScreenOffPlaybackRegressionTest {
         tempDir.deleteRecursively()
     }
 
+    private fun runEngineTest(block: suspend TestScope.() -> Unit) = runTest(testDispatcher) {
+        try {
+            block()
+        } finally {
+            engine.release()
+            runCurrent()
+        }
+    }
+
     @Test
-    fun testScreenOffPlaybackEnsuresAudioFocusAcrossTransition() = runTest(testDispatcher) {
+    fun testScreenOffPlaybackEnsuresAudioFocusAcrossTransition() = runEngineTest {
         val s1 = song("1")
         val s2 = song("2")
         engine.playQueue(listOf(s1, s2), 0)
@@ -262,7 +335,7 @@ class ScreenOffPlaybackRegressionTest {
 
         // Advance to crossfade trigger window (duration 180s, fade 8s -> remaining <= 8s at pos 172_000)
         slotA.positionMs = 173_000L
-        advanceTimeBy(300L)
+        advanceTimeBy(500L)
         runCurrent()
 
         // Crossfade starts: verify transition WakeLock acquired
@@ -283,17 +356,15 @@ class ScreenOffPlaybackRegressionTest {
     }
 
     @Test
-    fun testSessionHandoverCallbackPromotesPlayerBeforeOldPlayerStopped() = runTest(testDispatcher) {
+    fun testSessionHandoverCallbackPromotesPlayerBeforeOldPlayerStopped() = runEngineTest {
         val executionOrder = mutableListOf<String>()
 
         engine.sessionHandoverCallback = { promotedPlayer ->
             executionOrder.add("sessionHandoverCallback:promoted=${if (promotedPlayer == playerSlotB) "SlotB" else "SlotA"}")
         }
 
-        every { playerSlotA.stop() } answers {
+        slotA.onStopHook = {
             executionOrder.add("SlotA:stop")
-            slotA.playbackState = Player.STATE_IDLE
-            slotA.isPlaying = false
         }
 
         val s1 = song("1")
@@ -303,7 +374,7 @@ class ScreenOffPlaybackRegressionTest {
 
         // Advance into crossfade window
         slotA.positionMs = 173_000L
-        advanceTimeBy(300L)
+        advanceTimeBy(500L)
         runCurrent()
 
         // Advance through crossfade completion
@@ -322,7 +393,7 @@ class ScreenOffPlaybackRegressionTest {
     }
 
     @Test
-    fun testTransitionWakeLockAcquiredAndReleasedCleanly() = runTest(testDispatcher) {
+    fun testTransitionWakeLockAcquiredAndReleasedCleanly() = runEngineTest {
         val s1 = song("1")
         val s2 = song("2")
         engine.playQueue(listOf(s1, s2), 0)
@@ -330,7 +401,7 @@ class ScreenOffPlaybackRegressionTest {
 
         // Trigger crossfade
         slotA.positionMs = 173_000L
-        advanceTimeBy(300L)
+        advanceTimeBy(500L)
         runCurrent()
 
         verify { wakeLockManager.acquireTransitionWakeLock(any()) }
@@ -343,7 +414,7 @@ class ScreenOffPlaybackRegressionTest {
     }
 
     @Test
-    fun testPreloadWakeLockAcquiredAt10SecondsAndReleasedWhenReady() = runTest(testDispatcher) {
+    fun testPreloadWakeLockAcquiredAt10SecondsAndReleasedWhenReady() = runEngineTest {
         val s1 = song("1")
         val s2 = song("2")
         engine.playQueue(listOf(s1, s2), 0)
@@ -359,7 +430,7 @@ class ScreenOffPlaybackRegressionTest {
     }
 
     @Test
-    fun testFiveConsecutiveTrackTransitionsWithScreenOff() = runTest(testDispatcher) {
+    fun testFiveConsecutiveTrackTransitionsWithScreenOff() = runEngineTest {
         val songs = (1..6).map { song(it.toString()) }
         engine.playQueue(songs, 0)
         runCurrent()
@@ -391,7 +462,7 @@ class ScreenOffPlaybackRegressionTest {
     }
 
     @Test
-    fun testAudioFocusInterruptionPauseAndResume() = runTest(testDispatcher) {
+    fun testAudioFocusInterruptionPauseAndResume() = runEngineTest {
         val s1 = song("1")
         engine.playQueue(listOf(s1), 0)
         runCurrent()
@@ -414,7 +485,7 @@ class ScreenOffPlaybackRegressionTest {
     }
 
     @Test
-    fun testAudioFocusDuckingScalesVolume() = runTest(testDispatcher) {
+    fun testAudioFocusDuckingScalesVolume() = runEngineTest {
         val s1 = song("1")
         engine.playQueue(listOf(s1), 0)
         runCurrent()
@@ -435,7 +506,7 @@ class ScreenOffPlaybackRegressionTest {
     }
 
     @Test
-    fun testPlaybackWakeLockAcquiredAndReleasedOnStateReady() = runTest(testDispatcher) {
+    fun testPlaybackWakeLockAcquiredAndReleasedOnStateReady() = runEngineTest {
         val s1 = song("1")
         engine.playQueue(listOf(s1), 0)
         runCurrent()
@@ -445,7 +516,7 @@ class ScreenOffPlaybackRegressionTest {
     }
 
     @Test
-    fun testHasActivePlaybackSessionAccurateState() = runTest(testDispatcher) {
+    fun testHasActivePlaybackSessionAccurateState() = runEngineTest {
         assertFalse(engine.hasActivePlaybackSession())
 
         val s1 = song("1")
@@ -461,7 +532,7 @@ class ScreenOffPlaybackRegressionTest {
     }
 
     @Test
-    fun testExplicitStopReleasesAllWakeLocksAndClearsState() = runTest(testDispatcher) {
+    fun testExplicitStopReleasesAllWakeLocksAndClearsState() = runEngineTest {
         val s1 = song("1")
         engine.playQueue(listOf(s1), 0)
         runCurrent()
@@ -490,7 +561,7 @@ class ScreenOffPlaybackRegressionTest {
     )
 
     @Test
-    fun testColdBootRestoresPausedQueueWithoutAutoplay() = runTest(testDispatcher) {
+    fun testColdBootRestoresPausedQueueWithoutAutoplay() = runEngineTest {
         val qDao = mockk<QueueSnapshotDao>(relaxed = true)
         val s1 = songEntity("101")
         val s2 = songEntity("102")
@@ -508,6 +579,7 @@ class ScreenOffPlaybackRegressionTest {
         every { prefs.audioQuality } returns MutableStateFlow(AudioQuality.HIGH)
         every { prefs.wasExplicitlyStopped } returns MutableStateFlow(false)
         every { prefs.lastPlayedPositionMs } returns MutableStateFlow(45_000L)
+        every { prefs.smartAutoplayEnabled } returns MutableStateFlow(false)
 
         val coldBootEngine = PlaybackEngine(
             context = mockk<Context>(relaxed = true).apply {
@@ -532,23 +604,25 @@ class ScreenOffPlaybackRegressionTest {
             screenStateMonitor = screenStateMonitor,
             diagnosticLogger = diagnosticLogger
         )
-        runCurrent()
+        try {
+            runCurrent()
 
-        val state = coldBootEngine.playerState.value
-        assertNotNull("Current song must be restored on cold boot", state.currentSong)
-        assertEquals("101", state.currentSong?.id)
-        assertEquals(45_000L, state.currentPositionMs)
-        assertEquals(2, state.queue.size)
-        assertTrue(state.isReady)
-        assertFalse("Playback must remain PAUSED on cold boot (no silent autoplay)", state.isPlaying)
-        assertFalse(slotA.isPlaying)
-        assertFalse(slotB.isPlaying)
-
-        coldBootEngine.release()
+            val state = coldBootEngine.playerState.value
+            assertNotNull("Current song must be restored on cold boot", state.currentSong)
+            assertEquals("101", state.currentSong?.id)
+            assertEquals(45_000L, state.currentPositionMs)
+            assertEquals(2, state.queue.size)
+            assertTrue(state.isReady)
+            assertFalse("Playback must remain PAUSED on cold boot (no silent autoplay)", state.isPlaying)
+            assertFalse(slotA.isPlaying)
+            assertFalse(slotB.isPlaying)
+        } finally {
+            coldBootEngine.release()
+        }
     }
 
     @Test
-    fun testExplicitStopSuppressesColdBootRestoration() = runTest(testDispatcher) {
+    fun testExplicitStopSuppressesColdBootRestoration() = runEngineTest {
         val qDao = mockk<QueueSnapshotDao>(relaxed = true)
         val snapshotList = listOf(
             QueueSnapshotEntity("101", 0, isCurrent = true)
@@ -562,6 +636,7 @@ class ScreenOffPlaybackRegressionTest {
         every { prefs.crossfadeDurationSec } returns MutableStateFlow(8)
         every { prefs.audioQuality } returns MutableStateFlow(AudioQuality.HIGH)
         every { prefs.wasExplicitlyStopped } returns MutableStateFlow(true) // USER PRESSED STOP
+        every { prefs.smartAutoplayEnabled } returns MutableStateFlow(false)
 
         val coldBootEngine = PlaybackEngine(
             context = mockk<Context>(relaxed = true).apply {
@@ -586,11 +661,13 @@ class ScreenOffPlaybackRegressionTest {
             screenStateMonitor = screenStateMonitor,
             diagnosticLogger = diagnosticLogger
         )
-        runCurrent()
+        try {
+            runCurrent()
 
-        assertNull(coldBootEngine.playerState.value.currentSong)
-        assertTrue(coldBootEngine.playerState.value.queue.isEmpty())
-
-        coldBootEngine.release()
+            assertNull(coldBootEngine.playerState.value.currentSong)
+            assertTrue(coldBootEngine.playerState.value.queue.isEmpty())
+        } finally {
+            coldBootEngine.release()
+        }
     }
 }

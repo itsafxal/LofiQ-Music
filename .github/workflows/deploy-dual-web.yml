@@ -18,7 +18,7 @@ on:
         type: boolean
 
 concurrency:
-  group: deploy-dual-web-${{ github.ref }}
+  group: deploy-dual-web-production
   cancel-in-progress: false
 
 jobs:
@@ -138,8 +138,10 @@ jobs:
         with:
           node-version: 20
 
-      - name: Run End-to-End Dual Endpoint Synchronization Check
+      - name: Run End-to-End Dual Endpoint + GitHub Release Synchronization Check
         env:
           CI: "true"
-          MAX_VERIFY_ATTEMPTS: "6"
+          MAX_VERIFY_ATTEMPTS: "8"
+          CHECK_GITHUB_RELEASE: ${{ github.event_name == 'workflow_call' && 'true' || 'false' }}
+          EXPECT_PRODUCTION_KEY: ${{ github.event_name == 'workflow_call' && 'true' || 'false' }}
         run: node scripts/verify_dual_deployments.mjs

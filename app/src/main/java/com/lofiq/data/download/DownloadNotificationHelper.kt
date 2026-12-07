@@ -73,7 +73,13 @@ class DownloadNotificationHelper @Inject constructor(
      * Updates or creates the progress notification for an ongoing track download.
      * Throttled to avoid overwhelming NotificationManager.
      */
-    fun updateProgress(song: Song, progress: Float, force: Boolean = false) {
+    fun updateProgress(
+        song: Song,
+        progress: Float,
+        force: Boolean = false,
+        indeterminate: Boolean = false,
+        statusLabel: String = "Downloading"
+    ) {
         if (!hasNotificationPermission()) return
 
         val percent = (progress * 100).toInt().coerceIn(0, 100)
@@ -82,7 +88,7 @@ class DownloadNotificationHelper @Inject constructor(
         val lastPercent = lastUpdateProgress[song.id] ?: -1
 
         // Throttle updates: minimum 2% delta or >= 250ms elapsed, unless force=true
-        if (!force && lastPercent >= 0 && (percent - lastPercent < 2) && (now - lastTime < 250)) {
+        if (!force && !indeterminate && lastPercent >= 0 && (percent - lastPercent < 2) && (now - lastTime < 250)) {
             return
         }
 
@@ -90,13 +96,18 @@ class DownloadNotificationHelper @Inject constructor(
         lastUpdateProgress[song.id] = percent
 
         val notificationId = getNotificationId(song.id)
+        val contentText = if (indeterminate || statusLabel != "Downloading") {
+            "${song.title} • $statusLabel"
+        } else {
+            "${song.title} • $percent%"
+        }
 
         val builder = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_download)
-            .setContentTitle("LofiQ — Downloading")
-            .setContentText("${song.title} • $percent%")
-            .setSubText("Downloading")
-            .setProgress(100, percent, false)
+            .setContentTitle("LofiQ — $statusLabel")
+            .setContentText(contentText)
+            .setSubText(statusLabel)
+            .setProgress(if (indeterminate) 0 else 100, if (indeterminate) 0 else percent, indeterminate)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
@@ -108,6 +119,29 @@ class DownloadNotificationHelper @Inject constructor(
         } catch (_: Exception) {
             // Guard against system or security limits
         }
+    }
+
+    /**
+     * Builds the foreground service notification required by [TrackDownloadWorker]
+     * under Android 14+ `FOREGROUND_SERVICE_TYPE_DATA_SYNC`.
+     */
+    fun buildForegroundSummaryNotification(activeCount: Int): android.app.Notification {
+        val label = if (activeCount <= 1) {
+            "Downloading track for offline playback"
+        } else {
+            "Downloading $activeCount tracks for offline playback"
+        }
+        return NotificationCompat.Builder(context, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.stat_sys_download)
+            .setContentTitle("LofiQ Downloads")
+            .setContentText(label)
+            .setProgress(0, 0, true)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setCategory(NotificationCompat.CATEGORY_PROGRESS)
+            .setShowWhen(false)
+            .build()
     }
 
     /**

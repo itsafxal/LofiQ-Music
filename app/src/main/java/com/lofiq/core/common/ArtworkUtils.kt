@@ -4,6 +4,11 @@ import com.lofiq.core.model.Song
 
 object ArtworkUtils {
 
+    private val REGEX_SAAVN_50 = Regex("""[-_]50x50\.""")
+    private val REGEX_SAAVN_150 = Regex("""[-_]150x150\.""")
+    private val REGEX_YT_DIMENSIONS = Regex("""=w\d+-h\d+.*""")
+    private val REGEX_YT_SIZE = Regex("""=s\d+.*""")
+
     /**
      * Enhances any artwork URL to guaranteed HTTPS and maximum available resolution.
      * - JioSaavn: forces https:// and upgrades 50x50 / 150x150 to 500x500
@@ -31,8 +36,8 @@ object ArtworkUtils {
         // 2. JioSaavn CDN (c.saavncdn.com)
         if (httpsUrl.contains("saavncdn.com")) {
             return httpsUrl
-                .replace(Regex("""[-_]50x50\."""), "-500x500.")
-                .replace(Regex("""[-_]150x150\."""), "-500x500.")
+                .replace(REGEX_SAAVN_50, "-500x500.")
+                .replace(REGEX_SAAVN_150, "-500x500.")
                 .replace("50x50", "500x500")
                 .replace("150x150", "500x500")
         }
@@ -40,8 +45,8 @@ object ArtworkUtils {
         // 3. YouTube Music (Google User Content / GGPHT) - Optimal 400x400 for razor-sharp Retina cards without 800x800 network bloat
         if (httpsUrl.contains("googleusercontent.com") || httpsUrl.contains("ggpht.com")) {
             return httpsUrl
-                .replace(Regex("""=w\d+-h\d+.*"""), "=w400-h400-l90-rj")
-                .replace(Regex("""=s\d+.*"""), "=s400")
+                .replace(REGEX_YT_DIMENSIONS, "=w400-h400-l90-rj")
+                .replace(REGEX_YT_SIZE, "=s400")
         }
 
         // 4. YouTube Video Thumbnails (i.ytimg.com)

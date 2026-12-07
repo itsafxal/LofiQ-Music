@@ -2,8 +2,15 @@ package com.lofiq.di
 
 import android.content.Context
 import androidx.room.Room
+import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
 import com.lofiq.core.database.LofiQDatabase
+import com.lofiq.core.database.LofiQDatabaseMigrations
 import com.lofiq.core.database.dao.*
+import com.lofiq.core.database.safety.DatabaseHealthTracker
+import com.lofiq.core.database.safety.DatabaseRecoveryManager
+import com.lofiq.core.database.safety.DatabaseTransactionRunner
+import com.lofiq.core.database.safety.RoomDatabaseTransactionRunner
+import com.lofiq.core.database.safety.SafeSQLiteOpenHelperFactory
 import dagger.Module
 import dagger.Provides
 import dagger.hilt.InstallIn
@@ -18,16 +25,34 @@ object DatabaseModule {
     @Provides
     @Singleton
     fun provideLofiQDatabase(
-        @ApplicationContext context: Context
+        @ApplicationContext context: Context,
+        recoveryManager: DatabaseRecoveryManager,
+        healthTracker: DatabaseHealthTracker
     ): LofiQDatabase {
         return Room.databaseBuilder(
             context,
             LofiQDatabase::class.java,
             LofiQDatabase.DATABASE_NAME
         )
-        .fallbackToDestructiveMigration()
-        .build()
+            .openHelperFactory(
+                SafeSQLiteOpenHelperFactory(
+                    delegate = FrameworkSQLiteOpenHelperFactory(),
+                    recoveryManager = recoveryManager,
+                    healthTracker = healthTracker
+                )
+            )
+            // Never attach fallbackToDestructiveMigration() / fallbackToDestructiveMigrationOnDowngrade():
+            // existing user liked songs, playlists, history, and download records must always be preserved
+            // across schema upgrades via explicit tested migrations.
+            .addMigrations(*LofiQDatabaseMigrations.ALL)
+            .build()
     }
+
+    @Provides
+    @Singleton
+    fun provideDatabaseTransactionRunner(
+        database: LofiQDatabase
+    ): DatabaseTransactionRunner = RoomDatabaseTransactionRunner(database)
 
     @Provides
     fun provideSongDao(database: LofiQDatabase): SongDao = database.songDao()

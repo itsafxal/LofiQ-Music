@@ -20,6 +20,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.lofiq.ui.components.glass.ApplyDialogWindowBackdropBlur
 import com.lofiq.ui.theme.*
 
 @Composable
@@ -33,6 +34,7 @@ fun PlaylistImportSuccessDialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
+        ApplyDialogWindowBackdropBlur()
         Card(
             modifier = Modifier
                 .fillMaxWidth(0.90f)

@@ -48,6 +48,7 @@ fun AccountDialog(
     var showSignOutConfirm by remember { mutableStateOf(false) }
 
     Dialog(onDismissRequest = onDismiss) {
+        ApplyDialogWindowBackdropBlur()
         GlassSurface(
             shape = RoundedCornerShape(28.dp),
             preset = GlassPreset.MODAL,

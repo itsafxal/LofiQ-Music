@@ -65,6 +65,7 @@ fun AppearanceThemeDialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
+        ApplyDialogWindowBackdropBlur()
         GlassSurface(
             modifier = Modifier
                 .fillMaxWidth(0.92f)
@@ -347,14 +348,14 @@ fun AppearanceThemeDialog(
 
                 Spacer(modifier = Modifier.height(14.dp))
 
-                // Option 1: Full Screen Artwork (Default: ON)
+                // Option 1: Full Screen Artwork (Default: OFF)
                 ThemeToggleRow(
                     icon = Icons.Rounded.FitScreen,
                     title = "Full Screen Artwork",
                     subtitle = if (fullScreenArtworkEnabled) {
-                        "Enabled • Edge-to-edge player poster (Default)"
+                        "Enabled • Edge-to-edge player poster"
                     } else {
-                        "Disabled • Floating card on blurred atmosphere"
+                        "Disabled • Floating card on blurred atmosphere (Default)"
                     },
                     checked = fullScreenArtworkEnabled,
                     onCheckedChange = onToggleFullScreenArtwork,

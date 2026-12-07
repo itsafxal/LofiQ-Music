@@ -62,27 +62,33 @@ fun Window.enforceHighRefreshRate(context: Context, composeView: View? = null): 
         val peakMode = display.findPeakDisplayMode()
         val targetRefreshRate = peakMode?.refreshRate ?: display?.refreshRate ?: 60f
 
-        attributes = attributes.apply {
-            if (peakMode != null) {
-                preferredDisplayModeId = peakMode.modeId
+        val curAttrs = attributes
+        val modeDiffers = peakMode != null && curAttrs.preferredDisplayModeId != peakMode.modeId
+        val rateDiffers = abs(curAttrs.preferredRefreshRate - targetRefreshRate) > 0.5f
+
+        if (modeDiffers || rateDiffers) {
+            attributes = curAttrs.apply {
+                if (peakMode != null) {
+                    preferredDisplayModeId = peakMode.modeId
+                }
+                preferredRefreshRate = targetRefreshRate
             }
-            preferredRefreshRate = targetRefreshRate
-        }
 
-        val viewToHint = composeView ?: decorView
+            val viewToHint = composeView ?: decorView
 
-        // Android 15 (API 35): Disable power-savings balanced throttle and request high frame rate
-        if (Build.VERSION.SDK_INT >= 35) {
-            runCatching {
-                setFrameRatePowerSavingsBalanced(false)
-                viewToHint.requestedFrameRate = targetRefreshRate
+            // Android 15 (API 35): Disable power-savings balanced throttle and request high frame rate
+            if (Build.VERSION.SDK_INT >= 35) {
+                runCatching {
+                    setFrameRatePowerSavingsBalanced(false)
+                    viewToHint.requestedFrameRate = targetRefreshRate
+                }
             }
-        }
 
-        LofiQLogger.i(
-            LofiQLogger.Category.APP,
-            "Enforced display mode: ${targetRefreshRate.roundToInt()}Hz (modeId: ${peakMode?.modeId})"
-        )
+            LofiQLogger.i(
+                LofiQLogger.Category.APP,
+                "Enforced display mode: ${targetRefreshRate.roundToInt()}Hz (modeId: ${peakMode?.modeId})"
+            )
+        }
         targetRefreshRate
     } catch (e: Exception) {
         LofiQLogger.w(LofiQLogger.Category.APP, "Failed to enforce high refresh rate: ${e.message}")

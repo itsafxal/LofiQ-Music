@@ -17,8 +17,8 @@ describe('LofiQ Dual Hosting Deployment & Synchronization Architecture', () => {
   });
 
   test('Authoritative release manifest web/version.json contains required release metadata', () => {
-    expect(manifest.versionCode).toBe(74);
-    expect(manifest.versionName).toBe('1.2.1');
+    expect(manifest.versionCode).toBe(75);
+    expect(manifest.versionName).toBe('2.0.0');
     expect(manifest.checksum).toMatch(/^[a-fA-F0-9]{64}$/);
     expect(manifest.apkUrl).toBe('/downloads/LofiQ.apk');
     expect(Array.isArray(manifest.releaseNotes)).toBe(true);
@@ -28,7 +28,7 @@ describe('LofiQ Dual Hosting Deployment & Synchronization Architecture', () => {
   test('Local production APK exists and matches manifest SHA-256 checksum exactly', () => {
     expect(fs.existsSync(apkPath)).toBe(true);
     const apkBuffer = fs.readFileSync(apkPath);
-    expect(apkBuffer.length).toBeGreaterThan(15 * 1024 * 1024); // > 15MB
+    expect(apkBuffer.length).toBeGreaterThan(5 * 1024 * 1024); // > 5MB R8-minified APK
 
     const computedSha = crypto.createHash('sha256').update(apkBuffer).digest('hex').toLowerCase();
     expect(computedSha).toBe(manifest.checksum.toLowerCase());

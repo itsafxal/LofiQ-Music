@@ -33,7 +33,8 @@ data class JioSaavnSong(
         artworkUrl = artworkUrl,
         highResArtworkUrl = highResArtworkUrl,
         providerId = "jiosaavn",
-        quality = quality
+        quality = quality,
+        language = language
     )
 }
 

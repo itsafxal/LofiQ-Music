@@ -9,9 +9,11 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -31,6 +33,10 @@ import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -52,14 +58,18 @@ import com.lofiq.ui.components.SongRow
 import com.lofiq.ui.components.glass.*
 import com.lofiq.ui.haptics.Haptic
 import com.lofiq.ui.haptics.rememberHaptics
+import com.lofiq.ui.navigation.LocalAdaptiveNavController
+import com.lofiq.ui.navigation.LockCompactNavigationWhileActive
 import com.lofiq.ui.theme.*
 import com.lofiq.feature.spotify.SpotifyImportDialog
 import com.lofiq.feature.spotify.SpotifyLoginDialog
+import kotlinx.coroutines.flow.distinctUntilChanged
 
 @Composable
 fun LibraryScreen(
     onNavigateToLocalMusic: () -> Unit = {},
     onNavigateToSettings: () -> Unit = {},
+    openDownloadsSignal: Int = 0,
     viewModel: LibraryViewModel = hiltViewModel(),
     modifier: Modifier = Modifier
 ) {
@@ -79,8 +89,42 @@ fun LibraryScreen(
     var showSpotifyImportDialog by remember { mutableStateOf(false) }
     var newPlaylistName by remember { mutableStateOf("") }
 
+    val adaptiveNav = LocalAdaptiveNavController.current
+    val homeListState = rememberLazyListState()
+    val hasSecondaryLibraryView = uiState.currentView != LibraryView.HOME || uiState.selectedPlaylist != null
+    LockCompactNavigationWhileActive(key = "library_detail", active = hasSecondaryLibraryView)
+
+    var lastReturnSignal by remember { mutableIntStateOf(adaptiveNav?.homeReturnSignal ?: 0) }
+    val currentReturnSignal = adaptiveNav?.homeReturnSignal ?: 0
+    var lastDownloadsSignal by remember { mutableIntStateOf(openDownloadsSignal) }
+    LaunchedEffect(openDownloadsSignal) {
+        if (openDownloadsSignal > lastDownloadsSignal) {
+            lastDownloadsSignal = openDownloadsSignal
+            viewModel.navigateToView(LibraryView.DOWNLOADS)
+        }
+    }
+    LaunchedEffect(currentReturnSignal) {
+        if (currentReturnSignal > lastReturnSignal) {
+            lastReturnSignal = currentReturnSignal
+            if (uiState.currentView != LibraryView.HOME || uiState.selectedPlaylist != null) {
+                viewModel.navigateBackToHome()
+            }
+        }
+    }
+
+    var lastLibraryReturnSignal by remember { mutableIntStateOf(adaptiveNav?.libraryReturnSignal ?: 0) }
+    val currentLibraryReturnSignal = adaptiveNav?.libraryReturnSignal ?: 0
+    LaunchedEffect(currentLibraryReturnSignal) {
+        if (currentLibraryReturnSignal > lastLibraryReturnSignal) {
+            lastLibraryReturnSignal = currentLibraryReturnSignal
+            if (uiState.currentView != LibraryView.HOME || uiState.selectedPlaylist != null) {
+                viewModel.navigateBackToHome()
+            }
+        }
+    }
+
     // System Back Press handling
-    BackHandler(enabled = uiState.currentView != LibraryView.HOME || uiState.selectedPlaylist != null) {
+    BackHandler(enabled = hasSecondaryLibraryView) {
         if (uiState.selectedPlaylist != null) {
             viewModel.closePlaylist()
         } else {
@@ -120,7 +164,8 @@ fun LibraryScreen(
                         haptics.play(Haptic.Tap)
                         viewModel.playSong(song, queue)
                     },
-                    hasActiveSong = currentSong != null
+                    hasActiveSong = currentSong != null,
+                    listState = homeListState
                 )
             }
 
@@ -142,7 +187,7 @@ fun LibraryScreen(
                     },
                     onPlaySong = { song, queue ->
                         haptics.play(Haptic.Tap)
-                        viewModel.playSong(song, queue)
+                        viewModel.playSong(song, queue, com.lofiq.core.model.QueueSourceType.LIKED_SONGS)
                     },
                     onToggleFavorite = { song ->
                         haptics.play(Haptic.Tap)
@@ -157,6 +202,8 @@ fun LibraryScreen(
                 }
                 DownloadsScreen(
                     uiState = uiState,
+                    downloadStatesFlow = viewModel.downloadStates,
+                    resolveSong = { songId -> viewModel.getDownloadSongSnapshot(songId) },
                     isPlaying = isPlaying,
                     currentSongId = currentSong?.id,
                     onBack = {
@@ -165,7 +212,7 @@ fun LibraryScreen(
                     },
                     onPlaySong = { song, queue ->
                         haptics.play(Haptic.Tap)
-                        viewModel.playSong(song, queue)
+                        viewModel.playSong(song, queue, com.lofiq.core.model.QueueSourceType.DOWNLOADS)
                     },
                     onToggleFavorite = { song ->
                         haptics.play(Haptic.Tap)
@@ -174,6 +221,22 @@ fun LibraryScreen(
                     onDeleteDownload = { song ->
                         haptics.play(Haptic.Tap)
                         viewModel.deleteDownload(song)
+                    },
+                    onPauseDownload = { songId ->
+                        haptics.play(Haptic.Tap)
+                        viewModel.pauseDownload(songId)
+                    },
+                    onResumeDownload = { songId ->
+                        haptics.play(Haptic.Tap)
+                        viewModel.resumeDownload(songId)
+                    },
+                    onRetryDownload = { songId ->
+                        haptics.play(Haptic.Tap)
+                        viewModel.retryDownload(songId)
+                    },
+                    onCancelDownload = { songId ->
+                        haptics.play(Haptic.Tap)
+                        viewModel.cancelDownload(songId)
                     }
                 )
             }
@@ -289,14 +352,41 @@ fun LibraryScreen(
                 onDismiss = { showSpotifyOptionsDialog = false },
                 onOpenLogin = {
                     showSpotifyOptionsDialog = false
-                    showSpotifyLoginDialog = true
+                    if (!viewModel.playbackEngine.isOnlineNow()) {
+                        viewModel.playbackEngine.showOfflineFeaturePrompt(
+                            title = "You're offline",
+                            message = "Connect to Wi-Fi or mobile data to sign in to Spotify."
+                        ) {
+                            showSpotifyLoginDialog = true
+                        }
+                    } else {
+                        showSpotifyLoginDialog = true
+                    }
                 },
                 onOpenImport = {
                     showSpotifyOptionsDialog = false
-                    showSpotifyImportDialog = true
+                    if (!viewModel.playbackEngine.isOnlineNow()) {
+                        viewModel.playbackEngine.showOfflineFeaturePrompt(
+                            title = "You're offline",
+                            message = "Connect to Wi-Fi or mobile data to import a Spotify playlist."
+                        ) {
+                            showSpotifyImportDialog = true
+                        }
+                    } else {
+                        showSpotifyImportDialog = true
+                    }
                 },
                 onSyncData = {
-                    viewModel.syncSpotifyData()
+                    if (!viewModel.playbackEngine.isOnlineNow()) {
+                        viewModel.playbackEngine.showOfflineFeaturePrompt(
+                            title = "You're offline",
+                            message = "Connect to Wi-Fi or mobile data to sync your Spotify library."
+                        ) {
+                            viewModel.syncSpotifyData()
+                        }
+                    } else {
+                        viewModel.syncSpotifyData()
+                    }
                 },
                 onSignOut = {
                     viewModel.signOutSpotify()
@@ -342,9 +432,24 @@ private fun LibraryHomeScreen(
     onNavigateToPlaylists: () -> Unit,
     onNavigateToLocalMusic: () -> Unit,
     onPlaySong: (Song, List<Song>) -> Unit,
-    hasActiveSong: Boolean = false
+    hasActiveSong: Boolean = false,
+    listState: LazyListState = rememberLazyListState()
 ) {
+    val adaptiveNav = LocalAdaptiveNavController.current
+    LaunchedEffect(listState, adaptiveNav) {
+        snapshotFlow {
+            listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset <= 12
+        }
+            .distinctUntilChanged()
+            .collect { atTop ->
+                if (atTop) {
+                    adaptiveNav?.onReachedPrimaryTop()
+                }
+            }
+    }
+
     LazyColumn(
+        state = listState,
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(top = 0.dp, bottom = if (hasActiveSong) 220.dp else 155.dp)
     ) {
@@ -620,7 +725,12 @@ private fun ProviderFilterRow(
 
             Surface(
                 modifier = Modifier
+                    .defaultMinSize(minHeight = 44.dp)
                     .clip(RoundedCornerShape(20.dp))
+                    .semantics(mergeDescendants = true) {
+                        role = Role.Tab
+                        this.selected = isSelected
+                    }
                     .clickable {
                         haptics.play(Haptic.Tap)
                         onSelectFilter(filter)
@@ -751,13 +861,20 @@ private fun LikedSongsScreen(
 @Composable
 private fun DownloadsScreen(
     uiState: LibraryUiState,
+    downloadStatesFlow: kotlinx.coroutines.flow.StateFlow<Map<String, com.lofiq.data.download.TrackDownloadInfo>>,
+    resolveSong: (String) -> Song? = { null },
     isPlaying: Boolean,
     currentSongId: String?,
     onBack: () -> Unit,
     onPlaySong: (Song, List<Song>) -> Unit,
     onToggleFavorite: (Song) -> Unit,
-    onDeleteDownload: (Song) -> Unit
+    onDeleteDownload: (Song) -> Unit,
+    onPauseDownload: (String) -> Unit = {},
+    onResumeDownload: (String) -> Unit = {},
+    onRetryDownload: (String) -> Unit = {},
+    onCancelDownload: (String) -> Unit = {}
 ) {
+    val downloadStates by downloadStatesFlow.collectAsStateWithLifecycle()
     var songToDelete by remember { mutableStateOf<Song?>(null) }
 
     if (songToDelete != null) {
@@ -765,6 +882,7 @@ private fun DownloadsScreen(
         AlertDialog(
             onDismissRequest = { songToDelete = null },
             title = {
+                ApplyDialogWindowBackdropBlur()
                 Text(
                     text = "Delete Download?",
                     style = MaterialTheme.typography.titleMedium.copy(
@@ -797,106 +915,258 @@ private fun DownloadsScreen(
             containerColor = Color(0xFF1E1E24)
         )
     }
-    val hasActiveSong = currentSongId != null
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(top = 0.dp, bottom = if (hasActiveSong) 220.dp else 155.dp)
-    ) {
-        item {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .statusBarsPadding()
-                    .padding(horizontal = 16.dp, vertical = 6.dp)
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(12.dp))
-                        .clickable { onBack() }
-                        .padding(horizontal = 6.dp, vertical = 8.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                        contentDescription = "Back to Library",
-                        tint = AccentWhite,
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = "Library",
-                        style = MaterialTheme.typography.bodyMedium.copy(
-                            color = TextSecondary,
-                            fontWeight = FontWeight.Medium,
-                            fontSize = 14.sp
-                        )
-                    )
-                }
-
-                Spacer(modifier = Modifier.height(10.dp))
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column {
-                        Text(
-                            text = "Downloads",
-                            style = MaterialTheme.typography.headlineMedium.copy(
-                                fontWeight = FontWeight.ExtraBold,
-                                color = AccentWhite,
-                                fontSize = 26.sp,
-                                letterSpacing = (-0.5).sp
-                            )
-                        )
-                        Text(
-                            text = "${uiState.downloads.size} songs • Saved to Music/LofiQ",
-                            style = MaterialTheme.typography.bodySmall.copy(
-                                color = TextSecondary,
-                                fontSize = 13.sp
-                            )
-                        )
-                    }
-
-                    if (uiState.downloads.isNotEmpty()) {
-                        IconButton(
-                            onClick = { onPlaySong(uiState.downloads.first(), uiState.downloads) },
-                            modifier = Modifier
-                                .size(44.dp)
-                                .clip(CircleShape)
-                                .background(AccentWhite)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.PlayArrow,
-                                contentDescription = "Play All Downloads",
-                                tint = BackgroundBlack,
-                                modifier = Modifier.size(26.dp)
-                            )
-                        }
-                    }
-                }
-            }
-        }
-
-        if (uiState.downloads.isEmpty()) {
-            item {
-                EmptyLibraryState(message = "No downloaded songs yet.\nTap download on any song in the player to listen offline without internet.")
-            }
-        } else {
-            items(uiState.downloads.distinctBy { it.id }, key = { it.id }) { song ->
-                val isCurrent = currentSongId == song.id
-                SongRow(
-                    song = song,
-                    isPlaying = isPlaying,
-                    isCurrent = isCurrent,
-                    onClick = { onPlaySong(song, uiState.downloads) },
-                    onFavoriteClick = { onToggleFavorite(song) },
-                    onMoreClick = { songToDelete = song }
-                )
+    val downloadedTracks = remember(uiState.downloads) {
+        uiState.downloads.distinctBy { it.id }
+    }
+    val transferItems = remember(downloadStates) {
+        downloadStates.values.filter {
+            it.state != com.lofiq.data.download.DownloadState.COMPLETED &&
+                it.state != com.lofiq.data.download.DownloadState.IDLE &&
+                it.state != com.lofiq.data.download.DownloadState.CANCELLED
+        }.sortedBy { info ->
+            when (info.state) {
+                com.lofiq.data.download.DownloadState.DOWNLOADING -> 0
+                com.lofiq.data.download.DownloadState.VERIFYING -> 1
+                com.lofiq.data.download.DownloadState.RESOLVING -> 2
+                com.lofiq.data.download.DownloadState.QUEUED -> 3
+                com.lofiq.data.download.DownloadState.PAUSED -> 4
+                com.lofiq.data.download.DownloadState.WAITING_FOR_WIFI -> 5
+                com.lofiq.data.download.DownloadState.WAITING_FOR_NETWORK -> 6
+                com.lofiq.data.download.DownloadState.FAILED -> 7
+                else -> 8
             }
         }
     }
+
+    CollectionDetailScreen(
+        title = "Downloads",
+        subtitle = if (transferItems.isNotEmpty()) {
+            "${downloadedTracks.size} offline • ${transferItems.size} queued/active"
+        } else {
+            "Saved to Music/LofiQ"
+        },
+        typeLabel = "OFFLINE",
+        tracks = downloadedTracks,
+        isPlaying = isPlaying,
+        currentSongId = currentSongId,
+        onBack = onBack,
+        onPlaySong = onPlaySong,
+        onPlayAll = {
+            if (downloadedTracks.isNotEmpty()) {
+                onPlaySong(downloadedTracks.first(), downloadedTracks)
+            }
+        },
+        onShuffle = {
+            if (downloadedTracks.isNotEmpty()) {
+                val shuffled = downloadedTracks.shuffled()
+                onPlaySong(shuffled.first(), shuffled)
+            }
+        },
+        onToggleFavorite = onToggleFavorite,
+        onSongMoreClick = { song ->
+            songToDelete = song
+        },
+        headerBottomContent = if (transferItems.isNotEmpty()) {
+            {
+                ActiveDownloadsQueueSection(
+                    items = transferItems,
+                    resolveSong = resolveSong,
+                    onPause = onPauseDownload,
+                    onResume = onResumeDownload,
+                    onRetry = onRetryDownload,
+                    onCancel = onCancelDownload
+                )
+            }
+        } else null,
+        heroPlaceholderIcon = Icons.Rounded.DownloadDone,
+        emptyStateMessage = if (transferItems.isEmpty()) {
+            "No downloaded songs yet.\nTap download on any song in the player to listen offline without internet."
+        } else {
+            "Downloads in progress above.\nVerified tracks will appear here when ready."
+        }
+    )
+}
+
+@Composable
+private fun ActiveDownloadsQueueSection(
+    items: List<com.lofiq.data.download.TrackDownloadInfo>,
+    resolveSong: (String) -> Song?,
+    onPause: (String) -> Unit,
+    onResume: (String) -> Unit,
+    onRetry: (String) -> Unit,
+    onCancel: (String) -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Text(
+            text = "Active & Queued Downloads (${items.size})",
+            style = MaterialTheme.typography.titleSmall.copy(
+                color = AccentWhite,
+                fontWeight = FontWeight.Bold
+            )
+        )
+        items.forEach { info ->
+            val song = resolveSong(info.songId)
+            val title = song?.title?.ifBlank { info.songId } ?: info.songId
+            val artist = song?.artist.orEmpty()
+            val statusLine = buildDownloadTransferStatusLine(info)
+            GlassCard(
+                preset = GlassPreset.ELEVATED,
+                padding = PaddingValues(horizontal = 14.dp, vertical = 12.dp)
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = title,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                style = MaterialTheme.typography.bodyMedium.copy(
+                                    color = AccentWhite,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            )
+                            Text(
+                                text = if (artist.isNotBlank()) "$artist • $statusLine" else statusLine,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    color = if (info.state == com.lofiq.data.download.DownloadState.FAILED) {
+                                        Color(0xFFFCA5A5)
+                                    } else {
+                                        TextSecondary
+                                    }
+                                )
+                            )
+                        }
+                        when (info.state) {
+                            com.lofiq.data.download.DownloadState.DOWNLOADING,
+                            com.lofiq.data.download.DownloadState.RESOLVING,
+                            com.lofiq.data.download.DownloadState.QUEUED -> {
+                                IconButton(
+                                    onClick = { onPause(info.songId) },
+                                    modifier = Modifier.size(48.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Pause,
+                                        contentDescription = "Pause download",
+                                        tint = AccentWhite
+                                    )
+                                }
+                            }
+                            com.lofiq.data.download.DownloadState.PAUSED,
+                            com.lofiq.data.download.DownloadState.WAITING_FOR_NETWORK,
+                            com.lofiq.data.download.DownloadState.WAITING_FOR_WIFI -> {
+                                IconButton(
+                                    onClick = { onResume(info.songId) },
+                                    modifier = Modifier.size(48.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.PlayArrow,
+                                        contentDescription = "Resume download",
+                                        tint = BrandTeal
+                                    )
+                                }
+                            }
+                            com.lofiq.data.download.DownloadState.FAILED -> {
+                                IconButton(
+                                    onClick = { onRetry(info.songId) },
+                                    modifier = Modifier.size(48.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Refresh,
+                                        contentDescription = "Retry download",
+                                        tint = BrandTangerine
+                                    )
+                                }
+                            }
+                            else -> Unit
+                        }
+                        IconButton(
+                            onClick = { onCancel(info.songId) },
+                            modifier = Modifier.size(48.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "Cancel download",
+                                tint = TextSecondary
+                            )
+                        }
+                    }
+
+                    if (info.isIndeterminate || info.state == com.lofiq.data.download.DownloadState.RESOLVING || info.state == com.lofiq.data.download.DownloadState.VERIFYING) {
+                        LinearProgressIndicator(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(4.dp)
+                                .clip(RoundedCornerShape(2.dp)),
+                            color = BrandTeal,
+                            trackColor = Color.White.copy(alpha = 0.14f)
+                        )
+                    } else if (info.state != com.lofiq.data.download.DownloadState.FAILED) {
+                        LinearProgressIndicator(
+                            progress = { info.progress.coerceIn(0f, 1f) },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(4.dp)
+                                .clip(RoundedCornerShape(2.dp)),
+                            color = if (info.state == com.lofiq.data.download.DownloadState.PAUSED ||
+                                info.state == com.lofiq.data.download.DownloadState.WAITING_FOR_NETWORK ||
+                                info.state == com.lofiq.data.download.DownloadState.WAITING_FOR_WIFI
+                            ) Color(0xFFFBBF24) else BrandTeal,
+                            trackColor = Color.White.copy(alpha = 0.14f)
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun buildDownloadTransferStatusLine(info: com.lofiq.data.download.TrackDownloadInfo): String {
+    val pct = (info.progress * 100).toInt().coerceIn(0, 100)
+    val bytesText = if (info.totalBytes > 0L) {
+        "${formatDownloadBytes(info.bytesDownloaded)} / ${formatDownloadBytes(info.totalBytes)}"
+    } else if (info.bytesDownloaded > 0L) {
+        formatDownloadBytes(info.bytesDownloaded)
+    } else ""
+    val speedText = if (info.speedBytesPerSec > 0L) "${formatDownloadBytes(info.speedBytesPerSec)}/s" else ""
+    val etaText = if (info.etaSeconds > 0L) "${info.etaSeconds}s left" else ""
+
+    return when (info.state) {
+        com.lofiq.data.download.DownloadState.QUEUED -> "Queued"
+        com.lofiq.data.download.DownloadState.RESOLVING -> "Preparing stream..."
+        com.lofiq.data.download.DownloadState.VERIFYING -> "Verifying integrity..."
+        com.lofiq.data.download.DownloadState.PAUSED -> listOfNotNull(
+            "Paused",
+            if (bytesText.isNotBlank()) bytesText else null
+        ).joinToString(" • ")
+        com.lofiq.data.download.DownloadState.WAITING_FOR_WIFI -> "Waiting for Wi-Fi"
+        com.lofiq.data.download.DownloadState.WAITING_FOR_NETWORK -> "Waiting for internet"
+        com.lofiq.data.download.DownloadState.FAILED -> info.errorMessage ?: "Download failed"
+        com.lofiq.data.download.DownloadState.DOWNLOADING -> listOfNotNull(
+            if (info.isIndeterminate) "Downloading" else "$pct%",
+            bytesText.ifBlank { null },
+            speedText.ifBlank { null },
+            etaText.ifBlank { null }
+        ).joinToString(" • ")
+        else -> ""
+    }
+}
+
+private fun formatDownloadBytes(bytes: Long): String {
+    if (bytes < 1024L) return "$bytes B"
+    val kb = bytes / 1024.0
+    if (kb < 1024.0) return String.format(java.util.Locale.US, "%.0f KB", kb)
+    val mb = kb / 1024.0
+    return String.format(java.util.Locale.US, "%.1f MB", mb)
 }
 
 /**
@@ -940,7 +1210,8 @@ private fun PlaylistsScreen(
                     onPlaySong(shuffled.first(), shuffled)
                 }
             },
-            onToggleFavorite = onToggleFavorite
+            onToggleFavorite = onToggleFavorite,
+            emptyStateMessage = "This playlist has no songs yet."
         )
     } else {
         val isSpotifyActive = spotifyAccount.isLoggedIn || uiState.playlists.any { it.id.startsWith("spotify_pl_") || it.description.contains("Spotify", ignoreCase = true) }
@@ -1257,6 +1528,7 @@ private fun SpotifyOptionsDialog(
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
+            ApplyDialogWindowBackdropBlur()
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp)

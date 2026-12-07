@@ -33,6 +33,7 @@ import com.lofiq.data.spotify.SpotifyImportHelper
 import com.lofiq.data.spotify.SpotifyImportStatus
 import com.lofiq.ui.haptics.Haptic
 import com.lofiq.ui.haptics.rememberHaptics
+import com.lofiq.ui.components.glass.ApplyDialogWindowBackdropBlur
 import com.lofiq.ui.theme.*
 import kotlinx.coroutines.launch
 
@@ -87,6 +88,7 @@ fun SpotifyImportDialog(
         },
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
+        ApplyDialogWindowBackdropBlur()
         Card(
             modifier = Modifier
                 .fillMaxWidth(0.92f)

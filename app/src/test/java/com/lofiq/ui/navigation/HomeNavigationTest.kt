@@ -150,10 +150,10 @@ class HomeNavigationTest {
 
     @Test
     fun `case 6 - navigating deeply nested screen to Home resets destination to root Home`() {
-        // Deep navigation: home -> library -> local_music -> appearance_theme -> seekbar_style
+        // Deep navigation: home -> library -> local_music -> app_icon_theme -> seekbar_style
         navController.navigate("library")
         navController.navigate("local_music")
-        navController.navigate("appearance_theme")
+        navController.navigate("app_icon_theme")
         navController.navigate("seekbar_style")
         assertEquals("seekbar_style", navController.currentDestination)
 

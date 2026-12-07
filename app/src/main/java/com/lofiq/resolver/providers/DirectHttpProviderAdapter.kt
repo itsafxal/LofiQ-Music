@@ -149,7 +149,9 @@ class DirectHttpProviderAdapter @Inject constructor(
                     requestedTitle = request.songTitle,
                     requestedArtist = request.artistName,
                     requestedDurationSec = request.durationSeconds,
-                    candidate = candidate
+                    candidate = candidate,
+                    requestedLanguage = request.language,
+                    requestedAlbum = request.albumName
                 )
 
                 val decision = if (eval.isAccepted) "ACCEPTED" else "REJECTED"
@@ -203,7 +205,9 @@ class DirectHttpProviderAdapter @Inject constructor(
                 sampleRate = 44100,
                 channels = 2,
                 expiryEpochMs = 0L,
-                isCacheable = true
+                isCacheable = true,
+                resolvedTitle = chosen.title,
+                resolvedArtist = chosen.artist
             )
         } catch (e: Exception) {
             LofiQLogger.w(LofiQLogger.Category.RESOLVER, "DirectHttpProvider failed for ${request.songId}: ${e.message}")

@@ -282,7 +282,21 @@ class LofiQMediaSessionService : MediaSessionService() {
             "ON_UPDATE_NOTIFICATION",
             "mustStayInForeground=$mustStayInForeground (req=$startInForegroundRequired, enginePlaying=$isEnginePlaying, playerPlaying=$isPlayerPlaying, activeSession=$hasActiveSession)"
         )
-        super.onUpdateNotification(session, mustStayInForeground)
+        try {
+            super.onUpdateNotification(session, mustStayInForeground)
+        } catch (e: Exception) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                e is android.app.ForegroundServiceStartNotAllowedException
+            ) {
+                diagnosticLogger.logNotificationUpdate(
+                    "NOTIFICATION_FGS_DENIED",
+                    "Fallback to non-foreground notification update: ${e.message}"
+                )
+                runCatching { super.onUpdateNotification(session, false) }
+            } else {
+                throw e
+            }
+        }
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {

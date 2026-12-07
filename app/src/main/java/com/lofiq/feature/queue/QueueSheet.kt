@@ -1,7 +1,6 @@
 package com.lofiq.feature.queue
 
 import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
@@ -28,7 +27,9 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
+import com.lofiq.feature.player.createImmersiveScrollConnection
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
@@ -37,19 +38,52 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.lofiq.core.common.NetworkConnectivityStatus
 import com.lofiq.core.model.QueueItem
+import com.lofiq.core.model.QueueSourceType
 import com.lofiq.core.model.Song
+import com.lofiq.feature.home.discovery.ArtistIdentityNormalizer
 import com.lofiq.playback.engine.PlaybackEngine
 import com.lofiq.ui.components.ArtworkImage
 import com.lofiq.ui.components.WaveformIndicator
+import com.lofiq.ui.components.glass.GlassSwitch
 import com.lofiq.ui.haptics.Haptic
 import com.lofiq.ui.haptics.rememberHaptics
 import com.lofiq.ui.theme.*
 import com.lofiq.ui.theme.isLiquidGlassActive
 import com.lofiq.ui.theme.LocalPerformanceModeEnabled
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
+
+private val QueueRowCardShape = RoundedCornerShape(12.dp)
+private val QueueRowThumbShape = RoundedCornerShape(8.dp)
+
+@Immutable
+private data class QueueSheetStateSnapshot(
+    val currentSong: Song?,
+    val queue: List<Song>,
+    val queueItems: List<QueueItem>,
+    val currentIndex: Int,
+    val isPlaying: Boolean,
+    val queueSourceType: QueueSourceType
+)
+
+internal fun computeQueueDragOffsetY(
+    isDragging: Boolean,
+    dragStartRelIndex: Int,
+    draggedCurrentIndex: Int,
+    measuredRowHeightPx: Float,
+    defaultRowHeightPx: Float,
+    accumulatedDragY: Float
+): Float {
+    if (!isDragging || dragStartRelIndex < 0) return 0f
+    val effectiveRowHeight = if (measuredRowHeightPx > 0f) measuredRowHeightPx else defaultRowHeightPx
+    if (effectiveRowHeight <= 0f) return 0f
+    return (dragStartRelIndex - draggedCurrentIndex) * effectiveRowHeight + accumulatedDragY
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -57,20 +91,134 @@ fun QueueSheet(
     playbackEngine: PlaybackEngine,
     onDismiss: () -> Unit
 ) {
-    val playerState by playbackEngine.playerState.collectAsStateWithLifecycle()
+    val isLiquidGlass = isLiquidGlassActive()
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = false)
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = if (isLiquidGlass) Color(0xFF101016).copy(alpha = 0.95f) else BackgroundBlack,
+        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+        dragHandle = {
+            Box(
+                modifier = Modifier
+                    .padding(vertical = 12.dp)
+                    .width(44.dp)
+                    .height(4.dp)
+                    .clip(RoundedCornerShape(2.dp))
+                    .background(
+                        if (isLiquidGlass) Brush.horizontalGradient(
+                            listOf(Color.White.copy(alpha = 0.15f), Color.White.copy(alpha = 0.55f), Color.White.copy(alpha = 0.15f))
+                        ) else Brush.horizontalGradient(listOf(Color.White.copy(alpha = 0.25f), Color.White.copy(alpha = 0.25f)))
+                    )
+            )
+        }
+    ) {
+        val connectivityState by playbackEngine.connectivityState.collectAsStateWithLifecycle()
+        val isWaitingForNetwork by playbackEngine.isWaitingForNetworkFlow.collectAsStateWithLifecycle()
+        val sheetOpenedAtMs = remember { System.currentTimeMillis() }
+        var showSheetNetPopup by remember { mutableStateOf(false) }
+        var shownOfflineOutage by remember { mutableStateOf(false) }
+
+        LaunchedEffect(connectivityState.status, connectivityState.transitionTimestampMs) {
+            when (connectivityState.status) {
+                NetworkConnectivityStatus.OFFLINE,
+                NetworkConnectivityStatus.LIMITED_UNVALIDATED -> {
+                    if (connectivityState.transitionTimestampMs > sheetOpenedAtMs && !shownOfflineOutage) {
+                        shownOfflineOutage = true
+                        showSheetNetPopup = true
+                        kotlinx.coroutines.delay(3_500L)
+                        showSheetNetPopup = false
+                    }
+                }
+                NetworkConnectivityStatus.ONLINE,
+                NetworkConnectivityStatus.RECONNECTED -> {
+                    shownOfflineOutage = false
+                    showSheetNetPopup = false
+                }
+                NetworkConnectivityStatus.SWITCHING -> Unit
+            }
+        }
+
+        Box(modifier = Modifier.fillMaxWidth()) {
+            QueueContent(
+                playbackEngine = playbackEngine,
+                onDismiss = onDismiss,
+                isImmersiveMode = false,
+                isContentExpanded = true
+            )
+            com.lofiq.ui.components.NetworkConnectivityBanner(
+                visible = showSheetNetPopup || connectivityState.status == NetworkConnectivityStatus.RECONNECTED,
+                status = connectivityState.status,
+                isWaitingForPlaybackRecovery = isWaitingForNetwork &&
+                    connectivityState.status != NetworkConnectivityStatus.RECONNECTED,
+                floatingLevelA = false,
+                compactMode = true,
+                onRetry = {},
+                onListenOffline = {},
+                onOpenInternetSettings = {},
+                onDismiss = {
+                    if (connectivityState.status == NetworkConnectivityStatus.RECONNECTED) {
+                        playbackEngine.acknowledgeReconnectedNotice()
+                    } else {
+                        showSheetNetPopup = false
+                    }
+                },
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(horizontal = 16.dp, vertical = 4.dp)
+            )
+        }
+    }
+}
+
+@Composable
+fun QueueContent(
+    playbackEngine: PlaybackEngine,
+    onDismiss: () -> Unit,
+    isImmersiveMode: Boolean = false,
+    isContentExpanded: Boolean = true,
+    onRequestExpand: () -> Unit = {},
+    onRequestCollapseCompact: () -> Unit = {},
+    modifier: Modifier = Modifier
+) {
+    // Isolate QueueContent from 5-second position ticks so scrolling/dragging never recomposes on position updates
+    val queueSnapshotFlow = remember(playbackEngine) {
+        playbackEngine.playerState
+            .map { st ->
+                QueueSheetStateSnapshot(
+                    currentSong = st.currentSong,
+                    queue = st.queue,
+                    queueItems = st.queueItems,
+                    currentIndex = st.currentQueueIndex,
+                    isPlaying = st.isPlaying,
+                    queueSourceType = st.queueSourceType
+                )
+            }
+            .distinctUntilChanged()
+    }
+    val playerState by queueSnapshotFlow.collectAsStateWithLifecycle(
+        initialValue = with(playbackEngine.playerState.value) {
+            QueueSheetStateSnapshot(
+                currentSong = currentSong,
+                queue = queue,
+                queueItems = queueItems,
+                currentIndex = currentQueueIndex,
+                isPlaying = isPlaying,
+                queueSourceType = queueSourceType
+            )
+        }
+    )
     val smartRecommendations by playbackEngine.smartRecommendations.collectAsStateWithLifecycle()
     val isSmartAutoplay by playbackEngine.isSmartAutoplay.collectAsStateWithLifecycle()
-    val currentVibe by playbackEngine.currentVibe.collectAsStateWithLifecycle()
 
     val currentSong = playerState.currentSong
     val queue = playerState.queue
     val queueItems = playerState.queueItems
-    val currentIndex = playerState.currentQueueIndex
+    val currentIndex = playerState.currentIndex
 
     val haptics = rememberHaptics()
     val lazyListState = rememberLazyListState()
     val coroutineScope = rememberCoroutineScope()
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = false)
     val isLiquidGlass = isLiquidGlassActive()
     val isPerfMode = LocalPerformanceModeEnabled.current
 
@@ -178,50 +326,93 @@ fun QueueSheet(
         localUpcomingItems = upcomingItems
     }
 
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        containerColor = if (isLiquidGlass) Color(0xFF101018).copy(alpha = 0.88f) else BackgroundBlack,
-        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
-        dragHandle = {
-            Box(
-                modifier = Modifier
-                    .padding(vertical = 12.dp)
-                    .width(44.dp)
-                    .height(4.dp)
-                    .clip(RoundedCornerShape(2.dp))
-                    .background(
-                        if (isLiquidGlass) Brush.horizontalGradient(
-                            listOf(Color.White.copy(alpha = 0.15f), Color.White.copy(alpha = 0.55f), Color.White.copy(alpha = 0.15f))
-                        ) else Brush.horizontalGradient(listOf(Color.White.copy(alpha = 0.25f), Color.White.copy(alpha = 0.25f)))
-                    )
-            )
+    val currentExpanded by rememberUpdatedState(isContentExpanded)
+    val expandThresholdPx = with(density) { 44.dp.toPx() }
+    val collapseThresholdPx = with(density) { 56.dp.toPx() }
+    val immersiveScrollConnection = remember(isImmersiveMode, lazyListState, expandThresholdPx, collapseThresholdPx) {
+        createImmersiveScrollConnection(
+            isImmersiveMode = isImmersiveMode,
+            isExpandedProvider = { currentExpanded },
+            isAtTopBoundaryProvider = {
+                lazyListState.firstVisibleItemIndex == 0 && lazyListState.firstVisibleItemScrollOffset <= 2
+            },
+            isInteractionBusyProvider = { draggedItemId != null },
+            expandThresholdPx = expandThresholdPx,
+            collapseThresholdPx = collapseThresholdPx,
+            onExpand = onRequestExpand,
+            onCollapseToCompact = onRequestCollapseCompact
+        )
+    }
+
+    val containerShape = remember { RoundedCornerShape(24.dp) }
+    val queueIds = remember(queue) { queue.map { it.id }.toSet() }
+    val queueCanonicalKeys = remember(queue) {
+        queue.map { ArtistIdentityNormalizer.canonicalTrackIdentity(it) }.toSet()
+    }
+    val visibleRecommendations = remember(smartRecommendations, queueIds, queueCanonicalKeys) {
+        smartRecommendations.filter { rec ->
+            rec.id !in queueIds &&
+                ArtistIdentityNormalizer.canonicalTrackIdentity(rec) !in queueCanonicalKeys
         }
+    }
+
+    Box(
+        modifier = modifier
+            .then(
+                if (isImmersiveMode) {
+                    Modifier
+                        .fillMaxSize()
+                        .clip(containerShape)
+                        .background(
+                            Brush.verticalGradient(
+                                colors = listOf(
+                                    Color.Black.copy(alpha = if (isLiquidGlass) 0.24f else 0.42f),
+                                    Color.Black.copy(alpha = if (isLiquidGlass) 0.34f else 0.54f)
+                                )
+                            )
+                        )
+                        .border(
+                            width = 0.75.dp,
+                            color = Color.White.copy(alpha = if (isLiquidGlass) 0.16f else 0.12f),
+                            shape = containerShape
+                        )
+                } else {
+                    Modifier.fillMaxWidth()
+                }
+            )
+            .nestedScroll(immersiveScrollConnection)
     ) {
         LazyColumn(
             state = lazyListState,
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(bottom = 32.dp),
-            contentPadding = PaddingValues(horizontal = 20.dp, vertical = 4.dp)
+                .then(if (isImmersiveMode) Modifier.fillMaxSize() else Modifier)
+                .then(if (!isImmersiveMode || isContentExpanded) Modifier.navigationBarsPadding() else Modifier)
+                .padding(bottom = 16.dp),
+            contentPadding = PaddingValues(
+                horizontal = if (isImmersiveMode) 16.dp else 20.dp,
+                vertical = if (isImmersiveMode) 12.dp else 4.dp
+            )
         ) {
-            // Top Sheet Title & Dismiss
+            // Top Sheet Title & Actions
             item {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(bottom = 14.dp),
+                        .padding(bottom = 12.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column {
+                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
                         Text(
                             text = "Smart Playing Queue",
                             style = MaterialTheme.typography.headlineSmall.copy(
                                 fontWeight = FontWeight.Bold,
                                 color = AccentWhite,
-                                fontSize = 22.sp
-                            )
+                                fontSize = if (isImmersiveMode) 19.sp else 22.sp
+                            ),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
@@ -239,10 +430,29 @@ fun QueueSheet(
                                 color = TextTertiary,
                                 fontSize = 10.sp
                             )
+                            val sourceLabel = when {
+                                playerState.queueSourceType == QueueSourceType.LOCAL_MUSIC -> "Local Music"
+                                playerState.queueSourceType == QueueSourceType.DOWNLOADS -> "Downloads"
+                                !isSmartAutoplay -> when (playerState.queueSourceType) {
+                                    QueueSourceType.ALBUM -> "Album • Autoplay Off"
+                                    QueueSourceType.PLAYLIST -> "Playlist • Autoplay Off"
+                                    QueueSourceType.LIKED_SONGS -> "Liked Songs • Autoplay Off"
+                                    else -> "Autoplay Off"
+                                }
+                                playerState.queueSourceType == QueueSourceType.ALBUM -> "Album + Smart Radio"
+                                playerState.queueSourceType == QueueSourceType.PLAYLIST -> "Playlist + Smart Radio"
+                                playerState.queueSourceType == QueueSourceType.ARTIST_RADIO -> "Artist Radio"
+                                playerState.queueSourceType == QueueSourceType.SONG_RADIO -> "Song Radio"
+                                playerState.queueSourceType == QueueSourceType.RECENTLY_PLAYED -> "Recently Played"
+                                playerState.queueSourceType == QueueSourceType.SEARCH_RESULT -> "Search Radio"
+                                playerState.queueSourceType == QueueSourceType.HOME_SHELF -> "Smart Discovery"
+                                playerState.queueSourceType == QueueSourceType.LIKED_SONGS -> "Liked Songs"
+                                else -> "Smart Autoplay"
+                            }
                             Text(
-                                text = "Infinite Radio",
+                                text = sourceLabel,
                                 style = MaterialTheme.typography.bodySmall.copy(
-                                    color = Color(0xFFC084FC),
+                                    color = if (isSmartAutoplay) Color(0xFFC084FC) else TextSecondary,
                                     fontWeight = FontWeight.SemiBold,
                                     fontSize = 11.sp
                                 )
@@ -250,18 +460,103 @@ fun QueueSheet(
                         }
                     }
 
-                    IconButton(
-                        onClick = onDismiss,
-                        modifier = Modifier
-                            .size(36.dp)
-                            .clip(CircleShape)
-                            .background(Color.White.copy(alpha = 0.12f))
+                    Row(
+                        modifier = Modifier.padding(start = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Close,
-                            contentDescription = "Close Queue",
-                            tint = AccentWhite,
-                            modifier = Modifier.size(18.dp)
+                        if (isImmersiveMode) {
+                            IconButton(
+                                onClick = {
+                                    haptics.play(Haptic.Tap)
+                                    if (isContentExpanded) onRequestCollapseCompact() else onRequestExpand()
+                                },
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .clip(CircleShape)
+                                    .background(Color.White.copy(alpha = 0.12f))
+                            ) {
+                                Icon(
+                                    imageVector = if (isContentExpanded) Icons.Rounded.CloseFullscreen else Icons.Rounded.OpenInFull,
+                                    contentDescription = if (isContentExpanded) "Show Player Controls" else "Expand Queue",
+                                    tint = AccentWhite,
+                                    modifier = Modifier.size(17.dp)
+                                )
+                            }
+                        }
+
+                        IconButton(
+                            onClick = onDismiss,
+                            modifier = Modifier
+                                .size(36.dp)
+                                .clip(CircleShape)
+                                .background(Color.White.copy(alpha = 0.12f))
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "Close Queue",
+                                tint = AccentWhite,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                }
+
+                // Smart Autoplay Liquid Glass Toggle Pill
+                val isOfflineCollection = playerState.queueSourceType == QueueSourceType.LOCAL_MUSIC ||
+                    playerState.queueSourceType == QueueSourceType.DOWNLOADS
+                if (!isOfflineCollection) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 14.dp)
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(
+                                Brush.horizontalGradient(
+                                    colors = listOf(
+                                        Color.White.copy(alpha = 0.09f),
+                                        Color.White.copy(alpha = 0.05f)
+                                    )
+                                )
+                            )
+                            .border(
+                                width = 1.dp,
+                                color = Color.White.copy(alpha = 0.14f),
+                                shape = RoundedCornerShape(16.dp)
+                            )
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                            Text(
+                                text = "Smart Autoplay",
+                                style = MaterialTheme.typography.bodyMedium.copy(
+                                    color = AccentWhite,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 13.5.sp
+                                )
+                            )
+                            Text(
+                                text = if (isSmartAutoplay) {
+                                    "Keep playing matching songs when queue ends"
+                                } else {
+                                    "Playback stops cleanly after queued tracks"
+                                },
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    color = TextSecondary,
+                                    fontSize = 11.5.sp
+                                ),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        GlassSwitch(
+                            checked = isSmartAutoplay,
+                            onCheckedChange = { checked ->
+                                haptics.play(if (checked) Haptic.ToggleOn else Haptic.ToggleOff)
+                                playbackEngine.setSmartAutoplay(checked)
+                            }
                         )
                     }
                 }
@@ -346,8 +641,6 @@ fun QueueSheet(
             }
 
             // 2. Up Next Header & Clear Action
-            val visibleRecommendations = smartRecommendations.filter { rec -> queue.none { it.id == rec.id } }
-
             item {
                 Row(
                     modifier = Modifier
@@ -385,6 +678,13 @@ fun QueueSheet(
 
             // 3. Upcoming Queue Items with Long-Press Drag & Drop Reorder
             if (localUpcomingItems.isEmpty()) {
+                val isOfflineCollection = playerState.queueSourceType == QueueSourceType.LOCAL_MUSIC ||
+                    playerState.queueSourceType == QueueSourceType.DOWNLOADS
+                val emptyUpcomingText = when {
+                    isOfflineCollection -> "End of offline queue"
+                    !isSmartAutoplay -> "Smart Autoplay is turned off"
+                    else -> "Smart autoplay is preparing matching tracks..."
+                }
                 item {
                     Box(
                         modifier = Modifier
@@ -393,7 +693,7 @@ fun QueueSheet(
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
-                            text = "Smart autoplay is preparing matching tracks...",
+                            text = emptyUpcomingText,
                             style = MaterialTheme.typography.bodyMedium.copy(
                                 color = TextSecondary,
                                 fontSize = 13.sp
@@ -408,20 +708,23 @@ fun QueueSheet(
                 ) { relIndex, queueItem ->
                     val actualIndex = currentIndex + 1 + relIndex
                     val isDragging = (draggedItemId == queueItem.id)
-                    val effectiveRowHeight = if (rowHeightPx > 0f) rowHeightPx else defaultRowHeightPx
-                    val currentDragOffsetY = if (isDragging && effectiveRowHeight > 0f && dragStartRelIndex >= 0) {
-                        (dragStartRelIndex - draggedCurrentIndex) * effectiveRowHeight + accumulatedDragY
-                    } else {
-                        0f
+                    val dragOffsetProvider: () -> Float = {
+                        computeQueueDragOffsetY(
+                            isDragging = (draggedItemId == queueItem.id),
+                            dragStartRelIndex = dragStartRelIndex,
+                            draggedCurrentIndex = draggedCurrentIndex,
+                            measuredRowHeightPx = rowHeightPx,
+                            defaultRowHeightPx = defaultRowHeightPx,
+                            accumulatedDragY = accumulatedDragY
+                        )
                     }
 
                     UpcomingQueueRow(
                         queueItem = queueItem,
-                        relIndex = relIndex,
                         isDragging = isDragging,
                         isAnyDragging = (draggedItemId != null),
-                        dragOffsetY = currentDragOffsetY,
-                        onRowHeightMeasured = { h -> if (h > 0f) rowHeightPx = h },
+                        dragOffsetProvider = dragOffsetProvider,
+                        onRowHeightMeasured = { h -> if (rowHeightPx <= 0f && h > 0f) rowHeightPx = h },
                         onStartDrag = { onStartDrag(relIndex, queueItem.id) },
                         onDrag = onDrag,
                         onEndDrag = onEndDrag,
@@ -530,10 +833,9 @@ fun QueueSheet(
 @Composable
 private fun LazyItemScope.UpcomingQueueRow(
     queueItem: QueueItem,
-    relIndex: Int,
     isDragging: Boolean,
     isAnyDragging: Boolean,
-    dragOffsetY: Float,
+    dragOffsetProvider: () -> Float,
     onRowHeightMeasured: (Float) -> Unit,
     onStartDrag: () -> Unit,
     onDrag: (Float) -> Unit,
@@ -551,11 +853,6 @@ private fun LazyItemScope.UpcomingQueueRow(
         animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
         label = "dragScale"
     )
-    val elevation by animateDpAsState(
-        targetValue = if (isDragging) 12.dp else 0.dp,
-        animationSpec = spring(),
-        label = "dragElevation"
-    )
 
     Box(
         modifier = Modifier
@@ -569,25 +866,24 @@ private fun LazyItemScope.UpcomingQueueRow(
                 }
             }
     ) {
-        // Clean queue row card with smooth elevation and drag tracking
+        // Clean queue row card with draw-phase drag translation & zero idle shadow overhead during scroll
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .graphicsLayer {
                     scaleX = scale
                     scaleY = scale
-                    translationY = if (isDragging) dragOffsetY else 0f
+                    translationY = if (isDragging) dragOffsetProvider() else 0f
                 }
-                .shadow(elevation = elevation, shape = RoundedCornerShape(12.dp))
-                .clip(RoundedCornerShape(12.dp))
-                .background(
-                    if (isDragging) SurfaceElevated else Color.Transparent
-                )
                 .then(
                     if (isDragging) {
-                        Modifier.border(1.dp, BrandTeal.copy(alpha = 0.6f), RoundedCornerShape(12.dp))
-                    } else {
                         Modifier
+                            .shadow(elevation = 12.dp, shape = QueueRowCardShape)
+                            .clip(QueueRowCardShape)
+                            .background(SurfaceElevated)
+                            .border(1.dp, BrandTeal.copy(alpha = 0.6f), QueueRowCardShape)
+                    } else {
+                        Modifier.clip(QueueRowCardShape)
                     }
                 )
                 .clickable(enabled = !isAnyDragging) {
@@ -599,7 +895,7 @@ private fun LazyItemScope.UpcomingQueueRow(
             ArtworkImage(
                 artworkUrl = song.highResArtworkUrl.ifEmpty { song.artworkUrl },
                 size = 46.dp,
-                shape = RoundedCornerShape(8.dp)
+                shape = QueueRowThumbShape
             )
 
             Spacer(modifier = Modifier.width(12.dp))

@@ -56,22 +56,22 @@ fun LoginDialog(
         if (authCaptured) return
 
         val current = url.orEmpty()
-        val uri = runCatching { android.net.Uri.parse(current) }.getOrNull()
-        val host = uri?.host?.lowercase().orEmpty()
+        val lower = current.lowercase()
+        val originPair = com.lofiq.core.security.AuthWebViewPolicy.parseHttpsOrigin(current)
+        val host = originPair?.second.orEmpty()
 
         // 1. Is user in Google / YouTube authentication or redirect flow?
-        val isAuthFlow = host.contains("accounts.google") ||
-                host.contains("accounts.youtube") ||
-                current.contains("ServiceLogin") ||
-                current.contains("AccountChooser") ||
-                current.contains("/SetSID") ||
-                current.contains("signin") ||
-                current.contains("challenge") ||
-                current.contains("speedbump")
+        val isAuthFlow = com.lofiq.core.security.AuthWebViewPolicy.isExactOrSubdomain(host, "accounts.google.com") ||
+                com.lofiq.core.security.AuthWebViewPolicy.isExactOrSubdomain(host, "accounts.youtube.com") ||
+                lower.contains("servicelogin") ||
+                lower.contains("accountchooser") ||
+                lower.contains("/setsid") ||
+                lower.contains("signin") ||
+                lower.contains("challenge") ||
+                lower.contains("speedbump")
 
-        // 2. Has the browser reached the YouTube Music domain (and left auth flow)?
-        val isYouTubeMusic = (host == "music.youtube.com" || 
-                (host.endsWith("youtube.com") && !host.contains("accounts"))) && !isAuthFlow
+        // 2. Has the browser reached an exact YouTube Music domain outside the auth flow?
+        val isYouTubeMusic = com.lofiq.core.security.AuthWebViewPolicy.isYouTubeMusicSessionUrl(current) && !isAuthFlow
 
         // 3. Extract domain cookies specifically
         val musicCookies = cookieManager.getCookie("https://music.youtube.com").orEmpty()
@@ -223,7 +223,7 @@ fun LoginDialog(
                                     )
                                 }
                                 Text(
-                                    text = if (currentUrl.contains("music.youtube.com")) "music.youtube.com" else "accounts.google.com",
+                                    text = com.lofiq.core.security.AuthWebViewPolicy.parseHttpsOrigin(currentUrl)?.second ?: "accounts.google.com",
                                     style = MaterialTheme.typography.bodySmall.copy(
                                         fontSize = 11.sp,
                                         color = TextSecondary
@@ -283,9 +283,15 @@ fun LoginDialog(
                                     displayZoomControls = false
                                     allowFileAccess = false
                                     allowContentAccess = false
+                                    @Suppress("DEPRECATION")
+                                    allowFileAccessFromFileURLs = false
+                                    @Suppress("DEPRECATION")
+                                    allowUniversalAccessFromFileURLs = false
+                                    mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
                                     cacheMode = WebSettings.LOAD_DEFAULT
                                     userAgentString = SUV_CHROME_USER_AGENT
                                 }
+                                WebView.setWebContentsDebuggingEnabled(com.lofiq.BuildConfig.DEBUG)
 
                                 val cm = CookieManager.getInstance()
                                 cm.setAcceptCookie(true)
@@ -322,35 +328,23 @@ fun LoginDialog(
                                         checkAndExtractCookies(url)
                                     }
 
+                                    override fun onReceivedSslError(
+                                        view: WebView?,
+                                        handler: android.webkit.SslErrorHandler?,
+                                        error: android.net.http.SslError?
+                                    ) {
+                                        handler?.cancel()
+                                    }
+
                                     override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                                         val url = request?.url?.toString().orEmpty()
 
-                                        // Handle intent:// URLs (Prevent "Install YT Music" app redirects from breaking WebView)
-                                        if (url.startsWith("intent://")) {
-                                            try {
-                                                val intent = Intent.parseUri(url, Intent.URI_INTENT_SCHEME)?.apply {
-                                                    addCategory(Intent.CATEGORY_BROWSABLE)
-                                                    component = null
-                                                    selector = null
-                                                }
-                                                val packageName = intent?.`package`
-
-                                                if (packageName == "com.google.android.apps.youtube.music") {
-                                                    return true
-                                                }
-
-                                                if (intent != null) {
-                                                    val pm = view?.context?.packageManager
-                                                    val info = pm?.resolveActivity(intent, PackageManager.MATCH_DEFAULT_ONLY)
-                                                    if (info != null) {
-                                                        view?.context?.startActivity(intent)
-                                                    }
-                                                }
-                                            } catch (_: Exception) {}
+                                        // Never launch external apps via Intent.parseUri or permit non-HTTPS schemes
+                                        if (com.lofiq.core.security.AuthWebViewPolicy.isDangerousOrDisallowedScheme(url)) {
                                             return true
                                         }
 
-                                        if (url.startsWith("market://")) {
+                                        if (!com.lofiq.core.security.AuthWebViewPolicy.isAllowedYouTubeAuthUrl(url)) {
                                             return true
                                         }
 

@@ -31,6 +31,7 @@ import com.lofiq.R
 import com.lofiq.data.spotify.SpotifyAccount
 import com.lofiq.data.spotify.SpotifyPlaylist
 import com.lofiq.data.spotify.SpotifyWebClient
+import com.lofiq.ui.components.glass.ApplyDialogWindowBackdropBlur
 import com.lofiq.ui.theme.*
 
 @Composable
@@ -53,6 +54,7 @@ fun SpotifyScreen(
         AlertDialog(
             onDismissRequest = { showLogoutDialog = false },
             title = {
+                ApplyDialogWindowBackdropBlur()
                 Text(
                     text = "Disconnect Spotify?",
                     color = AccentWhite,

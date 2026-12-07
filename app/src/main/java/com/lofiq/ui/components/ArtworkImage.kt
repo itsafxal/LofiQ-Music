@@ -55,7 +55,12 @@ fun ArtworkImage(
     }
 
     val targetPx = remember(size, density) {
-        if (size != null) with(density) { size.roundToPx() } else 280
+        if (size != null) {
+            val rawPx = with(density) { size.roundToPx() }
+            if (size <= 240.dp) rawPx.coerceAtMost(480) else rawPx
+        } else {
+            280
+        }
     }
 
     val imageRequest = remember(resolvedUrl, targetPx, context) {
@@ -70,7 +75,7 @@ fun ArtworkImage(
 
     Box(
         modifier = mod
-            .clip(shape)
+            .then(if (shape !== androidx.compose.ui.graphics.RectangleShape) Modifier.clip(shape) else Modifier)
             .background(SurfaceElevated),
         contentAlignment = Alignment.Center
     ) {
@@ -105,11 +110,15 @@ fun ArtistAvatar(
         .mapNotNull { it.firstOrNull()?.uppercaseChar() }
         .joinToString("")
 
-    val gradientColors = listOf(
-        Color(0xFF2E3440),
-        Color(0xFF1E222A),
-        Color(0xFF14171E)
-    )
+    val gradientBrush = remember {
+        Brush.radialGradient(
+            listOf(
+                Color(0xFF2E3440),
+                Color(0xFF1E222A),
+                Color(0xFF14171E)
+            )
+        )
+    }
 
     val context = LocalContext.current
 
@@ -117,7 +126,7 @@ fun ArtistAvatar(
         modifier = modifier
             .size(size)
             .clip(CircleShape)
-            .background(Brush.radialGradient(gradientColors)),
+            .background(gradientBrush),
         contentAlignment = Alignment.Center
     ) {
         if (initials.isNotEmpty()) {
@@ -138,21 +147,28 @@ fun ArtistAvatar(
             )
         }
 
-        if (artworkUrl.isNotBlank()) {
+        var imageLoadFailed by remember(artworkUrl) { mutableStateOf(false) }
+        val isValidUrl = remember(artworkUrl) {
+            com.lofiq.data.artist.ArtistImageProvider.isValidPortraitUrl(artworkUrl)
+        }
+        if (isValidUrl && !imageLoadFailed) {
             val density = androidx.compose.ui.platform.LocalDensity.current
             val targetPx = remember(size, density) { with(density) { size.roundToPx() } }
-            AsyncImage(
-                model = ImageRequest.Builder(context)
+            val artistImageRequest = remember(artworkUrl, targetPx, context) {
+                ImageRequest.Builder(context)
                     .data(artworkUrl)
                     .size(targetPx, targetPx)
                     .precision(coil.size.Precision.INEXACT)
                     .allowHardware(true)
                     .crossfade(false)
-                    .error(com.lofiq.R.drawable.app_logo)
-                    .fallback(com.lofiq.R.drawable.app_logo)
-                    .build(),
+                    .build()
+            }
+            AsyncImage(
+                model = artistImageRequest,
                 contentDescription = name,
                 contentScale = ContentScale.Crop,
+                onError = { imageLoadFailed = true },
+                onSuccess = { imageLoadFailed = false },
                 modifier = Modifier.fillMaxSize()
             )
         }

@@ -16,11 +16,11 @@ import com.lofiq.playback.engine.PlaybackEngine
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.tasks.await
+import java.security.SecureRandom
 import java.util.UUID
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.math.abs
-import kotlin.random.Random
 
 data class SyncReaction(
     val id: String = UUID.randomUUID().toString(),
@@ -50,6 +50,50 @@ class ListenTogetherManager @Inject constructor(
 ) {
     companion object {
         const val STALE_PARTICIPANT_TIMEOUT_MS = 60_000L
+        const val ROOM_TTL_MS = 12L * 60L * 60L * 1000L
+        const val MAX_FAILED_JOIN_ATTEMPTS = 5
+        const val JOIN_RATE_LIMIT_WINDOW_MS = 30_000L
+        private const val ROOM_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+        private val ROOM_CODE_REGEX = Regex("^SRG-[A-Z0-9]{4,12}$")
+        private val ALLOWED_REACTION_EMOJIS = setOf("🔥", "❤️", "🎵", "👏", "🎉", "😍", "✨")
+    }
+
+    private val secureRandom = SecureRandom()
+    private val failedJoinTimestamps = ArrayDeque<Long>()
+
+    @Volatile
+    private var lastStaleReconcileMs: Long = 0L
+
+    internal fun generateSecureRoomCode(): String {
+        val codeChars = CharArray(8) {
+            ROOM_CODE_ALPHABET[secureRandom.nextInt(ROOM_CODE_ALPHABET.length)]
+        }
+        return "SRG-${String(codeChars)}"
+    }
+
+    internal fun isRoomExpired(expiresAtMs: Long?, nowMs: Long = System.currentTimeMillis()): Boolean {
+        return expiresAtMs != null && expiresAtMs > 0L && nowMs > expiresAtMs
+    }
+
+    @Synchronized
+    internal fun isJoinRateLimited(nowMs: Long = System.currentTimeMillis()): Boolean {
+        while (failedJoinTimestamps.isNotEmpty() && nowMs - failedJoinTimestamps.first() > JOIN_RATE_LIMIT_WINDOW_MS) {
+            failedJoinTimestamps.removeFirst()
+        }
+        return failedJoinTimestamps.size >= MAX_FAILED_JOIN_ATTEMPTS
+    }
+
+    @Synchronized
+    internal fun recordFailedJoinAttempt(nowMs: Long = System.currentTimeMillis()) {
+        failedJoinTimestamps.addLast(nowMs)
+        while (failedJoinTimestamps.size > MAX_FAILED_JOIN_ATTEMPTS) {
+            failedJoinTimestamps.removeFirst()
+        }
+    }
+
+    @Synchronized
+    internal fun resetJoinRateLimit() {
+        failedJoinTimestamps.clear()
     }
 
     private val scope = CoroutineScope(SupervisorJob() + dispatchers.main)
@@ -79,16 +123,16 @@ class ListenTogetherManager @Inject constructor(
     }
 
     /**
-     * Normalizes room code to uppercase format with SRG- prefix
+     * Normalizes room code to uppercase format with SRG- prefix and rejects malformed/traversal inputs.
      */
     fun normalizeCode(input: String): String {
-        val clean = input.trim().uppercase().replace(" ", "")
-        return when {
-            clean.startsWith("SRG-") -> clean
-            clean.startsWith("SRG") -> "SRG-" + clean.removePrefix("SRG").removePrefix("-")
-            clean.matches(Regex("\\d{4,6}")) -> "SRG-$clean"
-            else -> clean
+        val clean = input.trim().uppercase().replace(" ", "").replace("-", "")
+        val normalized = when {
+            clean.startsWith("SRG") -> "SRG-" + clean.removePrefix("SRG")
+            clean.matches(Regex("[A-Z0-9]{4,12}")) -> "SRG-$clean"
+            else -> return ""
         }
+        return if (ROOM_CODE_REGEX.matches(normalized)) normalized else ""
     }
 
     /**
@@ -109,7 +153,10 @@ class ListenTogetherManager @Inject constructor(
             try {
                 val result = auth.signInAnonymously().await()
                 val uid = result.user?.uid ?: throw IllegalStateException("Firebase user is null after anonymous sign-in")
-                LofiQLogger.i(LofiQLogger.Category.PLAYBACK, "[SYNC] Silent anonymous Firebase auth success (UID: $uid)")
+                LofiQLogger.i(
+                    LofiQLogger.Category.PLAYBACK,
+                    "[SYNC] Silent anonymous Firebase auth success (uid=${com.lofiq.core.security.SecurityRedactor.redactIdentifier(uid)})"
+                )
                 Result.success(uid)
             } catch (e: Exception) {
                 LofiQLogger.e(LofiQLogger.Category.PLAYBACK, "[SYNC] Silent Firebase anonymous auth failed: ${e.message}", e)
@@ -153,8 +200,14 @@ class ListenTogetherManager @Inject constructor(
      * Look up a room by its code in Firestore to verify existence and get room name.
      */
     suspend fun lookupRoom(code: String): Triple<Boolean, String?, String?> = withContext(dispatchers.io) {
+        if (isJoinRateLimited()) {
+            return@withContext Triple(false, null, "Too many invalid room attempts. Please wait a moment and try again.")
+        }
         val cleanCode = normalizeCode(code)
-        if (cleanCode.isBlank()) return@withContext Triple(false, null, "Invalid room code")
+        if (cleanCode.isBlank()) {
+            recordFailedJoinAttempt()
+            return@withContext Triple(false, null, "Invalid room code")
+        }
 
         val authResult = ensureFirebaseAuth()
         if (authResult.isFailure) {
@@ -169,32 +222,44 @@ class ListenTogetherManager @Inject constructor(
                 .get()
                 .await()
 
+            val expiresAtMs = doc.getLong("expiresAtMs")
+            if (doc.exists() && isRoomExpired(expiresAtMs)) {
+                return@withContext Triple(false, null, "Room session has expired")
+            }
             if (doc.exists() && (doc.getBoolean("active") == true)) {
-                val name = doc.getString("roomName") ?: "Music Room"
+                resetJoinRateLimit()
+                val name = doc.getString("roomName")?.take(80) ?: "Music Room"
                 return@withContext Triple(true, name, null)
             } else if (doc.exists()) {
+                recordFailedJoinAttempt()
                 return@withContext Triple(false, null, "Room is inactive")
             }
+            recordFailedJoinAttempt()
             Triple(false, null, "Room not found")
         } catch (e: Exception) {
             val userFriendlyError = classifyFirestoreError(e)
-            LofiQLogger.w(LofiQLogger.Category.PLAYBACK, "[SYNC] Lookup error for $cleanCode: $userFriendlyError", e)
+            LofiQLogger.w(LofiQLogger.Category.PLAYBACK, "[SYNC] Lookup error for $cleanCode: $userFriendlyError")
             Triple(false, null, userFriendlyError)
         }
     }
 
     /**
-     * Creates a new Live Sync Room in Firestore as Host with verification.
+     * Creates a new Live Sync Room in Firestore as Host with high-entropy room code and TTL expiration.
      */
     fun createRoom(roomName: String, onResult: (Boolean, String?, String?) -> Unit) {
+        if (playbackEngineRef?.isOnlineNow() == false) {
+            onResult(false, null, "You're offline. Connect to Wi-Fi or mobile data to create a Live Room.")
+            return
+        }
         // Clean up any existing session prior to creating a new one
         if (_syncState.value is ListenTogetherState.Connected) {
             leaveRoom()
         }
 
-        val cleanRoomName = roomName.trim().ifBlank { "My Music Lounge" }
-        val randomNum = Random.nextInt(1000, 9999)
-        val roomCode = "SRG-$randomNum"
+        val cleanRoomName = roomName.trim().take(80).ifBlank { "My Music Lounge" }
+        val roomCode = generateSecureRoomCode()
+        val nowMs = System.currentTimeMillis()
+        val expiresAtMs = nowMs + ROOM_TTL_MS
 
         val engine = playbackEngineRef
         val currentSong = engine?.playerState?.value?.currentSong
@@ -240,13 +305,15 @@ class ListenTogetherManager @Inject constructor(
                     "songProviderId" to (currentSong?.providerId ?: "youtube"),
                     "isPlaying" to isPlaying,
                     "positionMs" to positionMs,
-                    "lastUpdatedMs" to System.currentTimeMillis(),
+                    "createdAtMs" to nowMs,
+                    "expiresAtMs" to expiresAtMs,
+                    "lastUpdatedMs" to nowMs,
                     "recentReactions" to emptyList<Map<String, Any>>(),
                     "participants" to hashMapOf(
                         hostId to hashMapOf(
                             "id" to hostId,
                             "role" to "host",
-                            "lastSeenMs" to System.currentTimeMillis()
+                            "lastSeenMs" to nowMs
                         )
                     )
                 )
@@ -256,7 +323,10 @@ class ListenTogetherManager @Inject constructor(
                     .set(initialData)
                     .await()
 
-                LofiQLogger.i(LofiQLogger.Category.PLAYBACK, "[SYNC] Created Firestore room successfully: $roomCode ($cleanRoomName) with hostId=$hostId")
+                LofiQLogger.i(
+                    LofiQLogger.Category.PLAYBACK,
+                    "[SYNC] Created Firestore room successfully: $roomCode ($cleanRoomName)"
+                )
 
                 withContext(dispatchers.main) {
                     _syncState.value = ListenTogetherState.Connected(
@@ -289,6 +359,14 @@ class ListenTogetherManager @Inject constructor(
      * Joins an existing Live Sync Room in Firestore as Guest.
      */
     fun joinRoom(roomCodeInput: String, onResult: (Boolean, String?) -> Unit) {
+        if (playbackEngineRef?.isOnlineNow() == false) {
+            onResult(false, "You're offline. Connect to Wi-Fi or mobile data to join a Live Room.")
+            return
+        }
+        if (isJoinRateLimited()) {
+            onResult(false, "Too many invalid join attempts. Please wait a moment before trying again.")
+            return
+        }
         // Clean up any existing session prior to joining a new one
         if (_syncState.value is ListenTogetherState.Connected) {
             leaveRoom()
@@ -296,6 +374,7 @@ class ListenTogetherManager @Inject constructor(
 
         val cleanCode = normalizeCode(roomCodeInput)
         if (cleanCode.isBlank()) {
+            recordFailedJoinAttempt()
             onResult(false, "Please enter a valid room code")
             return
         }
@@ -322,18 +401,30 @@ class ListenTogetherManager @Inject constructor(
                     .await()
 
                 if (!doc.exists()) {
+                    recordFailedJoinAttempt()
                     withContext(dispatchers.main) {
                         onResult(false, "No active room found with code '$cleanCode'")
                     }
                     return@launch
                 }
 
+                if (isRoomExpired(doc.getLong("expiresAtMs"))) {
+                    recordFailedJoinAttempt()
+                    withContext(dispatchers.main) {
+                        onResult(false, "This room session has expired")
+                    }
+                    return@launch
+                }
+
                 if (doc.getBoolean("active") != true) {
+                    recordFailedJoinAttempt()
                     withContext(dispatchers.main) {
                         onResult(false, "This room session has ended")
                     }
                     return@launch
                 }
+
+                resetJoinRateLimit()
 
                 val roomName = doc.getString("roomName") ?: "Music Room"
                 val hostName = doc.getString("hostName") ?: "Host"
@@ -455,38 +546,43 @@ class ListenTogetherManager @Inject constructor(
                 }
 
                 val active = snapshot.getBoolean("active") ?: false
-                if (!active && !current.isHost) {
-                    // Host ended the session: joiner must automatically leave and stop audio
+                val expiresAtMs = snapshot.getLong("expiresAtMs")
+                if ((!active || isRoomExpired(expiresAtMs)) && !current.isHost) {
+                    // Host ended or expired the session: joiner must automatically leave and stop audio
                     leaveRoom()
                     return@addSnapshotListener
                 }
 
-                val roomName = snapshot.getString("roomName") ?: "Music Room"
-                val hostName = snapshot.getString("hostName") ?: "Host"
+                val roomName = snapshot.getString("roomName")?.take(80) ?: "Music Room"
+                val hostName = snapshot.getString("hostName")?.take(60) ?: "Host"
                 val rawListenerCount = snapshot.getLong("listenerCount")?.toInt() ?: 1
-                val songId = snapshot.getString("songId") ?: ""
-                val songTitle = snapshot.getString("songTitle") ?: ""
-                val songArtist = snapshot.getString("songArtist") ?: ""
-                val songAlbum = snapshot.getString("songAlbum") ?: ""
-                val songArtworkUrl = snapshot.getString("songArtworkUrl") ?: ""
-                val songDurationSeconds = snapshot.getLong("songDurationSeconds") ?: 0L
-                val songProviderId = snapshot.getString("songProviderId") ?: "youtube"
+                val songId = snapshot.getString("songId")?.take(128) ?: ""
+                val songTitle = snapshot.getString("songTitle")?.take(200) ?: ""
+                val songArtist = snapshot.getString("songArtist")?.take(200) ?: ""
+                val songAlbum = snapshot.getString("songAlbum")?.take(200) ?: ""
+                val songArtworkUrl = com.lofiq.core.security.AuthWebViewPolicy.sanitizeRemoteSourceUrl(
+                    snapshot.getString("songArtworkUrl")
+                )
+                val songDurationSeconds = (snapshot.getLong("songDurationSeconds") ?: 0L).coerceAtLeast(0L)
+                val songProviderId = snapshot.getString("songProviderId")?.take(32) ?: "youtube"
                 val isPlaying = snapshot.getBoolean("isPlaying") ?: false
-                val positionMs = snapshot.getLong("positionMs") ?: 0L
+                val positionMs = (snapshot.getLong("positionMs") ?: 0L).coerceAtLeast(0L)
                 val lastUpdatedMs = snapshot.getLong("lastUpdatedMs") ?: System.currentTimeMillis()
 
-                // If Host, periodically reconcile stale participants
+                // If Host, periodically reconcile stale participants (debounced to prevent snapshot write storms)
                 if (current.isHost) {
                     val rawParticipants = snapshot.get("participants") as? Map<String, Any>
                     val (staleIds, validCount) = reconcileStaleParticipants(rawParticipants)
-                    if (staleIds.isNotEmpty()) {
+                    val nowMs = System.currentTimeMillis()
+                    if (staleIds.isNotEmpty() && nowMs - lastStaleReconcileMs >= 5_000L) {
+                        lastStaleReconcileMs = nowMs
                         scope.launch(dispatchers.io) {
                             try {
                                 val updates = hashMapOf<String, Any>("listenerCount" to validCount)
                                 staleIds.forEach { staleId ->
                                     updates["participants.$staleId"] = FieldValue.delete()
                                 }
-                                firestore.collection("listen_together_rooms").document(roomCode).update(updates)
+                                firestore.collection("listen_together_rooms").document(roomCode).update(updates).await()
                             } catch (_: Exception) {}
                         }
                     }
@@ -641,6 +737,7 @@ class ListenTogetherManager @Inject constructor(
      * Sends an animated emoji reaction to Firestore for all room members to see
      */
     fun sendReaction(emoji: String) {
+        if (emoji !in ALLOWED_REACTION_EMOJIS) return
         val current = _syncState.value as? ListenTogetherState.Connected ?: return
         val newReaction = hashMapOf<String, Any>(
             "id" to UUID.randomUUID().toString(),
@@ -653,11 +750,15 @@ class ListenTogetherManager @Inject constructor(
                 firestore.collection("listen_together_rooms")
                     .document(current.roomCode)
                     .update("recentReactions", FieldValue.arrayUnion(newReaction))
-            } catch (e: Exception) {
-                // If field doesn't exist yet, merge
-                firestore.collection("listen_together_rooms")
-                    .document(current.roomCode)
-                    .set(mapOf("recentReactions" to listOf(newReaction)), SetOptions.merge())
+                    .await()
+            } catch (_: Exception) {
+                // If field doesn't exist yet, merge safely
+                runCatching {
+                    firestore.collection("listen_together_rooms")
+                        .document(current.roomCode)
+                        .set(mapOf("recentReactions" to listOf(newReaction)), SetOptions.merge())
+                        .await()
+                }
             }
         }
     }

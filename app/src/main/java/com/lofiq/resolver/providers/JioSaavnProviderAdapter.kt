@@ -30,7 +30,7 @@ class JioSaavnProviderAdapter @Inject constructor(
     )
 
     override suspend fun canHandle(request: ResolveRequest): Boolean {
-        if (request.providerHint != null && request.providerHint != providerId) {
+        if (request.providerHint != null && request.providerHint != providerId && !request.allowFallback) {
             return false
         }
         return request.providerHint == "jiosaavn" || request.artistName.isNotBlank() || request.songTitle.isNotBlank()
@@ -40,30 +40,62 @@ class JioSaavnProviderAdapter @Inject constructor(
         val startTime = System.currentTimeMillis()
         val reqId = request.requestId ?: ""
 
-        val userWantsKaraoke = request.songTitle.contains("karaoke", ignoreCase = true) ||
-                request.songTitle.contains("instrumental", ignoreCase = true)
+        val userWantsSpecialVersion = TrackIdentityMatcher.userRequestsSpecialVersion(request.songTitle)
 
-        // 1. Try resolving directly if it's already a JioSaavn song ID
-        if (request.providerHint == "jiosaavn" || (request.songId.all { it.isDigit() } && request.songId.length >= 6)) {
+        // 1. Try resolving directly if it's already a JioSaavn song ID (never direct-query yt_ IDs)
+        val isJioSaavnDirectId = !TrackIdentityMatcher.isExplicitYouTubeId(request.songId) &&
+            ((request.providerHint == "jiosaavn" && request.songId.isNotBlank()) ||
+                (request.providerHint == null && request.songId.all { it.isDigit() } && request.songId.length >= 6))
+        if (isJioSaavnDirectId) {
             val details = jioSaavnClient.getSongDetails(request.songId)
             if (details != null) {
-                val isKaraoke = TrackIdentityMatcher.isKaraokeOrIncompatibleTrack(details.title, details.artist)
-                if (!isKaraoke || userWantsKaraoke) {
+                val directEval = if (request.songTitle.isNotBlank()) {
+                    TrackIdentityMatcher.evaluate(
+                        requestedTitle = request.songTitle,
+                        requestedArtist = request.artistName,
+                        requestedDurationSec = request.durationSeconds,
+                        candidate = TrackIdentityMatcher.CandidateTrack(
+                            providerId = providerId,
+                            providerTrackId = details.id,
+                            title = details.title,
+                            artist = details.artist,
+                            album = details.album,
+                            durationSeconds = details.durationSeconds,
+                            channelName = details.label.ifBlank { "jiosaavn" },
+                            language = details.language
+                        ),
+                        requestedLanguage = request.language,
+                        requestedAlbum = request.albumName
+                    )
+                } else null
+                val incompatible = !userWantsSpecialVersion &&
+                    TrackIdentityMatcher.isKaraokeOrIncompatibleTrack(details.title, details.artist)
+                val directMismatch = directEval != null && !directEval.isAccepted && (
+                    directEval.titleScore < 0.45 ||
+                        directEval.reason.contains("Version mismatch", ignoreCase = true) ||
+                        directEval.reason.contains("Incompatible", ignoreCase = true) ||
+                        directEval.reason.contains("Explicit artist mismatch", ignoreCase = true) ||
+                        directEval.reason.contains("Conflicting language", ignoreCase = true)
+                    )
+                if (!incompatible && !directMismatch && passesLanguageCheck(request, details)) {
                     val streamUrl = jioSaavnClient.resolveStreamUrl(details, request.preferredQuality)
                     if (!streamUrl.isNullOrBlank()) {
+                        val (deliveredQuality, deliveredBitrate) = resolveDeliveredQualityAndBitrate(
+                            streamUrl = streamUrl,
+                            has320kbps = details.has320kbps,
+                            requestedQuality = request.preferredQuality
+                        )
                         return@withContext ResolutionResult(
                             songId = request.songId,
                             streamUrl = streamUrl,
-                            bitrateKbps = when (request.preferredQuality) {
-                                AudioQuality.HIGH, AudioQuality.AUTO -> 320
-                                AudioQuality.STANDARD -> 160
-                                AudioQuality.DATA_SAVER -> 96
-                            },
-                            quality = request.preferredQuality,
+                            bitrateKbps = deliveredBitrate,
+                            quality = deliveredQuality,
                             mimeType = "audio/mp4",
                             providerId = providerId,
                             expiryEpochMs = System.currentTimeMillis() + 86400000L,
-                            requestId = reqId
+                            requestId = reqId,
+                            resolvedTitle = details.title,
+                            resolvedArtist = details.artist
                         )
                     }
                 }
@@ -75,16 +107,20 @@ class JioSaavnProviderAdapter @Inject constructor(
             Regex("(?i)youtube music artist|unknown|various artists|official video|official audio|t-series|sony music south|sony music|aditya music|lahari music|zee music company|zee music|yrf|saregama|speed records|eros now|tips official"),
             ""
         ).replace(Regex("""\d{1,2}:\d{2}(:\d{2})?$"""), "").trim()
-        val cleanTitle = cleanSongTitle(request.songTitle)
+        val cleanTitle = cleanSongTitle(request.songTitle, preserveSpecialVersion = userWantsSpecialVersion)
 
-        // Priority order: Title + Artist > Title + Album > Artist + Title > Clean Title
-        val queries = listOf(
-            if (cleanArtist.isNotBlank()) "$cleanTitle $cleanArtist".trim() else "",
-            if (request.albumName.isNotBlank()) "$cleanTitle ${request.albumName}".trim() else "",
-            if (cleanArtist.isNotBlank()) "$cleanArtist $cleanTitle".trim() else "",
-            cleanTitle,
-            request.songTitle
-        ).filter { it.isNotBlank() }.distinct()
+        // Priority order: Explicit Title (if versioned) / Clean Title + Artist > Title + Album > Clean Title
+        val queries = buildList {
+            if (userWantsSpecialVersion && request.songTitle.isNotBlank()) {
+                if (cleanArtist.isNotBlank()) add("${request.songTitle} $cleanArtist".trim())
+                add(request.songTitle.trim())
+            }
+            if (cleanArtist.isNotBlank()) add("$cleanTitle $cleanArtist".trim())
+            if (request.albumName.isNotBlank()) add("$cleanTitle ${request.albumName}".trim())
+            if (cleanArtist.isNotBlank()) add("$cleanArtist $cleanTitle".trim())
+            add(cleanTitle)
+            add(request.songTitle)
+        }.filter { it.isNotBlank() }.distinct().take(3)
 
         for (query in queries) {
             val results = try {
@@ -93,8 +129,8 @@ class JioSaavnProviderAdapter @Inject constructor(
                 emptyList()
             }
 
-            // Filter out karaoke/incompatible tracks if user requested regular song
-            val candidatePool = if (userWantsKaraoke) results else results.filter {
+            // Filter out karaoke/BGM/incompatible tracks when user requested a regular vocal song
+            val candidatePool = if (userWantsSpecialVersion) results else results.filter {
                 !TrackIdentityMatcher.isKaraokeOrIncompatibleTrack(it.title, it.artist)
             }
 
@@ -114,6 +150,7 @@ class JioSaavnProviderAdapter @Inject constructor(
                         channelName = candidate.label.ifBlank { "jiosaavn" },
                         language = candidate.language
                     ),
+                    requestedLanguage = request.language,
                     requestedAlbum = request.albumName
                 )
                 Triple(candidate, eval, eval.matchScore)
@@ -136,23 +173,26 @@ class JioSaavnProviderAdapter @Inject constructor(
             for ((candidate, eval, _) in validCandidates) {
                 val streamUrl = jioSaavnClient.resolveStreamUrl(candidate, request.preferredQuality)
                 if (!streamUrl.isNullOrBlank()) {
+                    val (deliveredQuality, deliveredBitrate) = resolveDeliveredQualityAndBitrate(
+                        streamUrl = streamUrl,
+                        has320kbps = candidate.has320kbps,
+                        requestedQuality = request.preferredQuality
+                    )
                     LofiQLogger.i(
                         LofiQLogger.Category.RESOLVER,
-                        "[JIOSAAVN][reqId=$reqId] Resolved verified 320kbps stream for '${request.songTitle}' -> '${candidate.title}' [${eval.matchTier}] in ${System.currentTimeMillis() - startTime}ms (score=${String.format(java.util.Locale.US, "%.2f", eval.matchScore)})"
+                        "[JIOSAAVN][reqId=$reqId] Resolved verified ${deliveredBitrate}kbps stream for '${request.songTitle}' -> '${candidate.title}' [${eval.matchTier}] in ${System.currentTimeMillis() - startTime}ms (score=${String.format(java.util.Locale.US, "%.2f", eval.matchScore)})"
                     )
                     return@withContext ResolutionResult(
                         songId = request.songId,
                         streamUrl = streamUrl,
-                        bitrateKbps = when (request.preferredQuality) {
-                            AudioQuality.HIGH, AudioQuality.AUTO -> 320
-                            AudioQuality.STANDARD -> 160
-                            AudioQuality.DATA_SAVER -> 96
-                        },
-                        quality = request.preferredQuality,
+                        bitrateKbps = deliveredBitrate,
+                        quality = deliveredQuality,
                         mimeType = "audio/mp4",
                         providerId = providerId,
                         expiryEpochMs = System.currentTimeMillis() + 86400000L,
-                        requestId = reqId
+                        requestId = reqId,
+                        resolvedTitle = candidate.title,
+                        resolvedArtist = candidate.artist
                     )
                 }
             }
@@ -164,31 +204,68 @@ class JioSaavnProviderAdapter @Inject constructor(
         )
     }
 
+    private fun resolveDeliveredQualityAndBitrate(
+        streamUrl: String,
+        has320kbps: Boolean,
+        requestedQuality: AudioQuality
+    ): Pair<AudioQuality, Int> {
+        val lower = streamUrl.lowercase()
+        return when {
+            lower.contains("_96.") -> AudioQuality.DATA_SAVER to 96
+            lower.contains("_160.") -> AudioQuality.STANDARD to 160
+            lower.contains("_320.") -> AudioQuality.HIGH to 320
+            requestedQuality == AudioQuality.DATA_SAVER -> AudioQuality.DATA_SAVER to 96
+            requestedQuality == AudioQuality.STANDARD || !has320kbps -> AudioQuality.STANDARD to 160
+            else -> AudioQuality.HIGH to 320
+        }
+    }
+
     private fun passesLanguageCheck(request: ResolveRequest, candidate: JioSaavnSong): Boolean {
+        val explicitReqLang = request.language.trim().lowercase()
+        val explicitCandLang = candidate.language.trim().lowercase()
+        if (explicitReqLang.isNotBlank() &&
+            explicitCandLang.isNotBlank() &&
+            explicitReqLang != "unknown" &&
+            explicitCandLang != "unknown" &&
+            explicitReqLang != explicitCandLang
+        ) {
+            return false
+        }
+
         val languages = listOf("tamil", "telugu", "hindi", "malayalam", "kannada", "punjabi", "bengali", "marathi")
-        val reqFull = "${request.songTitle} ${request.albumName} ${request.artistName}".lowercase()
-        val candFull = "${candidate.title} ${candidate.album} ${candidate.artist}".lowercase()
+        val reqFull = "${request.songTitle} ${request.albumName} ${request.artistName} $explicitReqLang".lowercase()
+        val candFull = "${candidate.title} ${candidate.album} ${candidate.artist} $explicitCandLang".lowercase()
 
         for (lang in languages) {
-            val reqSpecifiesLang = reqFull.contains("($lang)") || reqFull.contains("[$lang]") || reqFull.contains(" $lang")
-            val candSpecifiesLang = candFull.contains("($lang)") || candFull.contains("[$lang]") || candFull.contains(" $lang")
+            val reqSpecifiesLang = reqFull.contains("($lang)") || reqFull.contains("[$lang]") || reqFull.contains(" $lang") || explicitReqLang == lang
+            val candSpecifiesLang = candFull.contains("($lang)") || candFull.contains("[$lang]") || candFull.contains(" $lang") || explicitCandLang == lang
 
             if (candSpecifiesLang && !reqSpecifiesLang) {
-                val reqIsOtherLang = languages.any { other -> other != lang && reqFull.contains(other) }
+                val reqIsOtherLang = languages.any { other -> other != lang && (reqFull.contains(other) || explicitReqLang == other) }
                 if (reqIsOtherLang) return false
             }
         }
         return true
     }
 
-    private fun cleanSongTitle(title: String): String {
-        return title
+    private fun cleanSongTitle(title: String, preserveSpecialVersion: Boolean = false): String {
+        var cleaned = title
             .replace(Regex("(?i)\\(from \".*?\"\\)|\\(from '.*?'\\)|\\[from \".*?\"\\]|\\[from '.*?'\\]|from \".*?\"|from '.*?'"), "")
             .replace(Regex("(?i)\\(official.*?\\)|\\[official.*?\\]|\\(lyric.*?\\)|\\[lyric.*?\\]|\\(audio\\)|\\[audio\\]|\\(video.*?\\)|\\[video.*?\\]"), "")
-            .replace(Regex("(?i)\\(full.*?\\)|\\[full.*?\\]|\\(hd\\)|\\[hd\\]|\\(4k\\)|\\[4k\\]|\\(remix\\)|\\[remix\\]"), "")
+            .replace(Regex("(?i)\\(full.*?\\)|\\[full.*?\\]|\\(hd\\)|\\[hd\\]|\\(4k\\)|\\[4k\\]"), "")
             .replace(Regex("(?i)ft\\..*?|feat\\..*?"), "")
-            .replace(Regex("(?i)[|\\-].*$"), "")
-            .replace(Regex("(?i)\\b(full\\s*video\\s*song|full\\s*video|full\\s*song|video\\s*song|audio\\s*song|lyrical\\s*video|lyric\\s*video|official\\s*video|official\\s*audio|original\\s*track|4k\\s*ultra\\s*hd|4k|hd|remix)\\b"), "")
+        if (!preserveSpecialVersion) {
+            cleaned = cleaned
+                .replace(Regex("(?i)\\(remix\\)|\\[remix\\]"), "")
+                .replace(Regex("(?i)[|\\-].*$"), "")
+                .replace(Regex("(?i)\\b(full\\s*video\\s*song|full\\s*video|full\\s*song|video\\s*song|audio\\s*song|lyrical\\s*video|lyric\\s*video|official\\s*video|official\\s*audio|original\\s*track|4k\\s*ultra\\s*hd|4k|hd|remix)\\b"), "")
+        } else {
+            cleaned = cleaned
+                .replace(Regex("(?i)[|\\-–—]"), " ")
+                .replace(Regex("(?i)\\b(full\\s*video\\s*song|full\\s*video|full\\s*song|video\\s*song|audio\\s*song|lyrical\\s*video|lyric\\s*video|official\\s*video|official\\s*audio|4k\\s*ultra\\s*hd|4k|hd)\\b"), "")
+        }
+        return cleaned
+            .replace(Regex("\\s+"), " ")
             .trim()
             .lowercase()
     }

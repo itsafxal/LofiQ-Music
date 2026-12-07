@@ -9,6 +9,7 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -16,6 +17,12 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.setProgress
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
@@ -55,7 +62,19 @@ fun ThinSlider(
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .height(activeHeight + 20.dp)
+            .heightIn(min = 48.dp)
+            .semantics {
+                contentDescription = "Playback position"
+                stateDescription = "${(displayFraction * 100f).toInt()}%"
+                progressBarRangeInfo = ProgressBarRangeInfo(displayFraction, 0f..1f)
+                setProgress { target ->
+                    val clamped = target.coerceIn(0f, 1f)
+                    internalFraction = clamped
+                    currentOnValueChange(clamped)
+                    currentOnValueChangeFinished?.invoke()
+                    true
+                }
+            }
             .pointerInput(Unit) {
                 detectTapGestures(
                     onPress = { offset ->

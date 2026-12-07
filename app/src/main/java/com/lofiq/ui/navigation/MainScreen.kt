@@ -17,15 +17,32 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.BlurredEdgeTreatment
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asComposeRenderEffect
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.lerp
 import androidx.compose.ui.unit.sp
 import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.NavType
@@ -48,10 +65,11 @@ import com.lofiq.feature.profile.ProfileScreen
 import com.lofiq.feature.profile.ProfileViewModel
 import com.lofiq.feature.search.SearchScreen
 import com.lofiq.feature.developer.DeveloperScreen
-import com.lofiq.feature.settings.AppearanceThemeScreen
 import com.lofiq.feature.settings.AppIconStudioScreen
 import com.lofiq.feature.settings.SeekbarStyleScreen
 import com.lofiq.feature.settings.SettingsScreen
+import com.lofiq.ui.backdrop.backdrops.layerBackdrop
+import com.lofiq.ui.backdrop.backdrops.rememberLayerBackdrop
 import com.lofiq.ui.components.AmbientAppAtmosphere
 import com.lofiq.ui.components.LocalSongContextMenu
 import com.lofiq.ui.components.SongContextMenuSheet
@@ -62,7 +80,19 @@ import com.lofiq.ui.components.glass.GlassButton
 import com.lofiq.ui.components.glass.GlassDialog
 import com.lofiq.ui.components.glass.GlassPreset
 import com.lofiq.ui.theme.*
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+
+@Immutable
+private data class MainVisualSettings(
+    val performanceModeEnabled: Boolean = false,
+    val liquidGlassEnabled: Boolean = false,
+    val fullScreenArtworkEnabled: Boolean = false,
+    val appIconTheme: com.lofiq.core.common.AppIconTheme = com.lofiq.core.common.AppIconTheme.PURPLE,
+    val seekbarStyle: com.lofiq.core.model.SeekbarStyle = com.lofiq.core.model.SeekbarStyle.LOFIQ_WAVE,
+    val activeBrandColor: Color = AccentWhite
+)
 
 @Composable
 fun MainScreen(
@@ -74,24 +104,72 @@ fun MainScreen(
     syncManager: com.lofiq.feature.sync.ListenTogetherManager? = null,
     appUpdateManager: com.lofiq.core.update.AppUpdateManager? = null,
     spotifyImportHelper: com.lofiq.data.spotify.SpotifyImportHelper? = null,
+    databaseHealthTracker: com.lofiq.core.database.safety.DatabaseHealthTracker? = null,
+    databaseRecoveryManager: com.lofiq.core.database.safety.DatabaseRecoveryManager? = null,
     pendingUpdatePrompt: Boolean = false,
     autoStartDownload: Boolean = false,
     onClearUpdateIntent: () -> Unit = {},
     profileViewModel: ProfileViewModel = hiltViewModel(),
     settingsViewModel: com.lofiq.feature.settings.SettingsViewModel = hiltViewModel(),
+    onboardingViewModel: com.lofiq.feature.onboarding.MusicOnboardingViewModel = hiltViewModel(),
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val onboardingState by onboardingViewModel.uiState.collectAsStateWithLifecycle()
+    var personalizationRevision by remember { mutableIntStateOf(0) }
+    var personalizationUpdate by remember {
+        mutableStateOf<Pair<Int, Pair<List<com.lofiq.feature.home.discovery.MusicLanguage>, List<String>>>?>(null)
+    }
+    val density = LocalDensity.current
     val coroutineScope = rememberCoroutineScope()
     val navController = rememberNavController()
     val navBackStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = navBackStackEntry?.destination?.route ?: NavScreen.HOME.route
+    val adaptiveNavController = rememberAdaptiveNavigationController()
+    val isImeVisible = WindowInsets.ime.getBottom(density) > 0
 
     val completedImport by (spotifyImportHelper?.lastCompletedImport ?: remember { kotlinx.coroutines.flow.flowOf(null) }).collectAsState(initial = null)
     val currentSong by playbackEngine.currentSongFlow.collectAsState()
     val isPlaying by playbackEngine.isPlayingFlow.collectAsState()
+    val connectivityState by playbackEngine.connectivityState.collectAsStateWithLifecycle()
+    val isWaitingForNetwork by playbackEngine.isWaitingForNetworkFlow.collectAsStateWithLifecycle()
+    val rawIsBuffering by playbackEngine.isBufferingFlow.collectAsStateWithLifecycle()
+    val bufferingTrackKey by playbackEngine.currentTrackIdFlow.collectAsStateWithLifecycle()
+    val bufferingGeneration by playbackEngine.playbackSessionGeneration.collectAsStateWithLifecycle()
+    val bufferingOverlayController = remember(coroutineScope) {
+        com.lofiq.ui.components.BufferingOverlayController(scope = coroutineScope)
+    }
+    DisposableEffect(bufferingOverlayController) {
+        onDispose { bufferingOverlayController.dispose() }
+    }
+    LaunchedEffect(rawIsBuffering, bufferingTrackKey, bufferingGeneration) {
+        bufferingOverlayController.onPlaybackSignal(
+            isBuffering = rawIsBuffering,
+            trackKey = bufferingTrackKey,
+            generation = bufferingGeneration
+        )
+    }
+    val bufferingUiState by bufferingOverlayController.state.collectAsStateWithLifecycle()
+    val offlineActionPrompt by playbackEngine.offlineActionPrompt.collectAsStateWithLifecycle()
+    var activeOfflineEpisodeShown by remember { mutableStateOf(false) }
+    var isOfflineToastVisible by remember { mutableStateOf(false) }
+    var openDownloadsSignal by remember { mutableIntStateOf(0) }
     val userAccount by profileViewModel.authRepository.userAccount.collectAsStateWithLifecycle(initialValue = UserAccount.GUEST)
-    val settingsState by settingsViewModel.uiState.collectAsStateWithLifecycle()
+    val visualSettingsFlow = remember(settingsViewModel) {
+        settingsViewModel.uiState
+            .map { state ->
+                MainVisualSettings(
+                    performanceModeEnabled = state.performanceModeEnabled,
+                    liquidGlassEnabled = state.liquidGlassEnabled,
+                    fullScreenArtworkEnabled = state.fullScreenArtworkEnabled,
+                    appIconTheme = state.appIconTheme,
+                    seekbarStyle = state.seekbarStyle,
+                    activeBrandColor = state.activeBrandColor
+                )
+            }
+            .distinctUntilChanged()
+    }
+    val settingsState by visualSettingsFlow.collectAsStateWithLifecycle(initialValue = MainVisualSettings())
     var isFullPlayerVisible by remember { mutableStateOf(false) }
     var contextMenuSong by remember { mutableStateOf<com.lofiq.core.model.Song?>(null) }
     var showListenTogetherSheet by remember { mutableStateOf(false) }
@@ -103,6 +181,49 @@ fun MainScreen(
     var updateInfo by remember { mutableStateOf<com.lofiq.core.update.UpdateInfo?>(null) }
     var isDownloadingUpdate by remember { mutableStateOf(false) }
     var updateDownloadProgress by remember { mutableFloatStateOf(0f) }
+    val playbackErrorSnackbarHostState = remember { SnackbarHostState() }
+
+    LaunchedEffect(playbackEngine) {
+        playbackEngine.playbackErrorFlow.collect { errorMsg ->
+            // Avoid showing repeated Retry error snackbars while device lacks validated internet
+            if (!playbackEngine.isOnlineNow()) {
+                return@collect
+            }
+            playbackErrorSnackbarHostState.currentSnackbarData?.dismiss()
+            val result = playbackErrorSnackbarHostState.showSnackbar(
+                message = errorMsg,
+                actionLabel = "Retry",
+                withDismissAction = true,
+                duration = SnackbarDuration.Short
+            )
+            if (result == SnackbarResult.ActionPerformed) {
+                playbackEngine.retryCurrentTrack()
+            }
+        }
+    }
+
+    // Immediate offline warning popup (~3.5s auto-dismiss, once per outage episode) & cleanup on reconnect
+    val rawConnectivityStatus = connectivityState.status
+    LaunchedEffect(rawConnectivityStatus) {
+        when (rawConnectivityStatus) {
+            com.lofiq.core.common.NetworkConnectivityStatus.OFFLINE,
+            com.lofiq.core.common.NetworkConnectivityStatus.LIMITED_UNVALIDATED -> {
+                if (!activeOfflineEpisodeShown) {
+                    activeOfflineEpisodeShown = true
+                    isOfflineToastVisible = true
+                    kotlinx.coroutines.delay(3_500L)
+                    isOfflineToastVisible = false
+                }
+            }
+            com.lofiq.core.common.NetworkConnectivityStatus.ONLINE,
+            com.lofiq.core.common.NetworkConnectivityStatus.RECONNECTED -> {
+                activeOfflineEpisodeShown = false
+                isOfflineToastVisible = false
+                playbackErrorSnackbarHostState.currentSnackbarData?.dismiss()
+            }
+            com.lofiq.core.common.NetworkConnectivityStatus.SWITCHING -> Unit
+        }
+    }
 
     LaunchedEffect(Unit) {
         if (appUpdateManager != null) {
@@ -188,6 +309,20 @@ fun MainScreen(
         activeSyncManager.attachPlaybackEngine(playbackEngine)
     }
 
+    LaunchedEffect(currentSong) {
+        if (currentSong == null) {
+            isFullPlayerVisible = false
+        }
+    }
+
+    LaunchedEffect(currentRoute, isFullPlayerVisible, isImeVisible) {
+        adaptiveNavController.updateEnvironment(
+            route = currentRoute,
+            fullPlayerVisible = isFullPlayerVisible,
+            imeVisible = isImeVisible
+        )
+    }
+
     BackHandler(enabled = isFullPlayerVisible) {
         isFullPlayerVisible = false
     }
@@ -195,13 +330,96 @@ fun MainScreen(
     LaunchedEffect(currentSong?.id) {
         val sessionId = playbackEngine.activePlayer.audioSessionId
         if (sessionId != 0) {
-            effectsController.attachSession(sessionId)
+            effectsController.setActiveSlot(playbackEngine.isSlotAActiveNow(), sessionId)
         }
     }
 
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var isAppForegroundStarted by remember(lifecycleOwner) {
+        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
+    }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_START, Lifecycle.Event.ON_RESUME -> isAppForegroundStarted = true
+                Lifecycle.Event.ON_STOP, Lifecycle.Event.ON_PAUSE -> isAppForegroundStarted = false
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    val isReducedMotion = remember(context) { isReducedMotionPreferred(context) }
     val isLowSpecDevice = remember { com.lofiq.core.common.DevicePerformanceManager.isLowSpecDevice(context) }
     val effectivePerformanceMode = settingsState.performanceModeEnabled || isLowSpecDevice
     val effectiveLiquidGlass = !settingsState.performanceModeEnabled && settingsState.liquidGlassEnabled && !isLowSpecDevice
+    val shouldRecordAppBackdrop = isAppForegroundStarted && effectiveLiquidGlass && isGlassRenderEffectSupported() && !isFullPlayerVisible
+    val appBackdropDraw: androidx.compose.ui.graphics.drawscope.ContentDrawScope.() -> Unit = remember {
+        {
+            drawRect(BackgroundBlack)
+            drawContent()
+        }
+    }
+    val appBackdrop = rememberLayerBackdrop(onDraw = appBackdropDraw)
+
+    LaunchedEffect(isAppForegroundStarted) {
+        bufferingOverlayController.onForegroundChanged(isAppForegroundStarted)
+    }
+    var hasSeenInitialRoute by remember { mutableStateOf(false) }
+    LaunchedEffect(currentRoute) {
+        if (hasSeenInitialRoute) {
+            bufferingOverlayController.onTransientInteraction("route_navigation")
+        } else {
+            hasSeenInitialRoute = true
+        }
+    }
+    var hasSeenInitialIme by remember { mutableStateOf(false) }
+    LaunchedEffect(isImeVisible) {
+        if (hasSeenInitialIme) {
+            bufferingOverlayController.onTransientInteraction(if (isImeVisible) "keyboard_open" else "keyboard_close")
+        } else {
+            hasSeenInitialIme = true
+        }
+    }
+    var hasSeenInitialFullPlayer by remember { mutableStateOf(false) }
+    LaunchedEffect(isFullPlayerVisible) {
+        if (hasSeenInitialFullPlayer) {
+            bufferingOverlayController.onTransientInteraction("full_player_toggle")
+        } else {
+            hasSeenInitialFullPlayer = true
+        }
+    }
+    val bufferingNestedScrollConnection = remember(bufferingOverlayController) {
+        object : androidx.compose.ui.input.nestedscroll.NestedScrollConnection {
+            override fun onPreScroll(
+                available: androidx.compose.ui.geometry.Offset,
+                source: androidx.compose.ui.input.nestedscroll.NestedScrollSource
+            ): androidx.compose.ui.geometry.Offset {
+                if (available.x != 0f || available.y != 0f) {
+                    bufferingOverlayController.onTransientInteraction("nested_scroll")
+                }
+                return androidx.compose.ui.geometry.Offset.Zero
+            }
+
+            override suspend fun onPreFling(
+                available: androidx.compose.ui.unit.Velocity
+            ): androidx.compose.ui.unit.Velocity {
+                if (available.x != 0f || available.y != 0f) {
+                    bufferingOverlayController.onContinuousInteractionStarted("scroll_fling")
+                }
+                return androidx.compose.ui.unit.Velocity.Zero
+            }
+
+            override suspend fun onPostFling(
+                consumed: androidx.compose.ui.unit.Velocity,
+                available: androidx.compose.ui.unit.Velocity
+            ): androidx.compose.ui.unit.Velocity {
+                bufferingOverlayController.onContinuousInteractionEnded("scroll_fling")
+                return androidx.compose.ui.unit.Velocity.Zero
+            }
+        }
+    }
 
     CompositionLocalProvider(
         LocalLiquidGlassEnabled provides effectiveLiquidGlass,
@@ -210,23 +428,133 @@ fun MainScreen(
         LocalBrandColor provides AccentWhite,
         LocalSeekbarStyle provides settingsState.seekbarStyle,
         LocalPerformanceModeEnabled provides effectivePerformanceMode,
-        LocalSongContextMenu provides { song -> contextMenuSong = song }
+        LocalReducedMotionEnabled provides isReducedMotion,
+        LocalAppBackdrop provides appBackdrop,
+        LocalSongContextMenu provides { song -> contextMenuSong = song },
+        LocalAdaptiveNavController provides adaptiveNavController,
+        com.lofiq.ui.components.LocalBufferingInteractionReporter provides { reason ->
+            bufferingOverlayController.onTransientInteraction(reason)
+        }
     ) {
         Box(
             modifier = modifier
                 .fillMaxSize()
                 .background(BackgroundBlack)
+                .pointerInput(bufferingOverlayController) {
+                    awaitPointerEventScope {
+                        var pointerCurrentlyDown = false
+                        while (true) {
+                            val event = awaitPointerEvent(PointerEventPass.Initial)
+                            val anyPressed = event.changes.any { it.pressed }
+                            if (anyPressed) {
+                                if (!pointerCurrentlyDown) {
+                                    pointerCurrentlyDown = true
+                                    bufferingOverlayController.onContinuousInteractionStarted("pointer_touch")
+                                } else if (event.changes.any { it.position != it.previousPosition }) {
+                                    bufferingOverlayController.onTransientInteraction("pointer_move")
+                                }
+                            } else if (pointerCurrentlyDown) {
+                                pointerCurrentlyDown = false
+                                bufferingOverlayController.onContinuousInteractionEnded("pointer_touch")
+                            }
+                        }
+                    }
+                }
         ) {
-        // Dynamic Atmospheric Song Theme Backdrop
+        val isOnboardingVisible = onboardingState.gateState == com.lofiq.feature.onboarding.OnboardingGateState.SHOW_ONBOARDING
+        var fullPlayerAccentColor by remember { mutableStateOf<Color?>(null) }
+        LaunchedEffect(isFullPlayerVisible, currentSong?.id) {
+            if (!isFullPlayerVisible || currentSong == null) {
+                fullPlayerAccentColor = null
+            }
+        }
+        val showCenteredRhythmPulse = bufferingUiState.showCenteredPulse && !isOnboardingVisible
+        val supportsRenderEffectBlur = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S
+        val targetBufferingBlur = com.lofiq.ui.components.computeBufferingBlurTargetDp(
+            isBuffering = showCenteredRhythmPulse,
+            supportsRenderEffectBlur = supportsRenderEffectBlur,
+            reduceMotion = effectivePerformanceMode || isReducedMotion
+        )
+        val animatedBufferingBlurState = animateDpAsState(
+            targetValue = targetBufferingBlur,
+            animationSpec = tween(durationMillis = if (targetBufferingBlur > 0.dp) 260 else 150),
+            label = "bufferingBackdropBlur"
+        )
+        val veilAlphaState = animateFloatAsState(
+            targetValue = when {
+                !showCenteredRhythmPulse -> 0f
+                targetBufferingBlur > 0.dp -> 0.08f
+                else -> 0.16f
+            },
+            animationSpec = tween(durationMillis = if (showCenteredRhythmPulse) 240 else 140),
+            label = "rhythmPulseVeilAlpha"
+        )
+        val onboardingBlurTarget = if (
+            isOnboardingVisible &&
+            !effectivePerformanceMode &&
+            supportsRenderEffectBlur
+        ) {
+            18.dp
+        } else {
+            0.dp
+        }
+        // Keep static onboarding blur via Modifier.blur when onboarding modal is open, and drive dynamic
+        // buffering blur strictly inside graphicsLayer so blur ramp causes 0 MainScreen recompositions.
+        val backgroundBlurModifier = when {
+            onboardingBlurTarget > 0.dp -> Modifier.blur(
+                radius = onboardingBlurTarget,
+                edgeTreatment = BlurredEdgeTreatment.Unbounded
+            )
+            supportsRenderEffectBlur -> Modifier.graphicsLayer {
+                val radiusPx = animatedBufferingBlurState.value.toPx()
+                renderEffect = if (radiusPx > 0.5f) {
+                    android.graphics.RenderEffect.createBlurEffect(
+                        radiusPx,
+                        radiusPx,
+                        android.graphics.Shader.TileMode.DECAL
+                    ).asComposeRenderEffect()
+                } else {
+                    null
+                }
+            }
+            else -> Modifier
+        }
+
+        val focusManager = LocalFocusManager.current
+        val keyboardController = LocalSoftwareKeyboardController.current
+        LaunchedEffect(isFullPlayerVisible, isOnboardingVisible) {
+            if (isFullPlayerVisible || isOnboardingVisible) {
+                focusManager.clearFocus(force = true)
+                keyboardController?.hide()
+            }
+        }
+
+        // Shared Level A Backdrop Source: Ambient atmosphere + primary page content (never wraps floating overlays)
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .then(
+                    if (shouldRecordAppBackdrop) Modifier.layerBackdrop(appBackdrop) else Modifier
+                )
+                .then(
+                    if (isFullPlayerVisible || isOnboardingVisible) Modifier.clearAndSetSemantics {} else Modifier
+                )
+                .then(backgroundBlurModifier)
+        ) {
+        // Dynamic Atmospheric Song Theme Backdrop (paused cleanly when Full Player covers viewport or app stops)
         AmbientAppAtmosphere(
-            currentSong = currentSong
+            currentSong = currentSong,
+            isActive = !isFullPlayerVisible && isAppForegroundStarted
         )
 
         // Fullscreen edge-to-edge content: screens scroll seamlessly behind floating controls
         NavHost(
             navController = navController,
             startDestination = NavScreen.HOME.route,
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier
+                .fillMaxSize()
+                .nestedScroll(bufferingNestedScrollConnection)
+                .nestedScroll(adaptiveNavController.nestedScrollConnection),
             enterTransition = {
                 val fromRoute = initialState.destination.route
                 val toRoute = targetState.destination.route
@@ -299,7 +627,19 @@ fun MainScreen(
                     onOpenListenTogether = {
                         listenTogetherInitialMode = ListenTogetherMode.JOIN
                         showListenTogetherSheet = true
-                    }
+                    },
+                    onNavigateToDownloads = {
+                        openDownloadsSignal++
+                        navController.navigate(NavScreen.LIBRARY.route) {
+                            popUpTo(NavScreen.HOME.route) { saveState = true }
+                            launchSingleTop = true
+                            restoreState = true
+                        }
+                    },
+                    onNavigateToLocalMusic = {
+                        navController.navigate("local_music")
+                    },
+                    personalizationUpdate = personalizationUpdate
                 )
             }
             composable(NavScreen.LIBRARY.route) {
@@ -309,7 +649,8 @@ fun MainScreen(
                     },
                     onNavigateToSettings = {
                         navController.navigate("settings")
-                    }
+                    },
+                    openDownloadsSignal = openDownloadsSignal
                 )
             }
             composable(NavScreen.SEARCH.route) {
@@ -328,7 +669,7 @@ fun MainScreen(
                     onNavigateToEqualizer = { navController.navigate("equalizer") },
                     onNavigateToDiagnostics = { navController.navigate("resolver_diagnostics") },
                     onNavigateToLocalMusic = { navController.navigate("local_music") },
-                    onNavigateToAppearance = { navController.navigate("appearance_theme") },
+                    onNavigateToAppearance = { navController.navigate("app_icon_theme") },
                     onNavigateToDeveloper = { navController.navigate("developer") },
                     hasActiveSong = currentSong != null
                 )
@@ -356,25 +697,30 @@ fun MainScreen(
                     onNavigateToEqualizer = { navController.navigate("equalizer") },
                     onNavigateToLocalMusic = { navController.navigate("local_music") },
                     onNavigateToDiagnostics = { navController.navigate("resolver_diagnostics") },
-                    onNavigateToAppearance = { navController.navigate("appearance_theme") },
+                    onNavigateToAppearance = { navController.navigate("app_icon_theme") },
                     onNavigateToSeekbarStyle = { navController.navigate("seekbar_style") },
+                    onNavigateToMusicPreferences = { navController.navigate("music_preferences") },
                     onNavigateToDeveloper = { navController.navigate("developer") },
                     hasActiveSong = currentSong != null
+                )
+            }
+            composable("music_preferences") {
+                com.lofiq.feature.onboarding.MusicPreferencesScreen(
+                    onNavigateBack = { navController.popBackStack() },
+                    onPreferencesSaved = { langs, artists ->
+                        val nextRev = ++personalizationRevision
+                        personalizationUpdate = nextRev to (langs to artists)
+                    },
+                    viewModel = onboardingViewModel
                 )
             }
             composable("developer") {
                 DeveloperScreen(
                     onNavigateBack = { navController.popBackStack() },
-                    onNavigateToDiagnostics = { navController.navigate("resolver_diagnostics") },
+                    onNavigateToDiagnostics = if (com.lofiq.BuildConfig.DEBUG) {
+                        { navController.navigate("resolver_diagnostics") }
+                    } else null,
                     hasActiveSong = currentSong != null
-                )
-            }
-            composable("appearance_theme") {
-                AppearanceThemeScreen(
-                    onNavigateBack = { navController.popBackStack() },
-                    onNavigateToAppIconTheme = { navController.navigate("app_icon_theme") },
-                    onNavigateToSeekbarStyle = { navController.navigate("seekbar_style") },
-                    viewModel = settingsViewModel
                 )
             }
             composable("seekbar_style") {
@@ -403,138 +749,148 @@ fun MainScreen(
                 )
             }
             composable("resolver_diagnostics") {
-                androidx.media3.common.util.UnstableApi::class.java.let {
-                    com.lofiq.feature.debug.ResolverDiagnosticsScreen(
-                        onNavigateBack = { navController.popBackStack() }
-                    )
+                if (com.lofiq.BuildConfig.DEBUG) {
+                    androidx.media3.common.util.UnstableApi::class.java.let {
+                        com.lofiq.feature.debug.ResolverDiagnosticsScreen(
+                            onNavigateBack = { navController.popBackStack() }
+                        )
+                    }
+                } else {
+                    LaunchedEffect(Unit) {
+                        navController.popBackStack()
+                    }
                 }
             }
         }
+        } // End Shared Level A Backdrop Source
 
-        // Floating Bottom Controls Overlay (MiniPlayer + Frosted Capsule BottomNavBar)
-        val isBottomBarRoute = !isFullPlayerVisible
+        // Shared Adaptive Liquid Glass Bottom Controls (isolated from MainScreen root recomposition)
+        if (onboardingState.gateState == com.lofiq.feature.onboarding.OnboardingGateState.COMPLETED) {
+            AdaptiveBottomControlsOverlay(
+                adaptiveNavController = adaptiveNavController,
+                navController = navController,
+                currentRoute = currentRoute,
+                hasActiveSong = currentSong != null,
+                isFullPlayerVisible = isFullPlayerVisible,
+                effectivePerformanceMode = effectivePerformanceMode,
+                userAvatarUrl = userAccount.avatarUrl,
+                isLoggedIn = userAccount.isLoggedIn,
+                playbackEngine = playbackEngine,
+                activeSyncManager = activeSyncManager,
+                onExpandFullPlayer = { isFullPlayerVisible = true },
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+            )
+        }
 
-        Column(
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .fillMaxWidth()
+        // First-launch Mandatory Centered Liquid Glass Music Preferences Modal (bootstraps legacy multi-language users)
+        if (onboardingState.gateState == com.lofiq.feature.onboarding.OnboardingGateState.CHECKING) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(BackgroundBlack.copy(alpha = 0.72f))
+            )
+        }
+        AnimatedVisibility(
+            visible = isOnboardingVisible,
+            enter = fadeIn(tween(220)) + scaleIn(initialScale = 0.95f, animationSpec = tween(220)),
+            exit = fadeOut(tween(180)) + scaleOut(targetScale = 0.96f, animationSpec = tween(180))
         ) {
-            // Persistent Mini Player above Bottom Nav Bar with fluid shared-element entrance/exit
-            AnimatedVisibility(
-                visible = currentSong != null && !isFullPlayerVisible,
-                enter = if (effectivePerformanceMode) {
-                    slideInVertically(initialOffsetY = { it }) + fadeIn(tween(150))
-                } else {
-                    slideInVertically(
-                        initialOffsetY = { it },
-                        animationSpec = spring(dampingRatio = androidx.compose.animation.core.Spring.DampingRatioLowBouncy, stiffness = androidx.compose.animation.core.Spring.StiffnessMediumLow)
-                    ) + fadeIn(tween(220))
+            com.lofiq.feature.onboarding.MusicOnboardingScreen(
+                onFinished = { langs, artists ->
+                    val nextRev = ++personalizationRevision
+                    personalizationUpdate = nextRev to (langs to artists)
                 },
-                exit = if (effectivePerformanceMode) {
-                    slideOutVertically(targetOffsetY = { it }) + fadeOut(tween(120))
-                } else {
-                    slideOutVertically(
-                        targetOffsetY = { it },
-                        animationSpec = tween(180)
-                    ) + fadeOut(tween(180))
-                }
-            ) {
-                MiniPlayer(
-                    playbackEngine = playbackEngine,
-                    onClick = { isFullPlayerVisible = true },
-                    onDismiss = {
-                        val isSyncConnected = activeSyncManager.syncState.value is com.lofiq.feature.sync.ListenTogetherState.Connected
-                        if (isSyncConnected) {
-                            activeSyncManager.leaveRoom()
-                        }
-                        playbackEngine.stop()
-                    },
-                    modifier = if (!isBottomBarRoute) {
-                        Modifier
-                            .navigationBarsPadding()
-                            .padding(bottom = 16.dp)
-                    } else {
-                        Modifier
-                    }
-                )
-            }
-
-            // Bottom Navigation Bar (Home, Library, Search, Profile)
-            if (isBottomBarRoute) {
-                BottomNavBar(
-                    currentRoute = currentRoute,
-                    onNavigate = { screen ->
-                        if (screen == NavScreen.HOME) {
-                            if (currentRoute == NavScreen.HOME.route) {
-                                navController.popBackStack(NavScreen.HOME.route, inclusive = false)
-                            } else {
-                                navController.navigate(NavScreen.HOME.route) {
-                                    popUpTo(navController.graph.findStartDestination().id) {
-                                        inclusive = false
-                                        saveState = false
-                                    }
-                                    launchSingleTop = true
-                                    restoreState = false
-                                }
-                                navController.popBackStack(NavScreen.HOME.route, inclusive = false)
-                            }
-                        } else {
-                            if (currentRoute == screen.route) {
-                                navController.popBackStack(screen.route, inclusive = false)
-                            } else {
-                                navController.navigate(screen.route) {
-                                    popUpTo(navController.graph.findStartDestination().id) {
-                                        saveState = true
-                                    }
-                                    launchSingleTop = true
-                                    restoreState = true
-                                }
-                            }
-                        }
-                    },
-                    userAvatarUrl = userAccount.avatarUrl,
-                    isLoggedIn = userAccount.isLoggedIn
-                )
-            }
+                viewModel = onboardingViewModel
+            )
         }
 
         // Animated Fullscreen Player Overlay with fluid spring physics & shared-element feel
         AnimatedVisibility(
             visible = isFullPlayerVisible && currentSong != null,
-            enter = if (effectivePerformanceMode) {
-                slideInVertically(initialOffsetY = { it }, animationSpec = tween(240)) + fadeIn(tween(200))
-            } else {
-                slideInVertically(
+            enter = when {
+                isReducedMotion -> EnterTransition.None
+                effectivePerformanceMode -> slideInVertically(initialOffsetY = { it }, animationSpec = tween(240)) + fadeIn(tween(200))
+                else -> slideInVertically(
                     initialOffsetY = { it },
                     animationSpec = spring(dampingRatio = 0.85f, stiffness = androidx.compose.animation.core.Spring.StiffnessMediumLow)
                 ) + fadeIn(tween(260))
             },
-            exit = if (effectivePerformanceMode) {
-                slideOutVertically(targetOffsetY = { it }, animationSpec = tween(180)) + fadeOut(tween(150))
-            } else {
-                slideOutVertically(
+            exit = when {
+                isReducedMotion -> ExitTransition.None
+                effectivePerformanceMode -> slideOutVertically(targetOffsetY = { it }, animationSpec = tween(180)) + fadeOut(tween(150))
+                else -> slideOutVertically(
                     targetOffsetY = { it },
                     animationSpec = spring(dampingRatio = 0.95f, stiffness = androidx.compose.animation.core.Spring.StiffnessMedium)
                 ) + fadeOut(tween(220))
             }
         ) {
-            FullPlayerSheet(
-                playbackEngine = playbackEngine,
-                sleepTimerManager = sleepTimerManager,
-                effectsController = effectsController,
-                downloadManager = downloadManager,
-                libraryRepository = libraryRepository,
-                musicRepository = musicRepository,
-                syncManager = activeSyncManager,
-                seekbarStyle = settingsState.seekbarStyle,
-                onSeekbarStyleChange = { settingsViewModel.setSeekbarStyle(it) },
-                onOpenEqualizer = {
-                    isFullPlayerVisible = false
-                    navController.navigate("equalizer")
-                },
-                onDismiss = { isFullPlayerVisible = false }
-            )
+            val fullPlayerBlurModifier = if (supportsRenderEffectBlur) {
+                Modifier.graphicsLayer {
+                    val radiusPx = animatedBufferingBlurState.value.toPx()
+                    clip = radiusPx > 0.5f
+                    renderEffect = if (radiusPx > 0.5f) {
+                        android.graphics.RenderEffect.createBlurEffect(
+                            radiusPx,
+                            radiusPx,
+                            android.graphics.Shader.TileMode.CLAMP
+                        ).asComposeRenderEffect()
+                    } else {
+                        null
+                    }
+                }
+            } else {
+                Modifier
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .nestedScroll(bufferingNestedScrollConnection)
+                    .then(fullPlayerBlurModifier)
+            ) {
+                FullPlayerSheet(
+                    playbackEngine = playbackEngine,
+                    sleepTimerManager = sleepTimerManager,
+                    effectsController = effectsController,
+                    downloadManager = downloadManager,
+                    libraryRepository = libraryRepository,
+                    musicRepository = musicRepository,
+                    syncManager = activeSyncManager,
+                    seekbarStyle = settingsState.seekbarStyle,
+                    onSeekbarStyleChange = { settingsViewModel.setSeekbarStyle(it) },
+                    onOpenEqualizer = {
+                        isFullPlayerVisible = false
+                        navController.navigate("equalizer")
+                    },
+                    onActiveAccentColorChange = { fullPlayerAccentColor = it },
+                    onDismiss = { isFullPlayerVisible = false }
+                )
+            }
         }
+
+        // Smooth non-blocking contrast veil & single centered Rhythm Pulse indicator across all screens + Full Player
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .drawBehind {
+                    val alpha = veilAlphaState.value
+                    if (alpha > 0.002f) {
+                        drawRect(Color.Black.copy(alpha = alpha))
+                    }
+                }
+        )
+
+        com.lofiq.ui.components.RhythmPulseIndicator(
+            visible = showCenteredRhythmPulse,
+            accentColor = if (isFullPlayerVisible) {
+                fullPlayerAccentColor ?: settingsState.activeBrandColor
+            } else {
+                settingsState.activeBrandColor
+            },
+            floatingLevelA = effectiveLiquidGlass && isGlassRenderEffectSupported() && !isFullPlayerVisible,
+            modifier = Modifier.align(Alignment.Center)
+        )
 
         // Listen Together Bottom Sheet (Triggered from Quick Pill or Other Entry Points)
         if (showListenTogetherSheet) {
@@ -767,6 +1123,93 @@ fun MainScreen(
                 }
             )
         }
+        // Global Compact Animated Liquid Glass Offline Warning (~3.5s) / Back Online Popup + Subtle Offline Pill
+        val status = connectivityState.status
+        val isOfflineOrLimited = status == com.lofiq.core.common.NetworkConnectivityStatus.OFFLINE ||
+            status == com.lofiq.core.common.NetworkConnectivityStatus.LIMITED_UNVALIDATED
+        val isReconnectedNotice = status == com.lofiq.core.common.NetworkConnectivityStatus.RECONNECTED
+        val showTransientPopup = !isOnboardingVisible && (isOfflineToastVisible || isReconnectedNotice)
+        val showSubtleOfflinePill = !isOnboardingVisible &&
+            !showTransientPopup &&
+            (isWaitingForNetwork || (isOfflineOrLimited && !isFullPlayerVisible && currentRoute != "settings"))
+
+        Box(
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .fillMaxWidth()
+                .statusBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+            contentAlignment = Alignment.TopCenter
+        ) {
+            com.lofiq.ui.components.NetworkConnectivityBanner(
+                visible = showTransientPopup,
+                status = status,
+                isWaitingForPlaybackRecovery = isWaitingForNetwork && !isReconnectedNotice,
+                floatingLevelA = effectiveLiquidGlass && isGlassRenderEffectSupported() && !isFullPlayerVisible,
+                compactMode = true,
+                onRetry = {
+                    val updated = playbackEngine.refreshConnectivityState()
+                    if (updated.isOnlineAndValidated) {
+                        playbackEngine.retryPendingNetworkRecovery(forceImmediate = true)
+                    }
+                },
+                onListenOffline = {
+                    isOfflineToastVisible = false
+                    isFullPlayerVisible = false
+                    openDownloadsSignal++
+                    navController.navigate(NavScreen.LIBRARY.route) {
+                        popUpTo(NavScreen.HOME.route) { saveState = true }
+                        launchSingleTop = true
+                        restoreState = true
+                    }
+                },
+                onOpenInternetSettings = {
+                    com.lofiq.core.common.NetworkConnectivityUiHelper.openInternetSettings(context)
+                },
+                onDismiss = {
+                    if (isReconnectedNotice) {
+                        playbackEngine.acknowledgeReconnectedNotice()
+                    } else {
+                        isOfflineToastVisible = false
+                    }
+                }
+            )
+
+            com.lofiq.ui.components.PersistentOfflineIndicatorPill(
+                visible = showSubtleOfflinePill,
+                isWaitingForPlaybackRecovery = isWaitingForNetwork,
+                floatingLevelA = effectiveLiquidGlass && isGlassRenderEffectSupported() && !isFullPlayerVisible,
+                onClick = {
+                    if (isWaitingForNetwork) {
+                        val updated = playbackEngine.refreshConnectivityState()
+                        if (updated.isOnlineAndValidated) {
+                            playbackEngine.retryPendingNetworkRecovery(forceImmediate = true)
+                        } else {
+                            com.lofiq.core.common.NetworkConnectivityUiHelper.openInternetSettings(context)
+                        }
+                    } else {
+                        isOfflineToastVisible = true
+                    }
+                }
+            )
+        }
+
+        SnackbarHost(
+            hostState = playbackErrorSnackbarHostState,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp, vertical = if (currentSong != null) 156.dp else 92.dp)
+        ) { data ->
+            Snackbar(
+                snackbarData = data,
+                containerColor = Color(0xFF1E1E26),
+                contentColor = Color.White,
+                actionColor = settingsState.activeBrandColor,
+                shape = RoundedCornerShape(16.dp)
+            )
+        }
+
         // Global Song Context Menu Bottom Sheet
         if (contextMenuSong != null) {
             SongContextMenuSheet(
@@ -776,6 +1219,394 @@ fun MainScreen(
                 onDismiss = { contextMenuSong = null }
             )
         }
+
+        // Global Liquid Glass Database Migration / Recovery Protection Dialog (Never auto-deletes user data)
+        if (databaseHealthTracker != null) {
+            val dbHealth by databaseHealthTracker.state.collectAsStateWithLifecycle()
+            val dbDismissed by databaseHealthTracker.dismissedForSession.collectAsStateWithLifecycle()
+            var confirmCorruptReset by remember(dbHealth.updatedAtMs) { mutableStateOf(false) }
+
+            if (dbHealth.isDegraded && !dbDismissed) {
+                GlassDialog(
+                    onDismissRequest = { databaseHealthTracker.dismissNoticeForSession() },
+                    title = dbHealth.title,
+                    confirmButton = {
+                        val accentColor = settingsState.activeBrandColor
+                        val accentContent = if (accentColor.luminance() > 0.5f) Color.Black else Color.White
+                        if (confirmCorruptReset && dbHealth.requiresExplicitResetConfirmation) {
+                            GlassButton(
+                                onClick = {
+                                    coroutineScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                                        val ok = databaseRecoveryManager?.executeUserAuthorizedDatabaseReset(userConfirmed = true) == true
+                                        if (ok) {
+                                            databaseHealthTracker.clearForRetry()
+                                        }
+                                        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                                            confirmCorruptReset = false
+                                            Toast.makeText(
+                                                context,
+                                                if (ok) "Damaged library index cleared. Your downloaded audio files are preserved." else "Could not reset database.",
+                                                Toast.LENGTH_LONG
+                                            ).show()
+                                        }
+                                    }
+                                },
+                                isPrimary = true,
+                                accentColor = Color(0xFFEF4444),
+                                modifier = Modifier.height(42.dp)
+                            ) {
+                                Text("Confirm Reset Index", fontWeight = FontWeight.Bold, fontSize = 13.sp, color = Color.White)
+                            }
+                        } else if (dbHealth.canRetry) {
+                            GlassButton(
+                                onClick = {
+                                    coroutineScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                                        val ok = databaseRecoveryManager?.verifyDatabaseHealth(databaseHealthTracker)
+                                            ?: run {
+                                                databaseHealthTracker.clearForRetry()
+                                                true
+                                            }
+                                        if (ok) {
+                                            downloadManager?.reconcileDownloadsSync()
+                                        }
+                                        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                                            Toast.makeText(
+                                                context,
+                                                if (ok) "Local library storage restored." else "Library storage still unavailable.",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                        }
+                                    }
+                                },
+                                isPrimary = true,
+                                accentColor = accentColor,
+                                modifier = Modifier.height(42.dp)
+                            ) {
+                                Text("Retry", fontWeight = FontWeight.Bold, fontSize = 13.5.sp, color = accentContent)
+                            }
+                        } else {
+                            GlassButton(
+                                onClick = { databaseHealthTracker.dismissNoticeForSession() },
+                                isPrimary = true,
+                                accentColor = accentColor,
+                                modifier = Modifier.height(42.dp)
+                            ) {
+                                Text("Continue Safely", fontWeight = FontWeight.Bold, fontSize = 13.5.sp, color = accentContent)
+                            }
+                        }
+                    },
+                    dismissButton = {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (!confirmCorruptReset && dbHealth.requiresExplicitResetConfirmation && databaseRecoveryManager != null) {
+                                GlassButton(
+                                    onClick = { confirmCorruptReset = true },
+                                    preset = GlassPreset.SUBTLE,
+                                    modifier = Modifier.height(42.dp)
+                                ) {
+                                    Text("Reset Index...", fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = Color(0xFFEF4444))
+                                }
+                            }
+                            GlassButton(
+                                onClick = { databaseHealthTracker.dismissNoticeForSession() },
+                                preset = GlassPreset.SUBTLE,
+                                modifier = Modifier.height(42.dp)
+                            ) {
+                                Text("Dismiss", fontWeight = FontWeight.SemiBold, fontSize = 13.5.sp, color = TextSecondary)
+                            }
+                        }
+                    }
+                ) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Text(
+                            text = if (confirmCorruptReset) {
+                                "Resetting only rebuilds the damaged SQLite database after saving a quarantine copy. Downloaded tracks in Music/LofiQ and Local Music files are NEVER deleted."
+                            } else {
+                                dbHealth.message
+                            },
+                            color = TextSecondary,
+                            fontSize = 13.sp,
+                            lineHeight = 19.sp
+                        )
+                        if (dbHealth.hasBackupCopy && !confirmCorruptReset) {
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Text(
+                                text = "Local recovery backup copy preserved in app-private storage.",
+                                color = TextPrimary.copy(alpha = 0.8f),
+                                fontSize = 11.5.sp
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Global Liquid Glass Offline Action Dialog (Song / Online Feature Guard)
+        val activeOfflinePrompt = offlineActionPrompt
+        if (activeOfflinePrompt != null) {
+            val songTitle = activeOfflinePrompt.song?.title
+            val dialogMessage = activeOfflinePrompt.customMessage ?: if (!songTitle.isNullOrBlank()) {
+                "“$songTitle” isn’t downloaded for offline playback. Connect to Wi-Fi or mobile data to stream it, or listen to your downloaded and local tracks."
+            } else {
+                "Connect to Wi-Fi or mobile data to use this online feature."
+            }
+            com.lofiq.ui.components.OfflineActionDialog(
+                title = activeOfflinePrompt.title,
+                message = dialogMessage,
+                accentColor = settingsState.activeBrandColor,
+                onDismiss = { playbackEngine.dismissOfflineActionPrompt() },
+                onTryAgain = { playbackEngine.retryOfflineActionPrompt() },
+                onListenOffline = {
+                    playbackEngine.dismissOfflineActionPrompt()
+                    isFullPlayerVisible = false
+                    openDownloadsSignal++
+                    navController.navigate(NavScreen.LIBRARY.route) {
+                        popUpTo(NavScreen.HOME.route) { saveState = true }
+                        launchSingleTop = true
+                        restoreState = true
+                    }
+                },
+                onOpenInternetSettings = {
+                    com.lofiq.core.common.NetworkConnectivityUiHelper.openInternetSettings(context)
+                }
+            )
+        }
     }
 }
+}
+
+@Composable
+private fun AdaptiveBottomControlsOverlay(
+    adaptiveNavController: AdaptiveNavigationController,
+    navController: androidx.navigation.NavHostController,
+    currentRoute: String,
+    hasActiveSong: Boolean,
+    isFullPlayerVisible: Boolean,
+    effectivePerformanceMode: Boolean,
+    userAvatarUrl: String?,
+    isLoggedIn: Boolean,
+    playbackEngine: PlaybackEngine,
+    activeSyncManager: com.lofiq.feature.sync.ListenTogetherManager,
+    onExpandFullPlayer: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val navMode = adaptiveNavController.currentMode
+    val compactTarget = adaptiveNavController.compactNavTarget
+    val reduceMotion = LocalReducedMotionEnabled.current
+    val compactFraction by animateFloatAsState(
+        targetValue = if (navMode == AdaptiveNavMode.COMPACT) 1f else 0f,
+        animationSpec = when {
+            reduceMotion -> snap()
+            effectivePerformanceMode -> tween(durationMillis = 150)
+            else -> spring(
+                dampingRatio = 0.84f,
+                stiffness = Spring.StiffnessMediumLow
+            )
+        },
+        label = "adaptiveNavCompactFraction"
+    )
+
+    val navigateToHomeRoot: () -> Unit = remember(currentRoute, navController, adaptiveNavController) {
+        {
+            val onHomeRoot = currentRoute == NavScreen.HOME.route && !adaptiveNavController.hasCompactLock("home_detail")
+            adaptiveNavController.onHomeButtonActivated(isCurrentlyOnHomeRoot = onHomeRoot)
+            if (currentRoute != NavScreen.HOME.route) {
+                navController.navigate(NavScreen.HOME.route) {
+                    popUpTo(navController.graph.findStartDestination().id) {
+                        inclusive = false
+                        saveState = false
+                    }
+                    launchSingleTop = true
+                    restoreState = false
+                }
+                navController.popBackStack(NavScreen.HOME.route, inclusive = false)
+            }
+        }
+    }
+
+    val navigateToLibraryRoot: () -> Unit = remember(currentRoute, navController, adaptiveNavController) {
+        {
+            adaptiveNavController.notifyReturnLibraryRequested()
+            if (currentRoute != NavScreen.LIBRARY.route) {
+                val poppedExisting = navController.previousBackStackEntry?.destination?.route == NavScreen.LIBRARY.route &&
+                    navController.popBackStack()
+                if (!poppedExisting) {
+                    navController.navigate(NavScreen.LIBRARY.route) {
+                        popUpTo(navController.graph.findStartDestination().id) {
+                            saveState = true
+                        }
+                        launchSingleTop = true
+                        restoreState = true
+                    }
+                }
+            }
+        }
+    }
+
+    val navigateToSearchRoot: () -> Unit = remember(currentRoute, navController, adaptiveNavController) {
+        {
+            adaptiveNavController.expandFromUserAction()
+            if (currentRoute == NavScreen.SEARCH.route || currentRoute.startsWith("search_query")) {
+                adaptiveNavController.notifySearchFocusRequested()
+            } else {
+                navController.navigate(NavScreen.SEARCH.route) {
+                    popUpTo(navController.graph.findStartDestination().id) {
+                        saveState = true
+                    }
+                    launchSingleTop = true
+                    restoreState = true
+                }
+            }
+        }
+    }
+
+    AnimatedVisibility(
+        visible = navMode != AdaptiveNavMode.HIDDEN,
+        enter = if (effectivePerformanceMode) {
+            fadeIn(tween(130))
+        } else {
+            slideInVertically(initialOffsetY = { it }) + fadeIn(tween(200))
+        },
+        exit = if (effectivePerformanceMode) {
+            fadeOut(tween(110))
+        } else {
+            slideOutVertically(targetOffsetY = { it }) + fadeOut(tween(160))
+        },
+        modifier = modifier
+    ) {
+        val density = LocalDensity.current
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 10.dp)
+        ) {
+            val totalWidth = maxWidth
+            val hasMiniPlayer = hasActiveSong && !isFullPlayerVisible
+            val expandedMiniHeight = 66.dp
+            val stackedGap = 8.dp
+            val expandedTotalHeight = if (hasMiniPlayer) {
+                EXPANDED_NAV_HEIGHT + stackedGap + expandedMiniHeight
+            } else {
+                EXPANDED_NAV_HEIGHT
+            }
+
+            // Keep outer height stable during compactFraction morph so collapse/expand doesn't remeasure ancestor bounds per frame.
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(expandedTotalHeight),
+                contentAlignment = Alignment.BottomStart
+            ) {
+                val onTabNavigate: (NavScreen) -> Unit = remember(currentRoute, navController, adaptiveNavController, navigateToHomeRoot) {
+                    { screen ->
+                        adaptiveNavController.expandFromUserAction()
+                        if (screen == NavScreen.HOME) {
+                            navigateToHomeRoot()
+                        } else {
+                            if (currentRoute == screen.route) {
+                                navController.popBackStack(screen.route, inclusive = false)
+                            } else {
+                                navController.navigate(screen.route) {
+                                    popUpTo(navController.graph.findStartDestination().id) {
+                                        saveState = true
+                                    }
+                                    launchSingleTop = true
+                                    restoreState = true
+                                }
+                            }
+                        }
+                    }
+                }
+                val compactButtonAction = if (compactTarget == NavScreen.LIBRARY) navigateToLibraryRoot else navigateToHomeRoot
+
+                BottomNavBar(
+                    currentRoute = currentRoute,
+                    onNavigate = onTabNavigate,
+                    userAvatarUrl = userAvatarUrl,
+                    isLoggedIn = isLoggedIn,
+                    compactFraction = compactFraction,
+                    compactTarget = compactTarget,
+                    onCompactHomeClick = compactButtonAction,
+                    availableWidth = totalWidth,
+                    applyOuterPadding = false,
+                    modifier = Modifier.align(Alignment.BottomStart)
+                )
+
+                val compactMiniWidth = computeCompactMiniPlayerWidthDp(
+                    totalWidthDp = totalWidth.value,
+                    buttonSizeDp = COMPACT_HOME_BUTTON_SIZE.value,
+                    gapDp = COMPACT_NAV_GAP.value
+                ).dp
+                val miniWidth = lerp(totalWidth, compactMiniWidth, compactFraction)
+                val miniOffsetX = with(density) {
+                    lerp(0.dp, COMPACT_HOME_BUTTON_SIZE + COMPACT_NAV_GAP, compactFraction).roundToPx()
+                }
+                val miniOffsetY = with(density) {
+                    lerp(-(EXPANDED_NAV_HEIGHT + stackedGap), 0.dp, compactFraction).roundToPx()
+                }
+
+                AnimatedVisibility(
+                    visible = hasMiniPlayer,
+                    enter = if (effectivePerformanceMode) {
+                        slideInVertically(initialOffsetY = { it }) + fadeIn(tween(150))
+                    } else {
+                        slideInVertically(
+                            initialOffsetY = { it },
+                            animationSpec = spring(
+                                dampingRatio = Spring.DampingRatioLowBouncy,
+                                stiffness = Spring.StiffnessMediumLow
+                            )
+                        ) + fadeIn(tween(220))
+                    },
+                    exit = if (effectivePerformanceMode) {
+                        slideOutVertically(targetOffsetY = { it }) + fadeOut(tween(120))
+                    } else {
+                        slideOutVertically(
+                            targetOffsetY = { it },
+                            animationSpec = tween(180)
+                        ) + fadeOut(tween(180))
+                    },
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .offset { IntOffset(miniOffsetX, miniOffsetY) }
+                        .width(miniWidth)
+                ) {
+                    val handleMiniPlayerDismiss: (Long?) -> Unit = remember(activeSyncManager, playbackEngine) {
+                        { expectedGeneration ->
+                            val isSyncConnected = activeSyncManager.syncState.value is com.lofiq.feature.sync.ListenTogetherState.Connected
+                            if (isSyncConnected) {
+                                activeSyncManager.leaveRoom()
+                            }
+                            if (expectedGeneration != null) {
+                                playbackEngine.stopIfSessionMatches(expectedGeneration)
+                            } else {
+                                playbackEngine.stop()
+                            }
+                        }
+                    }
+                    val onMiniDismiss = remember(handleMiniPlayerDismiss) { { handleMiniPlayerDismiss(null) } }
+                    val onMiniDismissSession = remember(handleMiniPlayerDismiss) {
+                        { expectedGeneration: Long -> handleMiniPlayerDismiss(expectedGeneration) }
+                    }
+
+                    MiniPlayer(
+                        playbackEngine = playbackEngine,
+                        onClick = onExpandFullPlayer,
+                        onDismiss = onMiniDismiss,
+                        onDismissSession = onMiniDismissSession,
+                        compactFraction = compactFraction,
+                        horizontalMargin = 0.dp,
+                        verticalMargin = 0.dp,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+
+                CompactSearchNavButton(
+                    compactFraction = compactFraction,
+                    onClick = navigateToSearchRoot,
+                    modifier = Modifier.align(Alignment.BottomEnd)
+                )
+            }
+        }
+    }
 }

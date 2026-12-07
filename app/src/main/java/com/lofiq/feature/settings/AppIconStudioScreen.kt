@@ -46,6 +46,7 @@ import com.lofiq.R
 import com.lofiq.core.common.AppIconManager
 import com.lofiq.core.common.AppIconTheme
 import com.lofiq.ui.components.LofiQLogo
+import com.lofiq.ui.components.glass.ApplyDialogWindowBackdropBlur
 import com.lofiq.ui.haptics.Haptic
 import com.lofiq.ui.haptics.rememberHaptics
 import com.lofiq.ui.theme.*
@@ -324,6 +325,7 @@ fun AppIconStudioScreen(
             AlertDialog(
                 onDismissRequest = { showRestartDialog = false },
                 title = {
+                    ApplyDialogWindowBackdropBlur()
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp)

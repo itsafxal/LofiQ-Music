@@ -1,8 +1,14 @@
 package com.lofiq.ui.components.glass
 
+import android.os.Build
+import android.view.WindowManager
+import kotlinx.coroutines.launch
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
@@ -13,7 +19,10 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.CornerBasedShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material3.*
@@ -21,19 +30,30 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.scale
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription as semanticsContentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
 import com.lofiq.ui.theme.*
 
 /**
@@ -89,12 +109,97 @@ enum class GlassPreset(
     ),
     MODAL(
         blurRadius = 30.dp,
-        bgAlpha = 0.88f,
+        bgAlpha = 0.92f,
         baseSubstrate = Color(0xFF0B0B10),
         borderAlpha = 0.40f,
         defaultCornerRadius = 28.dp,
         elevation = 24.dp
     )
+}
+
+internal data class ModalBackdropBlurSpec(
+    val enableBlurBehind: Boolean,
+    val dimAmount: Float,
+    val blurRadiusDp: Int
+)
+
+internal fun resolveModalBackdropSpec(
+    sdkInt: Int,
+    crossWindowBlurEnabled: Boolean,
+    isPerformanceMode: Boolean,
+    targetBlurRadiusDp: Int = 24,
+    dimWithBlur: Float = 0.48f,
+    dimFallback: Float = 0.76f
+): ModalBackdropBlurSpec {
+    val canBlurBehind = sdkInt >= Build.VERSION_CODES.S && crossWindowBlurEnabled && !isPerformanceMode
+    return ModalBackdropBlurSpec(
+        enableBlurBehind = canBlurBehind,
+        dimAmount = if (canBlurBehind) dimWithBlur else dimFallback,
+        blurRadiusDp = if (canBlurBehind) targetBlurRadiusDp else 0
+    )
+}
+
+/**
+ * Applies hardware-accelerated SurfaceFlinger backdrop blur behind a Dialog window on Android 12+
+ * with an efficient balanced dim fallback when blur is unavailable or Performance Mode is active.
+ * Automatically clears when the Dialog window closes so the app never remains blurred.
+ */
+@Composable
+fun ApplyDialogWindowBackdropBlur(
+    blurRadius: Dp = 24.dp,
+    dimAmountWithBlur: Float = 0.48f,
+    dimAmountFallback: Float = 0.76f
+) {
+    val view = LocalView.current
+    val context = LocalContext.current
+    val density = LocalDensity.current
+    val isPerformanceMode = LocalPerformanceModeEnabled.current
+    val dialogWindow = (view.parent as? DialogWindowProvider)?.window
+
+    DisposableEffect(dialogWindow, isPerformanceMode, blurRadius, dimAmountWithBlur, dimAmountFallback) {
+        if (dialogWindow != null) {
+            val crossWindowBlurEnabled = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                runCatching {
+                    context.getSystemService(WindowManager::class.java)?.isCrossWindowBlurEnabled == true
+                }.getOrDefault(false)
+            } else {
+                false
+            }
+            val spec = resolveModalBackdropSpec(
+                sdkInt = Build.VERSION.SDK_INT,
+                crossWindowBlurEnabled = crossWindowBlurEnabled,
+                isPerformanceMode = isPerformanceMode,
+                targetBlurRadiusDp = blurRadius.value.toInt().coerceAtLeast(1),
+                dimWithBlur = dimAmountWithBlur,
+                dimFallback = dimAmountFallback
+            )
+
+            dialogWindow.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+            val attrs = dialogWindow.attributes
+            attrs.dimAmount = spec.dimAmount
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                if (spec.enableBlurBehind) {
+                    dialogWindow.addFlags(WindowManager.LayoutParams.FLAG_BLUR_BEHIND)
+                    attrs.blurBehindRadius = with(density) { blurRadius.roundToPx() }
+                } else {
+                    dialogWindow.clearFlags(WindowManager.LayoutParams.FLAG_BLUR_BEHIND)
+                    attrs.blurBehindRadius = 0
+                }
+            }
+            dialogWindow.attributes = attrs
+        }
+
+        onDispose {
+            if (dialogWindow != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                dialogWindow.clearFlags(WindowManager.LayoutParams.FLAG_BLUR_BEHIND)
+                val attrs = dialogWindow.attributes
+                if (attrs.blurBehindRadius != 0) {
+                    attrs.blurBehindRadius = 0
+                    dialogWindow.attributes = attrs
+                }
+            }
+        }
+    }
 }
 
 /**
@@ -139,41 +244,80 @@ fun GlassSurface(
 ) {
     val isGlass = isLiquidGlassActive()
     val effectiveBorderAlpha = borderAlpha ?: preset.borderAlpha
+    val backdrop = LocalAppBackdrop.current
+    val useLevelAFullGlass = isGlass &&
+        preset == GlassPreset.FLOATING &&
+        shape is CornerBasedShape &&
+        backdrop.isLiveBackdrop() &&
+        isGlassRenderEffectSupported()
 
-    val shadowModifier = if (preset.elevation > 0.dp) {
-        modifier.shadow(
-            elevation = if (isGlass) preset.elevation else (preset.elevation * 0.6f),
-            shape = shape,
-            spotColor = if (hasGlow) glowColor.copy(alpha = 0.5f) else Color.Black.copy(alpha = 0.6f),
-            ambientColor = if (hasGlow) glowColor.copy(alpha = 0.3f) else Color.Black.copy(alpha = 0.3f)
+    val surfaceModifier = if (useLevelAFullGlass) {
+        modifier.liquidGlass(
+            shape = shape as CornerBasedShape,
+            backdrop = backdrop,
+            tintAlpha = LiquidGlassOptics.DEFAULT_SURFACE_OPACITY,
+            enableShadow = preset.elevation > 0.dp,
+            shadowElevationDp = preset.elevation.value.coerceAtLeast(12f),
+            classicSurfaceColor = preset.baseSubstrate.copy(alpha = 0.98f)
         )
-    } else modifier
-
-    val backgroundModifier = if (isGlass) {
-        Modifier
-            .clip(shape)
-            .background(
-                Brush.verticalGradient(
-                    listOf(
-                        Color.White.copy(alpha = 0.08f),
-                        preset.baseSubstrate.copy(alpha = preset.bgAlpha)
-                    )
-                )
-            )
-            .border(
-                width = 1.dp,
-                brush = specularGlassBorder(effectiveBorderAlpha),
-                shape = shape
-            )
     } else {
-        Modifier
-            .clip(shape)
-            .background(preset.baseSubstrate.copy(alpha = 0.98f))
-            .border(
-                width = 1.dp,
-                color = LiquidGlassTokens.ClassicBorderColor,
-                shape = shape
+        val shadowModifier = if (preset.elevation > 0.dp) {
+            modifier.shadow(
+                elevation = if (isGlass) preset.elevation else (preset.elevation * 0.6f),
+                shape = shape,
+                spotColor = if (hasGlow) glowColor.copy(alpha = 0.5f) else Color.Black.copy(alpha = 0.6f),
+                ambientColor = if (hasGlow) glowColor.copy(alpha = 0.3f) else Color.Black.copy(alpha = 0.3f)
             )
+        } else {
+            modifier
+        }
+
+        val backgroundModifier = if (isGlass) {
+            val surfaceBrush = remember(preset, effectiveBorderAlpha) {
+                val topStopColor = if (preset == GlassPreset.MODAL) {
+                    Color(0xFF181822).copy(alpha = 0.86f)
+                } else {
+                    Color.White.copy(alpha = 0.08f)
+                }
+                val bottomStopColor = if (preset == GlassPreset.MODAL) {
+                    preset.baseSubstrate.copy(alpha = 0.94f)
+                } else {
+                    preset.baseSubstrate.copy(alpha = preset.bgAlpha)
+                }
+                Brush.verticalGradient(listOf(topStopColor, bottomStopColor))
+            }
+            val rimModifier = if (shape is CornerBasedShape) {
+                Modifier.liquidGlassRim(
+                    shape = shape,
+                    highlightAlpha = when (preset) {
+                        GlassPreset.MODAL, GlassPreset.FLOATING, GlassPreset.ELEVATED -> 0.65f
+                        GlassPreset.LIGHT -> 0.56f
+                        else -> 0.42f
+                    },
+                    rimColor = Color.White.copy(alpha = (effectiveBorderAlpha * 0.55f).coerceIn(0.10f, 0.28f))
+                )
+            } else {
+                Modifier.border(
+                    width = 1.dp,
+                    brush = specularGlassBorder(effectiveBorderAlpha),
+                    shape = shape
+                )
+            }
+            Modifier
+                .clip(shape)
+                .background(surfaceBrush)
+                .then(rimModifier)
+        } else {
+            Modifier
+                .clip(shape)
+                .background(preset.baseSubstrate.copy(alpha = 0.98f))
+                .border(
+                    width = 1.dp,
+                    color = LiquidGlassTokens.ClassicBorderColor,
+                    shape = shape
+                )
+        }
+        shadowModifier.then(backgroundModifier)
     }
 
     val clickableModifier = if (onClick != null) {
@@ -185,12 +329,11 @@ fun GlassSurface(
     } else Modifier
 
     Box(
-        modifier = shadowModifier
-            .then(backgroundModifier)
+        modifier = surfaceModifier
             .then(clickableModifier)
     ) {
-        // Optional subtle inner top sheen for enhanced physical depth
-        if (isGlass) {
+        // Subtle inner top sheen only on non-Level-A fallback surfaces (Level A already refracts live highlights)
+        if (isGlass && !useLevelAFullGlass) {
             Box(
                 modifier = Modifier
                     .matchParentSize()
@@ -335,9 +478,10 @@ fun GlassButton(
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val isPressed by interactionSource.collectIsPressedAsState()
+    val reduceMotion = LocalReducedMotionEnabled.current || LocalPerformanceModeEnabled.current
     val scale by animateFloatAsState(
-        targetValue = if (isPressed) 0.96f else 1.0f,
-        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+        targetValue = if (isPressed && !reduceMotion) 0.96f else 1.0f,
+        animationSpec = if (reduceMotion) snap() else spring(stiffness = Spring.StiffnessMediumLow),
         label = "GlassButtonPressScale"
     )
 
@@ -362,7 +506,10 @@ fun GlassButton(
         color = effectiveBg,
         border = borderStroke,
         modifier = modifier
-            .scale(scale)
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
             .shadow(
                 elevation = if (isPrimary) 8.dp else 0.dp,
                 shape = shape,
@@ -398,16 +545,20 @@ fun GlassIconButton(
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val isPressed by interactionSource.collectIsPressedAsState()
+    val reduceMotion = LocalReducedMotionEnabled.current || LocalPerformanceModeEnabled.current
     val scale by animateFloatAsState(
-        targetValue = if (isPressed) 0.92f else 1.0f,
-        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+        targetValue = if (isPressed && !reduceMotion) 0.92f else 1.0f,
+        animationSpec = if (reduceMotion) snap() else spring(stiffness = Spring.StiffnessMediumLow),
         label = "GlassIconButtonPressScale"
     )
 
     GlassSurface(
         modifier = modifier
             .size(size)
-            .scale(scale),
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            },
         preset = preset,
         shape = shape,
         onClick = if (enabled) onClick else null
@@ -466,6 +617,23 @@ fun GlassDialog(
         onDismissRequest = onDismissRequest,
         properties = properties
     ) {
+        ApplyDialogWindowBackdropBlur()
+        val reduceMotion = LocalReducedMotionEnabled.current || LocalPerformanceModeEnabled.current
+        val dialogReveal = remember { Animatable(if (reduceMotion) 1f else 0.94f) }
+        val dialogAlpha = remember { Animatable(if (reduceMotion) 1f else 0f) }
+        LaunchedEffect(reduceMotion) {
+            if (reduceMotion) {
+                dialogReveal.snapTo(1f)
+                dialogAlpha.snapTo(1f)
+            } else {
+                launch {
+                    dialogAlpha.animateTo(1f, tween(durationMillis = 150, easing = FastOutSlowInEasing))
+                }
+                launch {
+                    dialogReveal.animateTo(1f, spring(dampingRatio = 0.84f, stiffness = Spring.StiffnessMedium))
+                }
+            }
+        }
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -475,7 +643,13 @@ fun GlassDialog(
             GlassSurface(
                 modifier = modifier
                     .fillMaxWidth()
-                    .widthIn(max = 440.dp),
+                    .widthIn(max = 440.dp)
+                    .graphicsLayer {
+                        val s = dialogReveal.value
+                        scaleX = s
+                        scaleY = s
+                        alpha = dialogAlpha.value
+                    },
                 preset = GlassPreset.MODAL,
                 shape = shape,
                 borderAlpha = 0.42f,
@@ -605,16 +779,17 @@ fun GlassSegmentedControl(
 ) {
     val isGlass = isLiquidGlassActive()
 
+    val segShape = RoundedCornerShape(14.dp)
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .height(46.dp)
-            .clip(RoundedCornerShape(14.dp))
-            .background(if (isGlass) GlassPreset.SUBTLE.baseSubstrate.copy(alpha = 0.40f) else SurfaceCard)
-            .border(
-                1.dp,
-                if (isGlass) specularGlassBorder(0.20f) else SolidColor(LiquidGlassTokens.ClassicBorderColor),
-                RoundedCornerShape(14.dp)
+            .heightIn(min = 46.dp)
+            .lightweightLiquidGlass(
+                shape = segShape,
+                surfaceTint = GlassPreset.SUBTLE.baseSubstrate.copy(alpha = 0.40f),
+                tintAlpha = 0.44f,
+                rimAlpha = 0.22f,
+                classicSurfaceColor = SurfaceCard
             )
             .padding(4.dp)
     ) {
@@ -643,6 +818,10 @@ fun GlassSegmentedControl(
                                 Modifier.border(1.dp, specularGlassBorder(0.35f), RoundedCornerShape(10.dp))
                             } else Modifier
                         )
+                        .semantics(mergeDescendants = true) {
+                            role = Role.Tab
+                            this.selected = isSelected
+                        }
                         .clickable { onSelect(index) },
                     contentAlignment = Alignment.Center
                 ) {
@@ -674,9 +853,13 @@ fun GlassMenu(
         expanded = expanded,
         onDismissRequest = onDismissRequest,
         modifier = modifier
-            .clip(RoundedCornerShape(18.dp))
-            .background(GlassPreset.ELEVATED.baseSubstrate.copy(alpha = 0.92f))
-            .border(1.dp, specularGlassBorder(0.35f), RoundedCornerShape(18.dp))
+            .lightweightLiquidGlass(
+                shape = RoundedCornerShape(18.dp),
+                surfaceTint = GlassPreset.ELEVATED.baseSubstrate.copy(alpha = 0.90f),
+                tintAlpha = 0.90f,
+                rimAlpha = 0.35f,
+                classicSurfaceColor = GlassPreset.ELEVATED.baseSubstrate.copy(alpha = 0.96f)
+            )
             .padding(vertical = 6.dp)
     ) {
         content()
@@ -691,11 +874,28 @@ fun GlassTooltip(
     text: String,
     modifier: Modifier = Modifier
 ) {
+    val tooltipShape = RoundedCornerShape(12.dp)
+    val backdrop = LocalAppBackdrop.current
+    val tooltipMod = if (backdrop.isLiveBackdrop() && isGlassRenderEffectSupported()) {
+        modifier.liquidGlass(
+            shape = tooltipShape,
+            backdrop = backdrop,
+            tintAlpha = 0.54f,
+            enableShadow = true,
+            shadowElevationDp = 12f,
+            classicSurfaceColor = GlassPreset.SUBTLE.baseSubstrate.copy(alpha = 0.92f)
+        )
+    } else {
+        modifier.lightweightLiquidGlass(
+            shape = tooltipShape,
+            surfaceTint = GlassPreset.SUBTLE.baseSubstrate.copy(alpha = 0.85f),
+            tintAlpha = 0.85f,
+            rimAlpha = 0.25f,
+            classicSurfaceColor = GlassPreset.SUBTLE.baseSubstrate.copy(alpha = 0.92f)
+        )
+    }
     Box(
-        modifier = modifier
-            .clip(RoundedCornerShape(12.dp))
-            .background(GlassPreset.SUBTLE.baseSubstrate.copy(alpha = 0.85f))
-            .border(1.dp, specularGlassBorder(0.25f), RoundedCornerShape(12.dp))
+        modifier = tooltipMod
             .padding(horizontal = 10.dp, vertical = 6.dp),
         contentAlignment = Alignment.Center
     ) {
@@ -723,6 +923,8 @@ fun GlassInput(
     trailingIcon: (@Composable () -> Unit)? = null,
     enabled: Boolean = true,
     singleLine: Boolean = true,
+    keyboardOptions: KeyboardOptions = KeyboardOptions.Default,
+    keyboardActions: KeyboardActions = KeyboardActions.Default,
     shape: Shape = RoundedCornerShape(16.dp)
 ) {
     val isGlass = isLiquidGlassActive()
@@ -732,6 +934,8 @@ fun GlassInput(
         onValueChange = onValueChange,
         enabled = enabled,
         singleLine = singleLine,
+        keyboardOptions = keyboardOptions,
+        keyboardActions = keyboardActions,
         placeholder = {
             Text(
                 text = placeholder,
@@ -785,14 +989,23 @@ fun GlassSlider(
     modifier: Modifier = Modifier,
     valueRange: ClosedFloatingPointRange<Float> = 0f..1f,
     enabled: Boolean = true,
-    accentColor: Color = BrandTangerine
+    accentColor: Color = BrandTangerine,
+    contentDescription: String? = null,
+    stateDescription: String? = null
 ) {
     Slider(
         value = value,
         onValueChange = onValueChange,
         valueRange = valueRange,
         enabled = enabled,
-        modifier = modifier,
+        modifier = modifier.semantics {
+            if (!contentDescription.isNullOrBlank()) {
+                this.semanticsContentDescription = contentDescription
+            }
+            if (!stateDescription.isNullOrBlank()) {
+                this.stateDescription = stateDescription
+            }
+        },
         colors = SliderDefaults.colors(
             thumbColor = Color.White,
             activeTrackColor = accentColor,
@@ -812,19 +1025,36 @@ fun GlassSwitch(
     onCheckedChange: ((Boolean) -> Unit)?,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
-    activeColor: Color = BrandTangerine
+    activeColor: Color = BrandTangerine,
+    contentDescription: String? = null
 ) {
+    // Prevent pure-white active track + white thumb glare by shifting bright tracks to a calm slate pill
+    val resolvedTrackColor = if (activeColor.luminance() > 0.65f) {
+        Color(0xFF6B7080)
+    } else {
+        activeColor
+    }
     Switch(
         checked = checked,
         onCheckedChange = onCheckedChange,
         enabled = enabled,
-        modifier = modifier,
+        modifier = modifier.semantics {
+            if (!contentDescription.isNullOrBlank()) {
+                this.semanticsContentDescription = contentDescription
+            }
+        },
         colors = SwitchDefaults.colors(
             checkedThumbColor = Color.White,
-            checkedTrackColor = activeColor,
-            uncheckedThumbColor = TextSecondary,
+            checkedTrackColor = resolvedTrackColor,
+            checkedBorderColor = Color.White.copy(alpha = 0.28f),
+            uncheckedThumbColor = Color.White.copy(alpha = 0.72f),
             uncheckedTrackColor = Color.White.copy(alpha = 0.10f),
-            uncheckedBorderColor = Color.White.copy(alpha = 0.18f)
+            uncheckedBorderColor = Color.White.copy(alpha = 0.20f),
+            disabledCheckedThumbColor = Color.White.copy(alpha = 0.45f),
+            disabledCheckedTrackColor = resolvedTrackColor.copy(alpha = 0.35f),
+            disabledUncheckedThumbColor = Color.White.copy(alpha = 0.32f),
+            disabledUncheckedTrackColor = Color.White.copy(alpha = 0.06f),
+            disabledUncheckedBorderColor = Color.White.copy(alpha = 0.10f)
         )
     )
 }

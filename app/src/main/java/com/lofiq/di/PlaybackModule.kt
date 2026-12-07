@@ -6,9 +6,13 @@ import androidx.media3.common.C
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import com.lofiq.auth.AuthRepository
+import com.lofiq.feature.equalizer.AudioEffectsController
 import dagger.Module
 import dagger.Provides
 import dagger.hilt.InstallIn
@@ -53,7 +57,7 @@ object PlaybackModule {
                     }
                     reqBuilder.header("User-Agent", ua)
                     request = reqBuilder.build()
-                } else if (host.contains("youtube.com") || host.contains("ytimg.com")) {
+                } else if (com.lofiq.core.security.AuthWebViewPolicy.isYouTubePlaybackAuthHost(host)) {
                     val reqBuilder = request.newBuilder()
                     val authHeaders = authRepository.getCachedAuthHeaders()
                     authHeaders["Cookie"]?.let { reqBuilder.header("Cookie", it) }
@@ -75,12 +79,33 @@ object PlaybackModule {
         return DefaultMediaSourceFactory(dataSourceFactory, extractorsFactory)
     }
 
+    private fun createDspRenderersFactory(
+        context: Context,
+        audioEffectsController: AudioEffectsController,
+        slotIndex: Int
+    ): DefaultRenderersFactory {
+        return object : DefaultRenderersFactory(context) {
+            override fun buildAudioSink(
+                context: Context,
+                enableFloatOutput: Boolean,
+                enableAudioTrackPlaybackParams: Boolean
+            ): AudioSink {
+                return DefaultAudioSink.Builder(context)
+                    .setAudioProcessors(arrayOf(audioEffectsController.getOrCreateSlotProcessor(slotIndex)))
+                    .setEnableFloatOutput(enableFloatOutput)
+                    .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
+                    .build()
+            }
+        }
+    }
+
     @Provides
     @Singleton
     fun provideExoPlayer(
         @ApplicationContext context: Context,
         httpClient: OkHttpClient,
-        authRepository: AuthRepository
+        authRepository: AuthRepository,
+        audioEffectsController: AudioEffectsController
     ): ExoPlayer {
         val audioAttributes = AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)
@@ -93,13 +118,16 @@ object PlaybackModule {
             .setBufferDurationsMs(
                 15_000, // minBufferMs
                 45_000, // maxBufferMs
-                1_500,  // bufferForPlaybackMs
-                3_000   // bufferForPlaybackAfterRebufferMs
+                750,    // bufferForPlaybackMs (fast initial start)
+                1_500   // bufferForPlaybackAfterRebufferMs
             )
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()
 
-        return ExoPlayer.Builder(context)
+        return ExoPlayer.Builder(
+            context,
+            createDspRenderersFactory(context, audioEffectsController, slotIndex = 0)
+        )
             .setMediaSourceFactory(mediaSourceFactory)
             .setLoadControl(loadControl)
             .setAudioAttributes(audioAttributes, false) // Centralized app-level audio focus managed via PlaybackAudioFocusManager
@@ -114,7 +142,8 @@ object PlaybackModule {
     fun provideFadePlayer(
         @ApplicationContext context: Context,
         httpClient: OkHttpClient,
-        authRepository: AuthRepository
+        authRepository: AuthRepository,
+        audioEffectsController: AudioEffectsController
     ): ExoPlayer {
         val audioAttributes = AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)
@@ -129,13 +158,16 @@ object PlaybackModule {
             .setBufferDurationsMs(
                 12_000, // minBufferMs
                 35_000, // maxBufferMs
-                1_500,  // bufferForPlaybackMs
-                2_500   // bufferForPlaybackAfterRebufferMs
+                750,    // bufferForPlaybackMs (fast standby readiness)
+                1_500   // bufferForPlaybackAfterRebufferMs
             )
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()
 
-        return ExoPlayer.Builder(context)
+        return ExoPlayer.Builder(
+            context,
+            createDspRenderersFactory(context, audioEffectsController, slotIndex = 1)
+        )
             .setMediaSourceFactory(mediaSourceFactory)
             .setLoadControl(loadControl)
             .setAudioAttributes(audioAttributes, false) // Centralized app-level audio focus managed via PlaybackAudioFocusManager

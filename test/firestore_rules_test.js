@@ -182,12 +182,15 @@ function evaluateRule({ path: reqPath, method, auth, resourceData, requestResour
   // 3. match /listen_together_rooms/{roomCode}
   if (segments[0] === 'listen_together_rooms' && segments.length === 2) {
     if (!isAuthenticated) return false;
-    if (method === 'read') {
+    if (method === 'get' || method === 'read') {
       if (!resourceData) return true;
       if (resourceData.active === true) return true;
       if (isRoomHost(auth, resourceData)) return true;
       if (resourceData.participants && resourceData.participants[auth.uid]) return true;
       return false;
+    }
+    if (method === 'list') {
+      return isRoomHost(auth, resourceData);
     }
     if (method === 'create') {
       if (!requestResourceData) return false;
@@ -291,9 +294,11 @@ const tests = [
     expected: true
   },
 
-  // Listen Together live rooms - Room Read Privacy
-  { name: "Unauthenticated user CANNOT read room", path: "listen_together_rooms/SRG-1001", method: "read", auth: null, expected: false },
-  { name: "Authenticated user CAN read active room", path: "listen_together_rooms/SRG-1001", method: "read", auth: { uid: "guest1" }, resourceData: baseRoom, expected: true },
+  // Listen Together live rooms - Room Read & Enumeration Privacy
+  { name: "Unauthenticated user CANNOT read room", path: "listen_together_rooms/SRG-1001", method: "get", auth: null, expected: false },
+  { name: "Authenticated user CAN read active room by exact code (get)", path: "listen_together_rooms/SRG-1001", method: "get", auth: { uid: "guest1" }, resourceData: baseRoom, expected: true },
+  { name: "Non-host CANNOT list/enumerate active rooms via query (list)", path: "listen_together_rooms/SRG-1001", method: "list", auth: { uid: "stranger" }, resourceData: baseRoom, expected: false },
+  { name: "Host CAN query their own rooms for inactive cleanup (list)", path: "listen_together_rooms/SRG-1001", method: "list", auth: { uid: "host1" }, resourceData: { ...baseRoom, active: false }, expected: true },
   {
     name: "Stranger CANNOT read inactive closed room",
     path: "listen_together_rooms/SRG-1001",

@@ -10,6 +10,10 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.ripple
@@ -27,12 +31,19 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lofiq.ui.theme.AccentWhite
 import com.lofiq.ui.theme.SurfaceElevated
 import com.lofiq.ui.theme.TextPrimary
 import com.lofiq.ui.theme.TextSecondary
+
+private val AlbumCardShape = RoundedCornerShape(14.dp)
+private val AlbumArtShape = RoundedCornerShape(12.dp)
+private val CompactRowShape = RoundedCornerShape(10.dp)
+private val CompactArtShape = RoundedCornerShape(8.dp)
+private val FeaturedCardShape = RoundedCornerShape(18.dp)
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -51,7 +62,7 @@ fun AlbumCard(
     Column(
         modifier = modifier
             .width(148.dp)
-            .clip(RoundedCornerShape(14.dp))
+            .clip(AlbumCardShape)
             .then(
                 if (onLongClick != null) {
                     Modifier.combinedClickable(
@@ -73,12 +84,12 @@ fun AlbumCard(
         Box(
             modifier = Modifier
                 .size(140.dp)
-                .clip(RoundedCornerShape(12.dp))
+                .clip(AlbumArtShape)
         ) {
             ArtworkImage(
                 artworkUrl = artworkUrl,
                 size = 140.dp,
-                shape = RoundedCornerShape(12.dp)
+                shape = androidx.compose.ui.graphics.RectangleShape
             )
 
             // Playing state indicator overlay
@@ -286,15 +297,17 @@ fun CompactSongRowCard(
     isPlaying: Boolean = false,
     isCurrent: Boolean = false,
     rank: Int? = null,
+    rowWidth: Dp = 280.dp,
+    onMoreClick: (() -> Unit)? = null,
     onLongClick: (() -> Unit)? = null
 ) {
     val interactionSource = remember { MutableInteractionSource() }
 
     Row(
         modifier = modifier
-            .width(280.dp)
-            .height(58.dp)
-            .clip(RoundedCornerShape(10.dp))
+            .width(rowWidth)
+            .heightIn(min = 58.dp)
+            .clip(CompactRowShape)
             .then(
                 if (onLongClick != null) {
                     Modifier.combinedClickable(
@@ -329,12 +342,12 @@ fun CompactSongRowCard(
         Box(
             modifier = Modifier
                 .size(48.dp)
-                .clip(RoundedCornerShape(8.dp))
+                .clip(CompactArtShape)
         ) {
             ArtworkImage(
                 artworkUrl = artworkUrl,
                 size = 48.dp,
-                shape = RoundedCornerShape(8.dp)
+                shape = androidx.compose.ui.graphics.RectangleShape
             )
 
             if (isCurrent) {
@@ -381,6 +394,20 @@ fun CompactSongRowCard(
                 overflow = TextOverflow.Ellipsis
             )
         }
+
+        if (onMoreClick != null) {
+            IconButton(
+                onClick = onMoreClick,
+                modifier = Modifier.size(44.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.MoreVert,
+                    contentDescription = "Track options",
+                    tint = Color.White.copy(alpha = 0.68f),
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        }
     }
 }
 
@@ -389,8 +416,8 @@ fun WaveformIndicator(
     modifier: Modifier = Modifier
 ) {
     val infiniteTransition = rememberInfiniteTransition(label = "WaveformAnimation")
-    
-    val height1 by infiniteTransition.animateFloat(
+
+    val height1State = infiniteTransition.animateFloat(
         initialValue = 4f,
         targetValue = 16f,
         animationSpec = infiniteRepeatable(
@@ -399,7 +426,7 @@ fun WaveformIndicator(
         ),
         label = "Bar1"
     )
-    val height2 by infiniteTransition.animateFloat(
+    val height2State = infiniteTransition.animateFloat(
         initialValue = 16f,
         targetValue = 6f,
         animationSpec = infiniteRepeatable(
@@ -408,7 +435,7 @@ fun WaveformIndicator(
         ),
         label = "Bar2"
     )
-    val height3 by infiniteTransition.animateFloat(
+    val height3State = infiniteTransition.animateFloat(
         initialValue = 8f,
         targetValue = 18f,
         animationSpec = infiniteRepeatable(
@@ -418,24 +445,35 @@ fun WaveformIndicator(
         label = "Bar3"
     )
 
-    // Render directly on Canvas to eliminate Compose layout/measure overhead on every frame
+    // Render directly in draw phase so animated bars trigger zero Compose recompositions
     Canvas(modifier = modifier.size(width = 16.dp, height = 18.dp)) {
         val barWidth = 2.5.dp.toPx()
         val spacing = 2.5.dp.toPx()
         val cornerRadius = CornerRadius(1.dp.toPx(), 1.dp.toPx())
         val bottom = size.height
 
-        val heights = floatArrayOf(height1.dp.toPx(), height2.dp.toPx(), height3.dp.toPx())
-        for (i in heights.indices) {
-            val left = i * (barWidth + spacing)
-            val barH = heights[i]
-            drawRoundRect(
-                color = AccentWhite,
-                topLeft = Offset(left, bottom - barH),
-                size = Size(barWidth, barH),
-                cornerRadius = cornerRadius
-            )
-        }
+        val barH1 = height1State.value.dp.toPx()
+        val barH2 = height2State.value.dp.toPx()
+        val barH3 = height3State.value.dp.toPx()
+
+        drawRoundRect(
+            color = AccentWhite,
+            topLeft = Offset(0f, bottom - barH1),
+            size = Size(barWidth, barH1),
+            cornerRadius = cornerRadius
+        )
+        drawRoundRect(
+            color = AccentWhite,
+            topLeft = Offset(barWidth + spacing, bottom - barH2),
+            size = Size(barWidth, barH2),
+            cornerRadius = cornerRadius
+        )
+        drawRoundRect(
+            color = AccentWhite,
+            topLeft = Offset((barWidth + spacing) * 2f, bottom - barH3),
+            size = Size(barWidth, barH3),
+            cornerRadius = cornerRadius
+        )
     }
 }
 
@@ -456,12 +494,22 @@ fun FeaturedLargeAlbumCard(
     onLongClick: (() -> Unit)? = null
 ) {
     val interactionSource = remember { MutableInteractionSource() }
+    val scrimBrush = remember {
+        Brush.verticalGradient(
+            colors = listOf(
+                Color.Transparent,
+                Color.Black.copy(alpha = 0.25f),
+                Color.Black.copy(alpha = 0.88f)
+            ),
+            startY = 180f
+        )
+    }
 
     Box(
         modifier = modifier
             .width(215.dp)
             .height(215.dp)
-            .clip(RoundedCornerShape(18.dp))
+            .clip(FeaturedCardShape)
             .then(
                 if (onLongClick != null) {
                     Modifier.combinedClickable(
@@ -482,23 +530,14 @@ fun FeaturedLargeAlbumCard(
         ArtworkImage(
             artworkUrl = artworkUrl,
             size = 215.dp,
-            shape = RoundedCornerShape(18.dp)
+            shape = androidx.compose.ui.graphics.RectangleShape
         )
 
         // Scrim gradient for readability at the bottom
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(
-                    Brush.verticalGradient(
-                        colors = listOf(
-                            Color.Transparent,
-                            Color.Black.copy(alpha = 0.25f),
-                            Color.Black.copy(alpha = 0.88f)
-                        ),
-                        startY = 180f
-                    )
-                )
+                .background(scrimBrush)
         )
 
         if (isCurrent) {

@@ -42,7 +42,7 @@ import com.lofiq.core.common.TimeFormatUtils
 import com.lofiq.core.model.AudioQuality
 import com.lofiq.core.model.Song
 import com.lofiq.playback.engine.PlaybackEngine
-import com.lofiq.ui.components.LocalSongContextMenu
+import com.lofiq.ui.components.CollectionDetailScreen
 import com.lofiq.ui.components.glass.*
 import com.lofiq.ui.haptics.Haptic
 import com.lofiq.ui.haptics.rememberHaptics
@@ -61,8 +61,7 @@ fun LocalMusicScreen(
 ) {
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
-    val contextMenuTrigger = LocalSongContextMenu.current
-    val haptics = rememberHaptics()
+    val isLiquidGlass = isLiquidGlassActive()
 
     val audioPermission = remember {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -81,7 +80,6 @@ fun LocalMusicScreen(
     var permissionRequestedOnce by remember { mutableStateOf(false) }
     var permissionDeniedByUser by remember { mutableStateOf(false) }
     var localSongs by remember { mutableStateOf<List<Song>>(emptyList()) }
-    var searchQuery by remember { mutableStateOf("") }
     var isLoading by remember { mutableStateOf(false) }
 
     val permissionLauncher = rememberLauncherForActivityResult(
@@ -114,374 +112,236 @@ fun LocalMusicScreen(
     }
 
     val currentSong by playbackEngine.currentSongFlow.collectAsState()
+    val isPlaying by playbackEngine.isPlayingFlow.collectAsState()
     val currentPlayingId = currentSong?.id
 
-    val filteredSongs = remember(localSongs, searchQuery) {
-        if (searchQuery.isBlank()) localSongs
-        else localSongs.filter {
-            it.title.contains(searchQuery, ignoreCase = true) ||
-            it.artist.contains(searchQuery, ignoreCase = true) ||
-            it.album.contains(searchQuery, ignoreCase = true)
+    val rescanAction: () -> Unit = {
+        if (hasPermission) {
+            isLoading = true
+            coroutineScope.launch {
+                localSongs = scanDeviceAudio(context)
+                isLoading = false
+            }
+        } else {
+            permissionLauncher.launch(audioPermission)
         }
     }
 
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = {
+    if (hasPermission && !isLoading) {
+        CollectionDetailScreen(
+            title = "Local Music",
+            subtitle = "Device Storage",
+            typeLabel = "ON DEVICE",
+            tracks = localSongs,
+            isPlaying = isPlaying,
+            currentSongId = currentPlayingId,
+            onBack = onNavigateBack,
+            onPlaySong = { song, queue ->
+                val index = queue.indexOfFirst { it.id == song.id }.coerceAtLeast(0)
+                playbackEngine.playQueue(queue, index, sourceType = com.lofiq.core.model.QueueSourceType.LOCAL_MUSIC)
+            },
+            onPlayAll = {
+                if (localSongs.isNotEmpty()) {
+                    playbackEngine.playQueue(localSongs, 0, sourceType = com.lofiq.core.model.QueueSourceType.LOCAL_MUSIC)
+                }
+            },
+            onShuffle = {
+                if (localSongs.isNotEmpty()) {
+                    val shuffled = localSongs.shuffled()
+                    playbackEngine.playQueue(shuffled, 0, sourceType = com.lofiq.core.model.QueueSourceType.LOCAL_MUSIC)
+                }
+            },
+            heroPlaceholderIcon = Icons.Rounded.AudioFile,
+            emptyStateMessage = "No audio files found on device",
+            topBarExtraAction = {
+                IconButton(
+                    onClick = rescanAction,
+                    modifier = Modifier
+                        .size(42.dp)
+                        .clip(CircleShape)
+                        .then(
+                            if (isLiquidGlass) {
+                                Modifier
+                                    .background(LiquidGlassTokens.PillGlassFill)
+                                    .border(LiquidGlassTokens.specularBorderStroke(0.35f), CircleShape)
+                            } else {
+                                Modifier.background(Color.Black.copy(alpha = 0.40f))
+                            }
+                        )
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Refresh,
+                        contentDescription = "Rescan Device Audio",
+                        tint = AccentWhite,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+            },
+            modifier = modifier
+        )
+    } else {
+        Box(
+            modifier = modifier
+                .fillMaxSize()
+                .background(BackgroundBlack)
+                .statusBarsPadding()
+                .navigationBarsPadding()
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 20.dp, vertical = 12.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    IconButton(
+                        onClick = onNavigateBack,
+                        modifier = Modifier
+                            .size(42.dp)
+                            .clip(CircleShape)
+                            .then(
+                                if (isLiquidGlass) {
+                                    Modifier
+                                        .background(LiquidGlassTokens.PillGlassFill)
+                                        .border(LiquidGlassTokens.specularBorderStroke(0.35f), CircleShape)
+                                } else {
+                                    Modifier.background(Color.Black.copy(alpha = 0.40f))
+                                }
+                            )
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                            contentDescription = "Back",
+                            tint = AccentWhite,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+
                     Text(
                         text = "Local Music",
-                        style = MaterialTheme.typography.titleLarge.copy(
+                        style = MaterialTheme.typography.titleMedium.copy(
                             fontWeight = FontWeight.Bold,
                             color = AccentWhite
                         )
                     )
-                },
-                navigationIcon = {
-                    IconButton(onClick = onNavigateBack) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                            contentDescription = "Back",
-                            tint = AccentWhite
-                        )
-                    }
-                },
-                actions = {
-                    IconButton(onClick = {
-                        if (hasPermission) {
-                            isLoading = true
-                            coroutineScope.launch {
-                                localSongs = scanDeviceAudio(context)
-                                isLoading = false
-                            }
-                        } else {
-                            permissionLauncher.launch(audioPermission)
-                        }
-                    }) {
-                        Icon(
-                            imageVector = Icons.Rounded.Refresh,
-                            contentDescription = "Refresh",
-                            tint = AccentWhite
-                        )
-                    }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = Color.Transparent
-                )
-            )
-        },
-        containerColor = Color.Transparent,
-        modifier = modifier
-    ) { paddingValues ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(paddingValues)
-        ) {
-            if (!hasPermission && permissionDeniedByUser) {
-                // Storage permission prompt card only shown if user explicitly denied system dialog
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(24.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(16.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(24.dp))
-                            .background(SurfaceElevated)
-                            .border(BorderStroke(1.dp, Color.White.copy(alpha = 0.1f)), RoundedCornerShape(24.dp))
-                            .padding(24.dp)
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(68.dp)
-                                .clip(CircleShape)
-                                .background(Color(0xFF2563EB).copy(alpha = 0.15f)),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.FolderShared,
-                                contentDescription = null,
-                                tint = Color(0xFF60A5FA),
-                                modifier = Modifier.size(36.dp)
-                            )
-                        }
 
-                        Text(
-                            text = "Storage Permission Needed",
-                            style = MaterialTheme.typography.titleLarge.copy(
-                                fontWeight = FontWeight.Bold,
-                                color = AccentWhite,
-                                fontSize = 20.sp
-                            ),
-                            textAlign = TextAlign.Center
-                        )
-
-                        Text(
-                            text = "To browse and play music files stored on your device without internet, LofiQ needs access to your local audio storage.",
-                            style = MaterialTheme.typography.bodyMedium.copy(
-                                color = TextSecondary,
-                                fontSize = 14.sp,
-                                lineHeight = 20.sp
-                            ),
-                            textAlign = TextAlign.Center
-                        )
-
-                        Spacer(modifier = Modifier.height(4.dp))
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            OutlinedButton(
-                                onClick = onNavigateBack,
-                                shape = RoundedCornerShape(20.dp),
-                                colors = ButtonDefaults.outlinedButtonColors(contentColor = TextSecondary),
-                                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.2f)),
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Text("Go Back", fontWeight = FontWeight.SemiBold)
-                            }
-
-                            Button(
-                                onClick = {
-                                    permissionLauncher.launch(audioPermission)
-                                },
-                                shape = RoundedCornerShape(20.dp),
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = Color(0xFF2563EB),
-                                    contentColor = Color.White
-                                ),
-                                modifier = Modifier.weight(1.3f)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.CheckCircle,
-                                    contentDescription = null,
-                                    tint = Color.White,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text("Allow Access", color = Color.White, fontWeight = FontWeight.Bold)
-                            }
-                        }
-                    }
-                }
-            } else if (!hasPermission || isLoading) {
-                // Sleek loading while system dialog is pending or audio is being scanned
-                Box(
-                    modifier = Modifier.fillMaxSize(),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(14.dp)
-                    ) {
-                        CircularProgressIndicator(
-                            color = Color(0xFF2563EB),
-                            modifier = Modifier.size(38.dp),
-                            strokeWidth = 3.dp
-                        )
-                        Text(
-                            text = if (isLoading) "Scanning local music files..." else "Accessing audio storage...",
-                            style = MaterialTheme.typography.bodyMedium.copy(
-                                color = TextSecondary,
-                                fontSize = 13.sp
-                            )
-                        )
-                    }
-                }
-            } else {
-                // Search Input (Liquid Glass Input)
-                GlassInput(
-                    value = searchQuery,
-                    onValueChange = { searchQuery = it },
-                    placeholder = "Search local tracks or artists...",
-                    leadingIcon = {
-                        Icon(
-                            imageVector = Icons.Rounded.Search,
-                            contentDescription = null,
-                            tint = TextSecondary
-                        )
-                    },
-                    trailingIcon = {
-                        if (searchQuery.isNotEmpty()) {
-                            IconButton(onClick = { searchQuery = "" }) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Close,
-                                    contentDescription = "Clear",
-                                    tint = TextSecondary
-                                )
-                            }
-                        }
-                    },
-                    shape = RoundedCornerShape(16.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 20.dp, vertical = 8.dp)
-                )
-
-                // Header info & Play All
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 20.dp, vertical = 6.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "${filteredSongs.size} tracks found",
-                        style = MaterialTheme.typography.bodyMedium.copy(
-                            color = TextSecondary,
-                            fontWeight = FontWeight.Medium
-                        )
-                    )
-
-                    if (filteredSongs.isNotEmpty()) {
-                        Button(
-                            onClick = { playbackEngine.playQueue(filteredSongs, 0) },
-                            shape = RoundedCornerShape(20.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = Color.White,
-                                contentColor = Color.Black
-                            ),
-                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.PlayArrow,
-                                contentDescription = "Play All",
-                                tint = Color.Black,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text(
-                                text = "Play All",
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = Color.Black
-                            )
-                        }
-                    }
+                    Spacer(modifier = Modifier.size(42.dp))
                 }
 
-                if (isLoading) {
-                    Box(
-                        modifier = Modifier.fillMaxSize(),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
-                    }
-                } else if (filteredSongs.isEmpty()) {
+                if (!hasPermission && permissionDeniedByUser) {
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .padding(32.dp),
+                            .padding(24.dp),
                         contentAlignment = Alignment.Center
                     ) {
                         Column(
                             horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                            verticalArrangement = Arrangement.spacedBy(16.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(24.dp))
+                                .background(SurfaceElevated)
+                                .border(BorderStroke(1.dp, Color.White.copy(alpha = 0.1f)), RoundedCornerShape(24.dp))
+                                .padding(24.dp)
                         ) {
-                            Icon(
-                                imageVector = Icons.Rounded.FolderOff,
-                                contentDescription = null,
-                                tint = TextTertiary,
-                                modifier = Modifier.size(54.dp)
-                            )
-                            Text(
-                                text = if (searchQuery.isBlank()) "No audio files found on device" else "No matches found",
-                                style = MaterialTheme.typography.bodyLarge.copy(
-                                    color = TextSecondary,
-                                    fontWeight = FontWeight.Medium
+                            Box(
+                                modifier = Modifier
+                                    .size(68.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(0xFF2563EB).copy(alpha = 0.15f)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.FolderShared,
+                                    contentDescription = null,
+                                    tint = Color(0xFF60A5FA),
+                                    modifier = Modifier.size(36.dp)
                                 )
+                            }
+
+                            Text(
+                                text = "Storage Permission Needed",
+                                style = MaterialTheme.typography.titleLarge.copy(
+                                    fontWeight = FontWeight.Bold,
+                                    color = AccentWhite,
+                                    fontSize = 20.sp
+                                ),
+                                textAlign = TextAlign.Center
                             )
+
+                            Text(
+                                text = "To browse and play music files stored on your device without internet, LofiQ needs access to your local audio storage.",
+                                style = MaterialTheme.typography.bodyMedium.copy(
+                                    color = TextSecondary,
+                                    fontSize = 14.sp,
+                                    lineHeight = 20.sp
+                                ),
+                                textAlign = TextAlign.Center
+                            )
+
+                            Spacer(modifier = Modifier.height(4.dp))
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                OutlinedButton(
+                                    onClick = onNavigateBack,
+                                    shape = RoundedCornerShape(20.dp),
+                                    colors = ButtonDefaults.outlinedButtonColors(contentColor = TextSecondary),
+                                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.2f)),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text("Go Back", fontWeight = FontWeight.SemiBold)
+                                }
+
+                                Button(
+                                    onClick = { permissionLauncher.launch(audioPermission) },
+                                    shape = RoundedCornerShape(20.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = Color(0xFF2563EB),
+                                        contentColor = Color.White
+                                    ),
+                                    modifier = Modifier.weight(1.3f)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.CheckCircle,
+                                        contentDescription = null,
+                                        tint = Color.White,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Allow Access", color = Color.White, fontWeight = FontWeight.Bold)
+                                }
+                            }
                         }
                     }
                 } else {
-                    LazyColumn(
+                    Box(
                         modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(bottom = 120.dp)
+                        contentAlignment = Alignment.Center
                     ) {
-                        itemsIndexed(filteredSongs) { index, song ->
-                            val isCurrent = song.id == currentPlayingId
-                            @OptIn(ExperimentalFoundationApi::class)
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .combinedClickable(
-                                        onClick = { playbackEngine.playQueue(filteredSongs, index) },
-                                        onLongClick = {
-                                            haptics.play(Haptic.Select)
-                                            contextMenuTrigger(song)
-                                        }
-                                    )
-                                    .padding(horizontal = 20.dp, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                // Thumbnail / Note Icon
-                                Box(
-                                    modifier = Modifier
-                                        .size(48.dp)
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(SurfaceBlack),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    coil.compose.AsyncImage(
-                                        model = coil.request.ImageRequest.Builder(LocalContext.current)
-                                            .data(song.artworkUrl.ifEmpty { song.id })
-                                            .crossfade(true)
-                                            .error(com.lofiq.R.drawable.app_logo_transparent)
-                                            .fallback(com.lofiq.R.drawable.app_logo_transparent)
-                                            .build(),
-                                        contentDescription = song.title,
-                                        contentScale = ContentScale.Crop,
-                                        modifier = Modifier.fillMaxSize()
-                                    )
-                                }
-
-                                Spacer(modifier = Modifier.width(14.dp))
-
-                                // Details
-                                Column(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .padding(end = 8.dp)
-                                ) {
-                                    Text(
-                                        text = song.title,
-                                        style = MaterialTheme.typography.bodyLarge.copy(
-                                            color = if (isCurrent) MaterialTheme.colorScheme.primary else AccentWhite,
-                                            fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Medium
-                                        ),
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    Text(
-                                        text = song.artist.ifEmpty { "Local Audio" },
-                                        style = MaterialTheme.typography.bodySmall.copy(
-                                            color = Color.White.copy(alpha = 0.78f),
-                                            fontWeight = FontWeight.Medium
-                                        ),
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-
-                                // Duration
-                                if (song.durationSeconds > 0) {
-                                    Text(
-                                        text = TimeFormatUtils.formatSeconds(song.durationSeconds),
-                                        style = MaterialTheme.typography.bodySmall.copy(
-                                            color = Color.White.copy(alpha = 0.75f),
-                                            fontWeight = FontWeight.Medium
-                                        )
-                                    )
-                                }
-                            }
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(14.dp)
+                        ) {
+                            CircularProgressIndicator(
+                                color = Color(0xFF2563EB),
+                                modifier = Modifier.size(38.dp),
+                                strokeWidth = 3.dp
+                            )
+                            Text(
+                                text = if (isLoading) "Scanning local music files..." else "Accessing audio storage...",
+                                style = MaterialTheme.typography.bodyMedium.copy(
+                                    color = TextSecondary,
+                                    fontSize = 13.sp
+                                )
+                            )
                         }
                     }
                 }

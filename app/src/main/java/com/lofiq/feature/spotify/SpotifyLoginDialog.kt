@@ -80,7 +80,9 @@ fun SpotifyLoginDialog(
 
         val spDc = cookieMap["sp_dc"]?.trim()
         val hasValidSpDc = !spDc.isNullOrBlank() && spDc.length >= 20
-        val isNotOnLoginPage = !currentUrl.contains("/login", ignoreCase = true) || currentUrl.contains("open.spotify.com", ignoreCase = true)
+        val currentHost = com.lofiq.core.security.AuthWebViewPolicy.parseHttpsOrigin(currentUrl)?.second.orEmpty()
+        val isOpenSpotify = com.lofiq.core.security.AuthWebViewPolicy.isExactOrSubdomain(currentHost, "open.spotify.com")
+        val isNotOnLoginPage = isOpenSpotify || !currentUrl.contains("/login", ignoreCase = true)
 
         if (hasValidSpDc && isNotOnLoginPage) {
             authCaptured = true
@@ -167,7 +169,7 @@ fun SpotifyLoginDialog(
                                     )
                                 }
                                 Text(
-                                    text = if (currentUrl.contains("open.spotify.com")) "open.spotify.com" else "accounts.spotify.com",
+                                    text = com.lofiq.core.security.AuthWebViewPolicy.parseHttpsOrigin(currentUrl)?.second ?: "accounts.spotify.com",
                                     style = MaterialTheme.typography.bodySmall.copy(
                                         fontSize = 11.sp,
                                         color = TextSecondary
@@ -227,9 +229,15 @@ fun SpotifyLoginDialog(
                                     displayZoomControls = false
                                     allowFileAccess = false
                                     allowContentAccess = false
+                                    @Suppress("DEPRECATION")
+                                    allowFileAccessFromFileURLs = false
+                                    @Suppress("DEPRECATION")
+                                    allowUniversalAccessFromFileURLs = false
+                                    mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
                                     cacheMode = WebSettings.LOAD_DEFAULT
                                     userAgentString = SPOTIFY_USER_AGENT
                                 }
+                                WebView.setWebContentsDebuggingEnabled(com.lofiq.BuildConfig.DEBUG)
 
                                 val cm = CookieManager.getInstance()
                                 cm.setAcceptCookie(true)
@@ -266,28 +274,22 @@ fun SpotifyLoginDialog(
                                         checkAndExtractCookies(url)
                                     }
 
+                                    override fun onReceivedSslError(
+                                        view: WebView?,
+                                        handler: android.webkit.SslErrorHandler?,
+                                        error: android.net.http.SslError?
+                                    ) {
+                                        handler?.cancel()
+                                    }
+
                                     override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                                         val url = request?.url?.toString().orEmpty()
 
-                                        if (url.startsWith("intent://") || url.startsWith("spotify:")) {
-                                            try {
-                                                val intent = Intent.parseUri(url, Intent.URI_INTENT_SCHEME)?.apply {
-                                                    addCategory(Intent.CATEGORY_BROWSABLE)
-                                                    component = null
-                                                    selector = null
-                                                }
-                                                if (intent != null) {
-                                                    val pm = view?.context?.packageManager
-                                                    val info = pm?.resolveActivity(intent, PackageManager.MATCH_DEFAULT_ONLY)
-                                                    if (info != null) {
-                                                        view?.context?.startActivity(intent)
-                                                    }
-                                                }
-                                            } catch (_: Exception) {}
+                                        if (com.lofiq.core.security.AuthWebViewPolicy.isDangerousOrDisallowedScheme(url)) {
                                             return true
                                         }
 
-                                        if (url.startsWith("market://")) {
+                                        if (!com.lofiq.core.security.AuthWebViewPolicy.isAllowedSpotifyInteractiveUrl(url)) {
                                             return true
                                         }
 

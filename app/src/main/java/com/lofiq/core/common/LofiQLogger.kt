@@ -1,11 +1,14 @@
 package com.lofiq.core.common
 
 import android.util.Log
+import com.lofiq.BuildConfig
+import com.lofiq.core.security.SecurityRedactor
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.text.SimpleDateFormat
-import java.util.*
+import java.util.Date
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicLong
 
 object LofiQLogger {
@@ -51,14 +54,17 @@ object LofiQLogger {
 
     private val timeFormat = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
 
-    private fun addEntry(category: Category, level: Level, message: String, throwable: Throwable? = null) {
+    private fun addEntry(category: Category, level: Level, redactedMessage: String, redactedThrowable: String? = null) {
+        // Live runtime log buffer is disabled in release builds to avoid retaining session telemetry
+        if (!BuildConfig.DEBUG) return
+
         val entry = LogEntry(
             id = idCounter.incrementAndGet(),
             timestamp = timeFormat.format(Date()),
             category = category,
             level = level,
-            message = message,
-            throwable = throwable?.stackTraceToString()
+            message = redactedMessage,
+            throwable = redactedThrowable
         )
         synchronized(_liveLogs) {
             val current = _liveLogs.value
@@ -78,38 +84,62 @@ object LofiQLogger {
     }
 
     fun d(category: Category, message: String) {
-        addEntry(category, Level.DEBUG, message)
-        try {
-            Log.d(BASE_TAG, "${category.prefix} $message")
-        } catch (e: Exception) {
-            println("$BASE_TAG: ${category.prefix} $message")
+        val cleanMsg = SecurityRedactor.redactForLog(message)
+        if (BuildConfig.DEBUG) {
+            addEntry(category, Level.DEBUG, cleanMsg)
+            try {
+                Log.d(BASE_TAG, "${category.prefix} $cleanMsg")
+            } catch (_: Exception) {
+                println("$BASE_TAG: ${category.prefix} $cleanMsg")
+            }
         }
     }
 
     fun i(category: Category, message: String) {
-        addEntry(category, Level.INFO, message)
+        val cleanMsg = SecurityRedactor.redactForLog(message)
+        addEntry(category, Level.INFO, cleanMsg)
         try {
-            Log.i(BASE_TAG, "${category.prefix} $message")
-        } catch (e: Exception) {
-            println("$BASE_TAG: ${category.prefix} $message")
+            Log.i(BASE_TAG, "${category.prefix} $cleanMsg")
+        } catch (_: Exception) {
+            println("$BASE_TAG: ${category.prefix} $cleanMsg")
         }
     }
 
     fun w(category: Category, message: String, throwable: Throwable? = null) {
-        addEntry(category, Level.WARN, message, throwable)
+        val cleanMsg = SecurityRedactor.redactForLog(message)
+        val cleanErr = if (BuildConfig.DEBUG) {
+            throwable?.let { SecurityRedactor.redactForLog(it.stackTraceToString()) }
+        } else {
+            throwable?.javaClass?.simpleName
+        }
+        addEntry(category, Level.WARN, cleanMsg, cleanErr)
         try {
-            Log.w(BASE_TAG, "${category.prefix} $message", throwable)
-        } catch (e: Exception) {
-            println("$BASE_TAG: [WARN] ${category.prefix} $message: ${throwable?.message}")
+            if (BuildConfig.DEBUG) {
+                Log.w(BASE_TAG, "${category.prefix} $cleanMsg", throwable)
+            } else {
+                Log.w(BASE_TAG, "${category.prefix} $cleanMsg (${cleanErr ?: "no_cause"})")
+            }
+        } catch (_: Exception) {
+            println("$BASE_TAG: [WARN] ${category.prefix} $cleanMsg")
         }
     }
 
     fun e(category: Category, message: String, throwable: Throwable? = null) {
-        addEntry(category, Level.ERROR, message, throwable)
+        val cleanMsg = SecurityRedactor.redactForLog(message)
+        val cleanErr = if (BuildConfig.DEBUG) {
+            throwable?.let { SecurityRedactor.redactForLog(it.stackTraceToString()) }
+        } else {
+            throwable?.javaClass?.simpleName
+        }
+        addEntry(category, Level.ERROR, cleanMsg, cleanErr)
         try {
-            Log.e(BASE_TAG, "${category.prefix} $message", throwable)
-        } catch (e: Exception) {
-            System.err.println("$BASE_TAG: [ERROR] ${category.prefix} $message: ${throwable?.message}")
+            if (BuildConfig.DEBUG) {
+                Log.e(BASE_TAG, "${category.prefix} $cleanMsg", throwable)
+            } else {
+                Log.e(BASE_TAG, "${category.prefix} $cleanMsg (${cleanErr ?: "no_cause"})")
+            }
+        } catch (_: Exception) {
+            System.err.println("$BASE_TAG: [ERROR] ${category.prefix} $cleanMsg")
         }
     }
 }

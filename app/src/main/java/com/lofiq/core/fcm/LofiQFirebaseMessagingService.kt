@@ -4,6 +4,7 @@ import android.content.Context
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
 import com.lofiq.core.common.LofiQLogger
+import com.lofiq.core.security.SecureCredentialStore
 import com.lofiq.core.update.AppUpdateManager
 import com.lofiq.data.repository.HomeFeedCacheManager
 import com.lofiq.data.sync.BackgroundSyncWorker
@@ -14,17 +15,14 @@ import dagger.hilt.components.SingletonComponent
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 
 /**
  * Event-Driven Remote Data & Update Invalidation Service (FCM).
  *
- * Receives lightweight server-pushed invalidation events:
- * - "catalog_updated": Invalidates specific or all cached home shelves.
- * - "app_update": Discovers new releases and shows user-controlled notifications.
- * - "new_release": Invalidates the new releases shelf.
- *
- * Operates without persistent wake locks or battery-draining continuous polling.
+ * Persists FCM registration tokens encrypted via [SecureCredentialStore] without leaving
+ * plaintext tokens in SharedPreferences or device backups.
  */
 class LofiQFirebaseMessagingService : FirebaseMessagingService() {
 
@@ -35,6 +33,7 @@ class LofiQFirebaseMessagingService : FirebaseMessagingService() {
     interface FcmEntryPoint {
         fun homeFeedCacheManager(): HomeFeedCacheManager
         fun appUpdateManager(): AppUpdateManager
+        fun secureCredentialStore(): SecureCredentialStore
     }
 
     private fun getEntryPoint(): FcmEntryPoint {
@@ -47,11 +46,21 @@ class LofiQFirebaseMessagingService : FirebaseMessagingService() {
     override fun onNewToken(token: String) {
         super.onNewToken(token)
         LofiQLogger.i(LofiQLogger.Category.APP, "FCM registration token refreshed")
-        val prefs = getSharedPreferences(PREFS_FCM, Context.MODE_PRIVATE)
-        prefs.edit()
-            .putString(KEY_FCM_TOKEN, token)
-            .putLong(KEY_FCM_TIMESTAMP, System.currentTimeMillis())
-            .apply()
+        serviceScope.launch {
+            runCatching {
+                val store = getEntryPoint().secureCredentialStore()
+                store.putSecret(SECURE_KEY_FCM_TOKEN, token)
+                // Remove any legacy plaintext token only after encrypted write succeeds
+                val prefs = getSharedPreferences(PREFS_FCM, Context.MODE_PRIVATE)
+                prefs.edit()
+                    .remove(KEY_FCM_TOKEN)
+                    .putLong(KEY_FCM_TIMESTAMP, System.currentTimeMillis())
+                    .apply()
+            }.onFailure {
+                // Fail closed: do not write plaintext fallback token
+                LofiQLogger.w(LofiQLogger.Category.APP, "Failed encrypting refreshed FCM token")
+            }
+        }
     }
 
     override fun onMessageReceived(remoteMessage: RemoteMessage) {
@@ -69,6 +78,7 @@ class LofiQFirebaseMessagingService : FirebaseMessagingService() {
         serviceScope.launch {
             try {
                 val entryPoint = getEntryPoint()
+                migrateLegacyFcmToken(applicationContext, entryPoint.secureCredentialStore())
 
                 when (action.lowercase()) {
                     "catalog_updated", "shelf_invalidation" -> {
@@ -106,14 +116,39 @@ class LofiQFirebaseMessagingService : FirebaseMessagingService() {
         }
     }
 
+    override fun onDestroy() {
+        serviceScope.cancel()
+        super.onDestroy()
+    }
+
     companion object {
         private const val PREFS_FCM = "lofiq_fcm_prefs"
         private const val KEY_FCM_TOKEN = "fcm_token"
         private const val KEY_FCM_TIMESTAMP = "fcm_timestamp"
+        internal const val SECURE_KEY_FCM_TOKEN = "fcm_registration_token"
 
-        fun getSavedToken(context: Context): String? {
-            return context.getSharedPreferences(PREFS_FCM, Context.MODE_PRIVATE)
-                .getString(KEY_FCM_TOKEN, null)
+        suspend fun migrateLegacyFcmToken(
+            context: Context,
+            secureCredentialStore: SecureCredentialStore
+        ): Boolean {
+            val prefs = context.getSharedPreferences(PREFS_FCM, Context.MODE_PRIVATE)
+            return secureCredentialStore.migrateLegacySecret(
+                migrationId = "fcm_token_v1",
+                keyName = SECURE_KEY_FCM_TOKEN,
+                legacyReader = { prefs.getString(KEY_FCM_TOKEN, null) },
+                legacyRemover = { prefs.edit().remove(KEY_FCM_TOKEN).apply() }
+            )
+        }
+
+        suspend fun getSavedToken(context: Context): String? {
+            return runCatching {
+                val entryPoint = EntryPointAccessors.fromApplication(
+                    context.applicationContext,
+                    FcmEntryPoint::class.java
+                )
+                migrateLegacyFcmToken(context, entryPoint.secureCredentialStore())
+                entryPoint.secureCredentialStore().getSecret(SECURE_KEY_FCM_TOKEN)
+            }.getOrNull()
         }
     }
 }

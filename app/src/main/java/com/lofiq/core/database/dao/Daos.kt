@@ -21,7 +21,7 @@ interface SongDao {
     @Query("SELECT * FROM songs ORDER BY addedAt DESC")
     fun observeAll(): Flow<List<SongEntity>>
 
-    @Query("SELECT * FROM songs WHERE title LIKE '%' || :query || '%' OR artist LIKE '%' || :query || '%'")
+    @Query("SELECT * FROM songs WHERE title LIKE '%' || :query || '%' OR artist LIKE '%' || :query || '%' OR album LIKE '%' || :query || '%'")
     suspend fun searchLocal(query: String): List<SongEntity>
 
     @Query("""
@@ -46,6 +46,9 @@ interface SongDao {
 
     @Query("UPDATE songs SET providerId = :fallbackProviderId, sourceUrl = '' WHERE id = :songId")
     suspend fun removeDownloadStatus(songId: String, fallbackProviderId: String = "youtube")
+
+    @Query("SELECT EXISTS(SELECT 1 FROM favorites WHERE songId = :songId) OR EXISTS(SELECT 1 FROM playlist_songs WHERE songId = :songId) OR EXISTS(SELECT 1 FROM playback_history WHERE songId = :songId)")
+    suspend fun isReferencedByUserCollections(songId: String): Boolean
 
     @Query("UPDATE songs SET playCount = playCount + 1 WHERE id = :songId")
     suspend fun incrementPlayCount(songId: String)
@@ -137,6 +140,19 @@ interface PlaylistDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun addSongsToPlaylist(crossRefs: List<PlaylistSongCrossRef>)
+
+    @Query("SELECT COALESCE(MAX(position), -1) + 1 FROM playlist_songs WHERE playlistId = :playlistId")
+    suspend fun getNextSongPosition(playlistId: String): Int
+
+    @Query("UPDATE playlist_songs SET position = :position WHERE playlistId = :playlistId AND songId = :songId")
+    suspend fun updateSongPosition(playlistId: String, songId: String, position: Int)
+
+    @Transaction
+    suspend fun reorderPlaylistSongs(playlistId: String, orderedSongIds: List<String>) {
+        orderedSongIds.forEachIndexed { index, songId ->
+            updateSongPosition(playlistId = playlistId, songId = songId, position = index)
+        }
+    }
 
     @Query("DELETE FROM playlist_songs WHERE playlistId = :playlistId")
     suspend fun clearPlaylistSongs(playlistId: String)

@@ -44,7 +44,10 @@ data class LofiQPlayerState(
     val activeProviderId: String? = null,
     val isCrossfading: Boolean = false,
     val activeAudioSessionId: Int = 0,
-    val playbackIntent: PlaybackIntent = PlaybackIntent.USER_PAUSED
+    val playbackIntent: PlaybackIntent = PlaybackIntent.USER_PAUSED,
+    val isWaitingForNetwork: Boolean = false,
+    val queueSourceType: QueueSourceType = QueueSourceType.SINGLE_SONG,
+    val isSmartAutoplayEnabled: Boolean = true
 ) {
     val progressFraction: Float
         get() = if (durationMs > 0) (currentPositionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else 0f

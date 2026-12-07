@@ -18,8 +18,9 @@ fun DetailScreen(
     onNavigateBack: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val playerState by playbackEngine.playerState.collectAsState()
-    val currentPlayingId = playerState.currentSong?.id
+    val currentSong by playbackEngine.currentSongFlow.collectAsState()
+    val isPlaying by playbackEngine.isPlayingFlow.collectAsState()
+    val currentPlayingId = currentSong?.id
 
     CollectionDetailScreen(
         title = title,
@@ -27,7 +28,7 @@ fun DetailScreen(
         typeLabel = "COLLECTION",
         artworkUrl = artworkUrl,
         tracks = tracks,
-        isPlaying = playerState.isPlaying,
+        isPlaying = isPlaying,
         currentSongId = currentPlayingId,
         onBack = onNavigateBack,
         onPlaySong = { song, queue ->

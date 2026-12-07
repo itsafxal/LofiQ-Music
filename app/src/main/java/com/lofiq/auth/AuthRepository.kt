@@ -1,44 +1,110 @@
 package com.lofiq.auth
 
 import android.content.Context
+import android.webkit.CookieManager
+import androidx.annotation.VisibleForTesting
 import androidx.datastore.core.DataStore
-import androidx.datastore.preferences.core.*
+import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.emptyPreferences
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.preferencesDataStoreFile
 import com.lofiq.core.common.DispatcherProvider
 import com.lofiq.core.common.LofiQLogger
+import com.lofiq.core.security.SecureCredentialStore
+import com.lofiq.core.security.SecureStorageException
+import com.lofiq.core.security.SecureStorageStatus
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
-import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.*
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonObject
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.IOException
-import androidx.datastore.preferences.core.PreferenceDataStoreFactory
-import androidx.datastore.preferences.preferencesDataStoreFile
-import kotlinx.coroutines.SupervisorJob
+import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 import javax.inject.Singleton
 
 @Singleton
-class AuthRepository @Inject constructor(
-    @ApplicationContext private val context: Context,
+class AuthRepository @VisibleForTesting internal constructor(
+    private val context: Context,
     private val okHttpClient: OkHttpClient,
     private val json: Json,
-    private val dispatchers: DispatcherProvider
+    private val dispatchers: DispatcherProvider,
+    private val dataStore: DataStore<Preferences>,
+    private val secureCredentialStore: SecureCredentialStore
 ) {
-    private val dataStore: DataStore<Preferences> = PreferenceDataStoreFactory.create(
-        scope = CoroutineScope(dispatchers.io + SupervisorJob()),
-        produceFile = { context.preferencesDataStoreFile("lofiq_auth_preferences") }
+    @Inject
+    constructor(
+        @ApplicationContext context: Context,
+        okHttpClient: OkHttpClient,
+        json: Json,
+        dispatchers: DispatcherProvider,
+        secureCredentialStore: SecureCredentialStore
+    ) : this(
+        context = context,
+        okHttpClient = okHttpClient,
+        json = json,
+        dispatchers = dispatchers,
+        dataStore = PreferenceDataStoreFactory.create(
+            scope = CoroutineScope(dispatchers.io + SupervisorJob()),
+            produceFile = { context.preferencesDataStoreFile("lofiq_auth_preferences") }
+        ),
+        secureCredentialStore = secureCredentialStore
     )
 
+    @VisibleForTesting
+    internal constructor(
+        context: Context,
+        okHttpClient: OkHttpClient,
+        json: Json,
+        dispatchers: DispatcherProvider
+    ) : this(
+        context = context,
+        okHttpClient = okHttpClient,
+        json = json,
+        dispatchers = dispatchers,
+        dataStore = PreferenceDataStoreFactory.create(
+            scope = CoroutineScope(dispatchers.io + SupervisorJob()),
+            produceFile = { context.preferencesDataStoreFile("lofiq_auth_preferences") }
+        ),
+        secureCredentialStore = SecureCredentialStore.getOrCreateForJvmTest(context, dispatchers)
+    )
+
+    companion object {
+        internal const val SECURE_KEY_YTM_COOKIES = "ytm_session_cookies"
+        internal const val SECURE_KEY_YTM_EMAIL = "ytm_user_email"
+        internal const val SECURE_KEY_YTM_CHANNEL_ID = "ytm_user_channel_id"
+    }
+
     private object PreferencesKeys {
+        // Legacy keys cleaned up once migrated into AndroidKeyStore-encrypted SecureCredentialStore
         val COOKIES = stringPreferencesKey("auth_cookies")
         val USER_NAME = stringPreferencesKey("user_name")
         val USER_EMAIL = stringPreferencesKey("user_email")
@@ -47,39 +113,101 @@ class AuthRepository @Inject constructor(
         val IS_LOGGED_IN = booleanPreferencesKey("is_logged_in")
     }
 
+    private val migrationMutex = Mutex()
+    private val sessionGeneration = AtomicLong(0L)
+
+    @Volatile
+    private var migrationAttempted = false
+
     @Volatile
     private var inMemoryCookies: String? = null
 
+    private data class SensitiveAccountMetadata(
+        val email: String? = null,
+        val channelId: String? = null
+    )
+
+    private val sensitiveMetadataFlow = MutableStateFlow(SensitiveAccountMetadata())
+
+    val secureStorageStatus: StateFlow<SecureStorageStatus> = secureCredentialStore.status
+
     init {
-        CoroutineScope(dispatchers.io).launch {
-            dataStore.data.catch { }.collect { prefs ->
-                inMemoryCookies = prefs[PreferencesKeys.COOKIES]
+        CoroutineScope(dispatchers.io + SupervisorJob()).launch {
+            runCatching { ensureInitializedAndMigrated() }
+        }
+    }
+
+    /**
+     * Performs verified, idempotent one-time migration of legacy plaintext YTM credentials
+     * into Keystore-encrypted [SecureCredentialStore] and populates in-memory session state.
+     */
+    suspend fun ensureInitializedAndMigrated() = withContext(dispatchers.io) {
+        if (migrationAttempted && inMemoryCookies != null) return@withContext
+        migrationMutex.withLock {
+            if (!migrationAttempted) {
+                val cookiesMigrated = secureCredentialStore.migrateLegacySecret(
+                    migrationId = "ytm_cookies_v1",
+                    keyName = SECURE_KEY_YTM_COOKIES,
+                    legacyReader = { dataStore.data.catch { emit(emptyPreferences()) }.firstOrNull()?.get(PreferencesKeys.COOKIES) },
+                    legacyRemover = { dataStore.edit { it.remove(PreferencesKeys.COOKIES) } }
+                )
+                val emailMigrated = secureCredentialStore.migrateLegacySecret(
+                    migrationId = "ytm_email_v1",
+                    keyName = SECURE_KEY_YTM_EMAIL,
+                    legacyReader = { dataStore.data.catch { emit(emptyPreferences()) }.firstOrNull()?.get(PreferencesKeys.USER_EMAIL) },
+                    legacyRemover = { dataStore.edit { it.remove(PreferencesKeys.USER_EMAIL) } }
+                )
+                val channelMigrated = secureCredentialStore.migrateLegacySecret(
+                    migrationId = "ytm_channel_id_v1",
+                    keyName = SECURE_KEY_YTM_CHANNEL_ID,
+                    legacyReader = { dataStore.data.catch { emit(emptyPreferences()) }.firstOrNull()?.get(PreferencesKeys.USER_CHANNEL_ID) },
+                    legacyRemover = { dataStore.edit { it.remove(PreferencesKeys.USER_CHANNEL_ID) } }
+                )
+                if (cookiesMigrated && emailMigrated && channelMigrated) {
+                    migrationAttempted = true
+                }
+            }
+
+            val decryptedCookies = secureCredentialStore.getSecret(SECURE_KEY_YTM_COOKIES)
+            val decryptedEmail = secureCredentialStore.getSecret(SECURE_KEY_YTM_EMAIL)
+            val decryptedChannelId = secureCredentialStore.getSecret(SECURE_KEY_YTM_CHANNEL_ID)
+            inMemoryCookies = decryptedCookies
+            sensitiveMetadataFlow.value = SensitiveAccountMetadata(
+                email = decryptedEmail,
+                channelId = decryptedChannelId
+            )
+
+            // Only reset IS_LOGGED_IN on permanent key invalidation/corruption so transient Keystore unavailability
+            // never destroys legacy recovery opportunities while still failing closed on cookie reads.
+            val wasLoggedIn = dataStore.data.catch { emit(emptyPreferences()) }.firstOrNull()?.get(PreferencesKeys.IS_LOGGED_IN) == true
+            if (wasLoggedIn && decryptedCookies.isNullOrBlank() && secureCredentialStore.status.value == SecureStorageStatus.REAUTH_REQUIRED) {
+                dataStore.edit { it[PreferencesKeys.IS_LOGGED_IN] = false }
             }
         }
     }
 
-    val userAccount: Flow<UserAccount> = dataStore.data
-        .catch { emit(emptyPreferences()) }
-        .map { prefs ->
-            val isLoggedIn = prefs[PreferencesKeys.IS_LOGGED_IN] ?: false
-            if (!isLoggedIn) {
-                UserAccount.GUEST
-            } else {
-                UserAccount(
-                    name = prefs[PreferencesKeys.USER_NAME] ?: "YouTube Music User",
-                    email = prefs[PreferencesKeys.USER_EMAIL],
-                    avatarUrl = prefs[PreferencesKeys.USER_AVATAR],
-                    channelId = prefs[PreferencesKeys.USER_CHANNEL_ID],
-                    isLoggedIn = true
-                )
-            }
+    val userAccount: Flow<UserAccount> = combine(
+        dataStore.data.catch { emit(emptyPreferences()) },
+        sensitiveMetadataFlow,
+        secureCredentialStore.status
+    ) { prefs, sensitive, _ ->
+        val isLoggedIn = prefs[PreferencesKeys.IS_LOGGED_IN] ?: false
+        if (!isLoggedIn) {
+            UserAccount.GUEST
+        } else {
+            UserAccount(
+                name = prefs[PreferencesKeys.USER_NAME] ?: "YouTube Music User",
+                email = sensitive.email ?: prefs[PreferencesKeys.USER_EMAIL],
+                avatarUrl = prefs[PreferencesKeys.USER_AVATAR],
+                channelId = sensitive.channelId ?: prefs[PreferencesKeys.USER_CHANNEL_ID],
+                isLoggedIn = true
+            )
         }
+    }
 
-    val rawCookies: Flow<String?> = dataStore.data
-        .catch { exception ->
-            if (exception is IOException) emit(emptyPreferences()) else throw exception
-        }
-        .map { prefs -> prefs[PreferencesKeys.COOKIES] }
+    val rawCookies: Flow<String?> = userAccount.map { account ->
+        if (account.isLoggedIn) getCookies() else null
+    }
 
     fun getCachedCookies(): String? = inMemoryCookies
 
@@ -102,7 +230,10 @@ class AuthRepository @Inject constructor(
     }
 
     suspend fun getCookies(): String? = withContext(dispatchers.io) {
-        inMemoryCookies ?: dataStore.data.map { it[PreferencesKeys.COOKIES] }.firstOrNull()
+        ensureInitializedAndMigrated()
+        inMemoryCookies ?: secureCredentialStore.getSecret(SECURE_KEY_YTM_COOKIES)?.also {
+            inMemoryCookies = it
+        }
     }
 
     suspend fun getAuthHeaders(): Map<String, String> = withContext(dispatchers.io) {
@@ -124,21 +255,33 @@ class AuthRepository @Inject constructor(
     }
 
     suspend fun saveCookiesAndSyncProfile(cookies: String, preExtractedAccount: UserAccount? = null): Result<UserAccount> = withContext(dispatchers.io) {
+        val generation = sessionGeneration.incrementAndGet()
         try {
-            inMemoryCookies = cookies
+            ensureInitializedAndMigrated()
             val sapisid = AuthCryptoUtils.extractSapisid(cookies)
             if (sapisid.isNullOrBlank()) {
                 return@withContext Result.failure(IllegalArgumentException("Invalid cookies: SAPISID not found"))
             }
 
-            // Save raw cookies first
+            // Guard against stale async completion overwriting a newer signOut/login
+            if (sessionGeneration.get() != generation) {
+                return@withContext Result.failure(IllegalStateException("Authentication session superseded"))
+            }
+
+            // Fail closed: persist cookies ONLY inside Keystore-encrypted SecureCredentialStore
+            secureCredentialStore.putSecret(SECURE_KEY_YTM_COOKIES, cookies)
+            inMemoryCookies = cookies
+
             dataStore.edit { prefs ->
-                prefs[PreferencesKeys.COOKIES] = cookies
+                prefs.remove(PreferencesKeys.COOKIES)
                 prefs[PreferencesKeys.IS_LOGGED_IN] = true
             }
 
-            // Fetch profile info from YouTube Music Innertube API or use pre-extracted info
             val profile = fetchUserProfile(cookies)
+            if (sessionGeneration.get() != generation) {
+                return@withContext Result.failure(IllegalStateException("Authentication session signed out during sync"))
+            }
+
             val finalProfile = if (profile.isLoggedIn && profile.name.isNotBlank() && profile.name != "Guest" && profile.name != "YouTube Music User") {
                 profile
             } else if (preExtractedAccount != null && preExtractedAccount.name.isNotBlank() && preExtractedAccount.name != "Guest" && preExtractedAccount.name != "YouTube Music User") {
@@ -155,19 +298,41 @@ class AuthRepository @Inject constructor(
                 )
             }
 
+            if (finalProfile.email != null) {
+                secureCredentialStore.putSecret(SECURE_KEY_YTM_EMAIL, finalProfile.email)
+            } else {
+                secureCredentialStore.removeSecret(SECURE_KEY_YTM_EMAIL)
+            }
+            if (finalProfile.channelId != null) {
+                secureCredentialStore.putSecret(SECURE_KEY_YTM_CHANNEL_ID, finalProfile.channelId)
+            } else {
+                secureCredentialStore.removeSecret(SECURE_KEY_YTM_CHANNEL_ID)
+            }
+            sensitiveMetadataFlow.value = SensitiveAccountMetadata(
+                email = finalProfile.email,
+                channelId = finalProfile.channelId
+            )
+
             dataStore.edit { prefs ->
-                prefs[PreferencesKeys.COOKIES] = cookies
+                prefs.remove(PreferencesKeys.COOKIES)
+                prefs.remove(PreferencesKeys.USER_EMAIL)
+                prefs.remove(PreferencesKeys.USER_CHANNEL_ID)
                 prefs[PreferencesKeys.USER_NAME] = finalProfile.name
-                if (finalProfile.email != null) prefs[PreferencesKeys.USER_EMAIL] = finalProfile.email
                 if (finalProfile.avatarUrl != null) prefs[PreferencesKeys.USER_AVATAR] = finalProfile.avatarUrl
-                if (finalProfile.channelId != null) prefs[PreferencesKeys.USER_CHANNEL_ID] = finalProfile.channelId
                 prefs[PreferencesKeys.IS_LOGGED_IN] = true
             }
 
-            LofiQLogger.i(LofiQLogger.Category.PLAYBACK, "YouTube Music Auth successful for: ${finalProfile.name}")
+            LofiQLogger.i(LofiQLogger.Category.PLAYBACK, "[ACCOUNT][YOUTUBE] Encrypted session saved cleanly")
             Result.success(finalProfile)
+        } catch (e: SecureStorageException) {
+            if (sessionGeneration.get() == generation) {
+                inMemoryCookies = null
+                runCatching { dataStore.edit { it[PreferencesKeys.IS_LOGGED_IN] = false } }
+            }
+            LofiQLogger.e(LofiQLogger.Category.PLAYBACK, "Secure credential storage unavailable during YouTube auth")
+            Result.failure(IllegalStateException("Secure credential storage is unavailable on this device. Please reconnect your account."))
         } catch (e: Exception) {
-            LofiQLogger.e(LofiQLogger.Category.PLAYBACK, "Auth sync failed: ${e.message}", e)
+            LofiQLogger.e(LofiQLogger.Category.PLAYBACK, "Auth sync failed: ${e.message}")
             Result.failure(e)
         }
     }
@@ -210,7 +375,7 @@ class AuthRepository @Inject constructor(
                 if (!body.isNullOrBlank()) {
                     val parsed = parseUserProfileFromElement(json.parseToJsonElement(body))
                     if (parsed != null && parsed.isLoggedIn) {
-                        LofiQLogger.i(LofiQLogger.Category.PLAYBACK, "[ACCOUNT][YOUTUBE] Profile request completed status=200 profileFound=true accountName=${parsed.name}")
+                        LofiQLogger.i(LofiQLogger.Category.PLAYBACK, "[ACCOUNT][YOUTUBE] Profile request completed status=200 profileFound=true")
                         return@withContext parsed
                     }
                 }
@@ -332,7 +497,6 @@ class AuthRepository @Inject constructor(
 
     private fun parseUserProfileFromHtml(html: String): UserAccount? {
         try {
-            // Find ytInitialData JSON object inside script
             val pattern = java.util.regex.Pattern.compile("""(?:window\["ytInitialData"\]|var ytInitialData|ytInitialData)\s*=\s*(\{.+?\});""", java.util.regex.Pattern.DOTALL)
             val matcher = pattern.matcher(html)
             if (matcher.find()) {
@@ -344,7 +508,6 @@ class AuthRepository @Inject constructor(
                 }
             }
 
-            // Fallback regex matching for avatar and account name in HTML
             val avatarPattern = java.util.regex.Pattern.compile("""https://lh3\.googleusercontent\.com/[a-zA-Z0-9_\-=]+""")
             val avatarMatcher = avatarPattern.matcher(html)
             val avatarUrl = if (avatarMatcher.find()) avatarMatcher.group(0) else null
@@ -376,7 +539,6 @@ class AuthRepository @Inject constructor(
         fun traverse(el: JsonElement) {
             when (el) {
                 is JsonObject -> {
-                    // Check activeAccountHeaderRenderer
                     if (el.containsKey("activeAccountHeaderRenderer")) {
                         val header = el["activeAccountHeaderRenderer"]?.jsonObject
                         if (header != null) {
@@ -415,7 +577,6 @@ class AuthRepository @Inject constructor(
                         }
                     }
 
-                    // Check googleAccountHeaderRenderer
                     if (el.containsKey("googleAccountHeaderRenderer")) {
                         val header = el["googleAccountHeaderRenderer"]?.jsonObject
                         if (header != null) {
@@ -432,7 +593,6 @@ class AuthRepository @Inject constructor(
                         }
                     }
 
-                    // Check musicAccountButtonRenderer / accountButton
                     if (el.containsKey("musicAccountButtonRenderer")) {
                         val btn = el["musicAccountButtonRenderer"]?.jsonObject
                         if (btn != null) {
@@ -459,7 +619,6 @@ class AuthRepository @Inject constructor(
                         }
                     }
 
-                    // Check accountItemRenderer
                     if (el.containsKey("accountItemRenderer")) {
                         val item = el["accountItemRenderer"]?.jsonObject
                         if (item != null) {
@@ -509,6 +668,12 @@ class AuthRepository @Inject constructor(
     }
 
     suspend fun signOut() = withContext(dispatchers.io) {
+        sessionGeneration.incrementAndGet()
+        inMemoryCookies = null
+        sensitiveMetadataFlow.value = SensitiveAccountMetadata()
+        secureCredentialStore.clearAllForNamespace(
+            listOf(SECURE_KEY_YTM_COOKIES, SECURE_KEY_YTM_EMAIL, SECURE_KEY_YTM_CHANNEL_ID)
+        )
         dataStore.edit { prefs ->
             prefs.remove(PreferencesKeys.COOKIES)
             prefs.remove(PreferencesKeys.USER_NAME)
@@ -518,11 +683,29 @@ class AuthRepository @Inject constructor(
             prefs[PreferencesKeys.IS_LOGGED_IN] = false
         }
         withContext(dispatchers.main) {
-            try {
-                android.webkit.CookieManager.getInstance().removeAllCookies(null)
-                android.webkit.CookieManager.getInstance().flush()
-            } catch (_: Exception) {}
+            // Clear ONLY Google / YouTube cookies so Spotify's WebView session remains independent
+            runCatching {
+                val cm = CookieManager.getInstance()
+                val ytDomains = listOf(
+                    "https://music.youtube.com" to ".youtube.com",
+                    "https://www.youtube.com" to ".youtube.com",
+                    "https://youtube.com" to ".youtube.com",
+                    "https://accounts.google.com" to ".google.com"
+                )
+                for ((url, cookieDomain) in ytDomains) {
+                    val names = cm.getCookie(url)?.split(";")
+                        ?.map { it.substringBefore("=").trim() }
+                        ?.filter { it.isNotBlank() }
+                        .orEmpty()
+                    for (name in names) {
+                        val expired = "$name=; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/"
+                        cm.setCookie(url, expired)
+                        cm.setCookie(url, "$expired; Domain=$cookieDomain")
+                    }
+                }
+                cm.flush()
+            }
         }
-        LofiQLogger.i(LofiQLogger.Category.PLAYBACK, "User signed out and cookies cleared")
+        LofiQLogger.i(LofiQLogger.Category.PLAYBACK, "YouTube Music session disconnected and encrypted credentials cleared")
     }
 }

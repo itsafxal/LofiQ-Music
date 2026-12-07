@@ -244,6 +244,12 @@
             android:exported="false"
             android:foregroundServiceType="dataSync" />
 
+        <!-- WorkManager Foreground Service Type Declaration Required on Android 14+ (API 34+) -->
+        <service
+            android:name="androidx.work.impl.foreground.SystemForegroundService"
+            android:foregroundServiceType="dataSync"
+            tools:node="merge" />
+
         <!-- Event-Driven Remote Invalidation (Firebase Cloud Messaging) -->
         <service
             android:name=".core.fcm.LofiQFirebaseMessagingService"

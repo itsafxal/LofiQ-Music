@@ -449,13 +449,64 @@ object AudioTagEmbedder {
         artworkBytes: ByteArray?
     ): Boolean {
         var oldId3Size = 0L
+        val preservedFrames = mutableListOf<ByteArray>()
+        val replacedIds = buildSet {
+            if (title.isNotBlank()) add("TIT2")
+            if (artist.isNotBlank()) add("TPE1")
+            if (album.isNotBlank()) add("TALB")
+            if (artworkBytes != null && artworkBytes.isNotEmpty()) add("APIC")
+        }
+
         RandomAccessFile(audioFile, "r").use { raf ->
             val header = ByteArray(10)
-            if (raf.read(header) == 10) {
-                if (header[0] == 'I'.code.toByte() && header[1] == 'D'.code.toByte() && header[2] == '3'.code.toByte()) {
-                    val size = synchsafeToInt(header[6], header[7], header[8], header[9])
-                    val hasFooter = (header[5].toInt() and 0x10) != 0
-                    oldId3Size = 10L + size + if (hasFooter) 10L else 0L
+            if (raf.read(header) == 10 &&
+                header[0] == 'I'.code.toByte() &&
+                header[1] == 'D'.code.toByte() &&
+                header[2] == '3'.code.toByte()
+            ) {
+                val majorVersion = header[3].toInt() and 0xFF
+                val flags = header[5].toInt() and 0xFF
+                val tagSize = synchsafeToInt(header[6], header[7], header[8], header[9])
+                val hasFooter = (flags and 0x10) != 0
+                oldId3Size = 10L + tagSize + if (hasFooter) 10L else 0L
+
+                // Preserve existing ID3v2.3/v2.4 frames (especially TXXX ReplayGain tags,
+                // track number, year, genre, album artist) that we are not explicitly replacing.
+                val hasUnsync = (flags and 0x80) != 0
+                val hasExtended = (flags and 0x40) != 0
+                if ((majorVersion == 3 || majorVersion == 4) && !hasUnsync && !hasExtended && tagSize in 10..4_194_304) {
+                    val tagBody = ByteArray(tagSize)
+                    val read = raf.read(tagBody)
+                    if (read == tagSize) {
+                        var offset = 0
+                        while (offset + 10 <= tagBody.size) {
+                            val frameId = String(tagBody, offset, 4, StandardCharsets.US_ASCII)
+                            if (frameId.all { it.code == 0 }) break // padding reached
+                            val validId = frameId.all { it in 'A'..'Z' || it in '0'..'9' }
+                            if (!validId) break
+
+                            val frameSize = if (majorVersion == 4) {
+                                synchsafeToInt(
+                                    tagBody[offset + 4],
+                                    tagBody[offset + 5],
+                                    tagBody[offset + 6],
+                                    tagBody[offset + 7]
+                                )
+                            } else {
+                                ByteBuffer.wrap(tagBody, offset + 4, 4).int
+                            }
+                            if (frameSize <= 0 || offset + 10 + frameSize > tagBody.size) break
+
+                            if (frameId !in replacedIds) {
+                                val normalizedFrame = ByteArray(10 + frameSize)
+                                System.arraycopy(tagBody, offset, normalizedFrame, 0, 10 + frameSize)
+                                // Re-write size as standard ID3v2.3 32-bit integer
+                                ByteBuffer.wrap(normalizedFrame, 4, 4).putInt(frameSize)
+                                preservedFrames.add(normalizedFrame)
+                            }
+                            offset += 10 + frameSize
+                        }
+                    }
                 }
             }
         }
@@ -464,6 +515,7 @@ object AudioTagEmbedder {
         if (title.isNotBlank()) frames.add(buildId3TextFrame("TIT2", title))
         if (artist.isNotBlank()) frames.add(buildId3TextFrame("TPE1", artist))
         if (album.isNotBlank()) frames.add(buildId3TextFrame("TALB", album))
+        frames.addAll(preservedFrames)
         if (artworkBytes != null && artworkBytes.isNotEmpty()) {
             frames.add(buildId3ApicFrame(artworkBytes))
         }

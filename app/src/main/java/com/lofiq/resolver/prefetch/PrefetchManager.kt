@@ -34,13 +34,20 @@ class PrefetchManager @Inject constructor(
                         .trim()
                         .ifBlank { song.artist }
 
+                    val providerHint = when {
+                        song.providerId == "jiosaavn" || song.providerId == "youtube" -> song.providerId
+                        song.id.startsWith("yt_") -> "youtube"
+                        else -> null
+                    }
                     val request = ResolveRequest(
                         songId = song.id,
                         songTitle = song.title,
                         artistName = cleanArtist,
                         albumName = song.album,
                         durationSeconds = song.durationSeconds,
-                        preferredQuality = quality
+                        preferredQuality = quality,
+                        providerHint = providerHint,
+                        language = song.language
                     )
                     val result = resolverManager.resolve(request)
                     LofiQLogger.i(LofiQLogger.Category.PREFETCH, "Prefetched stream successfully for: '${song.title}' -> ${result.streamUrl.take(40)}...")

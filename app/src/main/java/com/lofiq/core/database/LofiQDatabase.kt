@@ -17,8 +17,8 @@ import com.lofiq.core.database.entities.*
         QueueSnapshotEntity::class,
         CachedMetadataEntity::class
     ],
-    version = 1,
-    exportSchema = false
+    version = LofiQDatabase.DATABASE_VERSION,
+    exportSchema = true
 )
 abstract class LofiQDatabase : RoomDatabase() {
     abstract fun songDao(): SongDao
@@ -30,5 +30,6 @@ abstract class LofiQDatabase : RoomDatabase() {
 
     companion object {
         const val DATABASE_NAME = "lofiq_music.db"
+        const val DATABASE_VERSION = 2
     }
 }

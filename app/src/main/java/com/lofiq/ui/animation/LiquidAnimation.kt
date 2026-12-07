@@ -4,6 +4,7 @@ import androidx.compose.animation.*
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -21,13 +22,21 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.scale
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.disabled
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.lofiq.ui.haptics.Haptic
@@ -64,13 +73,14 @@ object LiquidAnimationTokens {
 fun <T> rememberLiquidSpring(
     dampingRatio: Float = Spring.DampingRatioLowBouncy,
     stiffness: Float = Spring.StiffnessMediumLow
-): SpringSpec<T> {
+): FiniteAnimationSpec<T> {
     val isPerfMode = LocalPerformanceModeEnabled.current
-    return remember(isPerfMode, dampingRatio, stiffness) {
-        if (isPerfMode) {
-            spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessHigh)
-        } else {
-            spring(dampingRatio = dampingRatio, stiffness = stiffness)
+    val isReducedMotion = LocalReducedMotionEnabled.current
+    return remember(isPerfMode, isReducedMotion, dampingRatio, stiffness) {
+        when {
+            isReducedMotion -> snap()
+            isPerfMode -> spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessHigh)
+            else -> spring(dampingRatio = dampingRatio, stiffness = stiffness)
         }
     }
 }
@@ -82,13 +92,17 @@ fun <T> rememberLiquidSpring(
 fun <T> rememberLiquidTween(
     durationMillis: Int = 300,
     easing: androidx.compose.animation.core.Easing = LiquidAnimationTokens.FluidDecelEasing
-): TweenSpec<T> {
+): DurationBasedAnimationSpec<T> {
     val isPerfMode = LocalPerformanceModeEnabled.current
-    return remember(isPerfMode, durationMillis) {
-        tween(
-            durationMillis = if (isPerfMode) (durationMillis * 0.65f).toInt() else durationMillis,
-            easing = if (isPerfMode) FastOutSlowInEasing else easing
-        )
+    val isReducedMotion = LocalReducedMotionEnabled.current
+    return remember(isPerfMode, isReducedMotion, durationMillis) {
+        when {
+            isReducedMotion -> tween(durationMillis = 0)
+            else -> tween(
+                durationMillis = if (isPerfMode) (durationMillis * 0.65f).toInt() else durationMillis,
+                easing = if (isPerfMode) FastOutSlowInEasing else easing
+            )
+        }
     }
 }
 
@@ -101,24 +115,40 @@ fun Modifier.liquidPressEffect(
     enabled: Boolean = true,
     haptic: Haptic? = Haptic.Tap,
     targetScaleOnPress: Float = 0.93f,
+    role: Role? = Role.Button,
+    contentDescription: String? = null,
     onClick: () -> Unit
 ): Modifier {
     val isPerfMode = LocalPerformanceModeEnabled.current
+    val reduceMotion = isPerfMode || LocalReducedMotionEnabled.current
     val haptics = rememberHaptics()
     var isPressed by remember { mutableStateOf(false) }
 
     val animatedScale by animateFloatAsState(
-        targetValue = if (isPressed && !isPerfMode) targetScaleOnPress else 1.0f,
-        animationSpec = spring(
-            dampingRatio = if (isPressed) Spring.DampingRatioNoBouncy else Spring.DampingRatioLowBouncy,
-            stiffness = if (isPressed) Spring.StiffnessHigh else Spring.StiffnessMediumLow
-        ),
+        targetValue = if (isPressed && !reduceMotion) targetScaleOnPress else 1.0f,
+        animationSpec = if (reduceMotion) {
+            snap()
+        } else {
+            spring(
+                dampingRatio = if (isPressed) Spring.DampingRatioNoBouncy else Spring.DampingRatioLowBouncy,
+                stiffness = if (isPressed) Spring.StiffnessHigh else Spring.StiffnessMediumLow
+            )
+        },
         label = "liquidPressScale"
     )
 
     return this
-        .scale(animatedScale)
-        .pointerInput(enabled, isPerfMode) {
+        .semantics(mergeDescendants = true) {
+            if (role != null) this.role = role
+            if (!contentDescription.isNullOrBlank()) this.contentDescription = contentDescription
+            if (!enabled) disabled()
+        }
+        .graphicsLayer {
+            val s = animatedScale
+            scaleX = s
+            scaleY = s
+        }
+        .pointerInput(enabled, reduceMotion) {
             if (!enabled) return@pointerInput
             detectTapGestures(
                 onPress = {
@@ -150,12 +180,15 @@ fun LiquidPlayPauseButton(
 ) {
     val isLiquidGlass = isLiquidGlassActive()
     val isPerfMode = LocalPerformanceModeEnabled.current
+    val reduceMotion = isPerfMode || LocalReducedMotionEnabled.current
     val haptics = rememberHaptics()
+    val currentIsPlaying by rememberUpdatedState(isPlaying)
+    val currentOnClick by rememberUpdatedState(onClick)
 
     var isPressed by remember { mutableStateOf(false) }
     val pressScale by animateFloatAsState(
-        targetValue = if (isPressed && !isPerfMode) 0.88f else 1.0f,
-        animationSpec = spring(
+        targetValue = if (isPressed && !reduceMotion) 0.88f else 1.0f,
+        animationSpec = if (reduceMotion) snap() else spring(
             dampingRatio = Spring.DampingRatioLowBouncy,
             stiffness = Spring.StiffnessMediumLow
         ),
@@ -188,10 +221,24 @@ fun LiquidPlayPauseButton(
         }
     }
 
+    val playPauseDescription = when {
+        isBuffering -> "Buffering playback"
+        isPlaying -> "Pause"
+        else -> "Play"
+    }
+
     Box(
         modifier = modifier
             .size(size)
-            .scale(pressScale)
+            .semantics(mergeDescendants = true) {
+                role = Role.Button
+                contentDescription = playPauseDescription
+            }
+            .graphicsLayer {
+                val s = pressScale
+                scaleX = s
+                scaleY = s
+            }
             .then(
                 if (isLiquidGlass) {
                     Modifier.shadow(
@@ -212,12 +259,12 @@ fun LiquidPlayPauseButton(
                         isPressed = false
                     },
                     onTap = {
-                        if (isPlaying) {
+                        if (currentIsPlaying) {
                             haptics.play(Haptic.Pause)
                         } else {
                             haptics.play(Haptic.Resume)
                         }
-                        onClick()
+                        currentOnClick()
                     }
                 )
             },
@@ -226,8 +273,8 @@ fun LiquidPlayPauseButton(
         AnimatedContent(
             targetState = isBuffering to isPlaying,
             transitionSpec = {
-                if (isPerfMode) {
-                    fadeIn(animationSpec = tween(100)) togetherWith fadeOut(animationSpec = tween(100))
+                if (reduceMotion) {
+                    fadeIn(animationSpec = tween(80)) togetherWith fadeOut(animationSpec = tween(80))
                 } else {
                     (scaleIn(
                         initialScale = 0.70f,
@@ -277,8 +324,9 @@ fun LiquidShimmerBox(
     shape: Shape = RoundedCornerShape(12.dp)
 ) {
     val isPerfMode = LocalPerformanceModeEnabled.current
+    val reduceMotion = isPerfMode || LocalReducedMotionEnabled.current
 
-    if (isPerfMode) {
+    if (reduceMotion) {
         Box(
             modifier = modifier
                 .clip(shape)
@@ -286,7 +334,7 @@ fun LiquidShimmerBox(
         )
     } else {
         val transition = rememberInfiniteTransition(label = "shimmerTransition")
-        val translateAnim by transition.animateFloat(
+        val translateState = transition.animateFloat(
             initialValue = -300f,
             targetValue = 600f,
             animationSpec = infiniteRepeatable(
@@ -296,26 +344,30 @@ fun LiquidShimmerBox(
             label = "shimmerTranslate"
         )
 
-        val shimmerBrush = Brush.linearGradient(
-            colors = listOf(
-                Color.White.copy(alpha = 0.06f),
-                Color.White.copy(alpha = 0.18f),
-                Color.White.copy(alpha = 0.06f)
-            ),
-            start = androidx.compose.ui.geometry.Offset(translateAnim, translateAnim),
-            end = androidx.compose.ui.geometry.Offset(translateAnim + 200f, translateAnim + 200f)
-        )
-
         Box(
             modifier = modifier
                 .clip(shape)
-                .background(shimmerBrush)
+                .drawBehind {
+                    val shift = translateState.value
+                    drawRect(
+                        brush = Brush.linearGradient(
+                            colors = listOf(
+                                Color.White.copy(alpha = 0.06f),
+                                Color.White.copy(alpha = 0.18f),
+                                Color.White.copy(alpha = 0.06f)
+                            ),
+                            start = Offset(shift, shift),
+                            end = Offset(shift + 200f, shift + 200f)
+                        )
+                    )
+                }
         )
     }
 }
 
 /**
- * Modern audio waveform buffering / playing indicator with 3 smooth bouncing liquid bars.
+ * Modern audio waveform buffering / playing indicator with 3 smooth bouncing liquid bars
+ * rendered in a single Draw-phase Canvas with zero frame-by-frame relayout.
  */
 @Composable
 fun LiquidBufferingWave(
@@ -325,8 +377,9 @@ fun LiquidBufferingWave(
     maxHeight: Dp = 18.dp
 ) {
     val isPerfMode = LocalPerformanceModeEnabled.current
+    val reduceMotion = isPerfMode || LocalReducedMotionEnabled.current
 
-    if (isPerfMode) {
+    if (reduceMotion) {
         CircularProgressIndicator(
             color = barColor,
             strokeWidth = 2.dp,
@@ -337,7 +390,7 @@ fun LiquidBufferingWave(
 
     val transition = rememberInfiniteTransition(label = "waveTransition")
 
-    val bar1Height by transition.animateFloat(
+    val bar1State = transition.animateFloat(
         initialValue = 0.3f,
         targetValue = 1.0f,
         animationSpec = infiniteRepeatable(
@@ -347,7 +400,7 @@ fun LiquidBufferingWave(
         label = "bar1"
     )
 
-    val bar2Height by transition.animateFloat(
+    val bar2State = transition.animateFloat(
         initialValue = 0.5f,
         targetValue = 0.2f,
         animationSpec = infiniteRepeatable(
@@ -357,7 +410,7 @@ fun LiquidBufferingWave(
         label = "bar2"
     )
 
-    val bar3Height by transition.animateFloat(
+    val bar3State = transition.animateFloat(
         initialValue = 0.2f,
         targetValue = 0.85f,
         animationSpec = infiniteRepeatable(
@@ -367,18 +420,25 @@ fun LiquidBufferingWave(
         label = "bar3"
     )
 
-    Row(
-        modifier = modifier.height(maxHeight),
-        horizontalArrangement = Arrangement.spacedBy(3.dp),
-        verticalAlignment = Alignment.CenterVertically
+    val gap = 3.dp
+    Canvas(
+        modifier = modifier
+            .height(maxHeight)
+            .width(barWidth * 3 + gap * 2)
     ) {
-        listOf(bar1Height, bar2Height, bar3Height).forEach { fraction ->
-            Box(
-                modifier = Modifier
-                    .width(barWidth)
-                    .fillMaxHeight(fraction)
-                    .clip(RoundedCornerShape(barWidth / 2))
-                    .background(barColor)
+        val wPx = barWidth.toPx()
+        val gapPx = gap.toPx()
+        val radius = wPx / 2f
+        val fractions = floatArrayOf(bar1State.value, bar2State.value, bar3State.value)
+        for (i in fractions.indices) {
+            val hPx = (size.height * fractions[i]).coerceAtLeast(wPx)
+            val x = i * (wPx + gapPx)
+            val top = (size.height - hPx) * 0.5f
+            drawRoundRect(
+                color = barColor,
+                topLeft = Offset(x, top),
+                size = Size(wPx, hPx),
+                cornerRadius = CornerRadius(radius, radius)
             )
         }
     }

@@ -19,7 +19,9 @@ class UpdateNotificationReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent?) {
         if (intent?.action == ACTION_DISMISS) {
-            val version = intent.getStringExtra(EXTRA_VERSION) ?: ""
+            val rawVersion = intent.getStringExtra(EXTRA_VERSION)?.trim().orEmpty()
+            val version = rawVersion.take(32).filter { it.isLetterOrDigit() || it == '.' || it == '-' }
+            if (version.isBlank()) return
             LofiQLogger.d(LofiQLogger.Category.APP, "User deferred update notification for version: $version")
 
             val prefs = context.getSharedPreferences("lofiq_update_prefs", Context.MODE_PRIVATE)

@@ -15,12 +15,15 @@ class StreamValidator @Inject constructor(
     private val httpClient: OkHttpClient,
     private val dispatchers: DispatcherProvider
 ) {
+    // Bounded short-lived memoization prevents duplicate sequential HEAD/Range RTTs during multi-layer resolution
+    private val recentValidatedUrls = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
     // Robust HTTP client for lightweight validation probes with realistic timeouts and redirect handling
     private val probeClient: OkHttpClient by lazy {
         httpClient.newBuilder()
-            .connectTimeout(4000, TimeUnit.MILLISECONDS)
-            .readTimeout(4000, TimeUnit.MILLISECONDS)
-            .callTimeout(5000, TimeUnit.MILLISECONDS)
+            .connectTimeout(3000, TimeUnit.MILLISECONDS)
+            .readTimeout(3000, TimeUnit.MILLISECONDS)
+            .callTimeout(4000, TimeUnit.MILLISECONDS)
             .followRedirects(true)
             .followSslRedirects(true)
             .build()
@@ -41,12 +44,35 @@ class StreamValidator @Inject constructor(
         if (url.isBlank()) return@withContext false
         if (!isValidUrl(url)) return@withContext false
 
+        val now = System.currentTimeMillis()
+        val cachedAt = recentValidatedUrls[url]
+        if (cachedAt != null && (now - cachedAt) < 5_000L) {
+            return@withContext true
+        }
+
         // Attempt 1: Bounded Range Probe for all stream sources (including JioSaavn & YouTube)
         val rangeSuccess = executeRangeProbe(url, headers)
-        if (rangeSuccess) return@withContext true
+        if (rangeSuccess) {
+            recordValidatedUrl(url, now)
+            return@withContext true
+        }
 
         // Attempt 2: Fallback Head / Standard Probe
-        executeFallbackProbe(url, headers)
+        val fallbackSuccess = executeFallbackProbe(url, headers)
+        if (fallbackSuccess) {
+            recordValidatedUrl(url, now)
+        }
+        fallbackSuccess
+    }
+
+    private fun recordValidatedUrl(url: String, nowMs: Long) {
+        if (recentValidatedUrls.size >= 64) {
+            recentValidatedUrls.entries.removeAll { (nowMs - it.value) >= 5_000L }
+            if (recentValidatedUrls.size >= 64) {
+                recentValidatedUrls.clear()
+            }
+        }
+        recentValidatedUrls[url] = nowMs
     }
 
     private fun getAppropriateUserAgent(url: String, headers: Map<String, String>): String {

@@ -8,42 +8,87 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import androidx.annotation.VisibleForTesting
 import com.lofiq.core.common.DispatcherProvider
 import com.lofiq.core.common.LofiQLogger
+import com.lofiq.core.common.NetworkConnectivityStatus
+import com.lofiq.core.common.NetworkQualityMonitor
+import com.lofiq.core.common.NetworkTransportType
+import com.lofiq.core.common.OfflinePlayabilityChecker
 import com.lofiq.core.database.dao.FavoriteDao
 import com.lofiq.core.database.dao.SongDao
 import com.lofiq.core.database.entities.SongEntity
+import com.lofiq.core.datastore.LofiQPreferences
+import com.lofiq.core.model.AudioQuality
 import com.lofiq.core.model.Song
+import com.lofiq.core.security.SafeFilePathValidator
+import com.lofiq.data.repository.toDomain
 import com.lofiq.data.repository.toEntity
 import com.lofiq.resolver.core.ResolveRequest
+import com.lofiq.resolver.core.ResolutionResult
 import com.lofiq.resolver.manager.ResolverManager
 import dagger.hilt.android.qualifiers.ApplicationContext
-import kotlinx.coroutines.*
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
 import java.io.FileOutputStream
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 import javax.inject.Singleton
 
 enum class DownloadState {
     IDLE,
+    QUEUED,
+    RESOLVING,
     DOWNLOADING,
+    PAUSED,
+    WAITING_FOR_NETWORK,
+    WAITING_FOR_WIFI,
+    VERIFYING,
     COMPLETED,
-    FAILED
+    FAILED,
+    CANCELLED
 }
 
 data class TrackDownloadInfo(
     val songId: String,
     val state: DownloadState = DownloadState.IDLE,
     val progress: Float = 0f, // 0.0f to 1.0f
-    val localFilePath: String? = null
+    val localFilePath: String? = null,
+    val errorMessage: String? = null,
+    val bytesDownloaded: Long = 0L,
+    val totalBytes: Long = -1L,
+    val speedBytesPerSec: Long = 0L,
+    val etaSeconds: Long = -1L,
+    val isIndeterminate: Boolean = false,
+    val targetQuality: AudioQuality = AudioQuality.HIGH,
+    val deliveredContainerExt: String? = null,
+    val deliveredBitrateKbps: Int = 0
+)
+
+data class DownloadStorageStats(
+    val count: Int = 0,
+    val totalBytes: Long = 0L,
+    val activeOrQueuedCount: Int = 0,
+    val partialBytes: Long = 0L
 )
 
 @Singleton
@@ -54,59 +99,401 @@ class TrackDownloadManager @Inject constructor(
     private val favoriteDao: FavoriteDao,
     private val okHttpClient: OkHttpClient,
     private val dispatchers: DispatcherProvider,
-    val notificationHelper: DownloadNotificationHelper = DownloadNotificationHelper(context)
+    private val networkQualityMonitor: NetworkQualityMonitor,
+    val notificationHelper: DownloadNotificationHelper = DownloadNotificationHelper(context),
+    private val databaseHealthTracker: com.lofiq.core.database.safety.DatabaseHealthTracker? = null,
+    private val preferences: LofiQPreferences? = null
 ) {
+    companion object {
+        const val MAX_CONCURRENT_DOWNLOADS: Int = 2
+        const val MAX_TRANSIENT_RETRIES: Int = 3
+        const val MAX_URL_REFRESH_ATTEMPTS: Int = 2
+        private const val PROGRESS_PERSIST_INTERVAL_MS: Long = 750L
+    }
+
+    private enum class ControlAction {
+        PAUSE,
+        CANCEL
+    }
+
     private val scope = CoroutineScope(SupervisorJob() + dispatchers.io)
     private val _downloads = MutableStateFlow<Map<String, TrackDownloadInfo>>(emptyMap())
     val downloads: StateFlow<Map<String, TrackDownloadInfo>> = _downloads.asStateFlow()
 
+    private val _storageStats = MutableStateFlow(DownloadStorageStats())
+    val storageStats: StateFlow<DownloadStorageStats> = _storageStats.asStateFlow()
+
+    private val reconcileMutex = Mutex()
+    private val deletedTombstones = ConcurrentHashMap<String, Long>()
+    private val tombstoneLock = Any()
+
+    private val downloadSemaphore = Semaphore(MAX_CONCURRENT_DOWNLOADS)
     private val activeJobs = ConcurrentHashMap<String, Job>()
+    private val activeHttpCalls = ConcurrentHashMap<String, okhttp3.Call>()
+    private val activeJobTokens = ConcurrentHashMap<String, Long>()
+    private val jobTokenGenerator = AtomicLong(0L)
+    private val songExecutionMutexes = ConcurrentHashMap<String, Mutex>()
+    private val controlActions = ConcurrentHashMap<String, ControlAction>()
+    private val lastProgressPersistTimes = ConcurrentHashMap<String, Long>()
+
+    @Volatile
+    private var metaDirectory: File = File(context.filesDir, "downloads_meta")
+
+    @Volatile
+    private var persistenceStore: DownloadPersistenceStore = DownloadPersistenceStore(
+        metaDir = metaDirectory,
+        partialDir = File(context.filesDir, "partial_downloads")
+    )
+
+    @Volatile
+    private var transferEngine: HttpRangeTransferEngine = HttpRangeTransferEngine(okHttpClient = okHttpClient)
+
+    @Volatile
+    private var workManagerSchedulingEnabled: Boolean = true
+
+    @Volatile
+    private var mediaExtractorValidationEnabled: Boolean = true
+
+    @VisibleForTesting
+    internal fun configureForTest(
+        metaDir: File,
+        partialDir: File,
+        allowLoopbackHttp: Boolean = true,
+        chunkSizeBytes: Long = HttpRangeTransferEngine.DEFAULT_CHUNK_SIZE_BYTES,
+        enableWorkManagerScheduling: Boolean = false,
+        enableMediaExtractorCheck: Boolean = false
+    ) {
+        metaDirectory = metaDir
+        persistenceStore = DownloadPersistenceStore(metaDir = metaDir, partialDir = partialDir)
+        transferEngine = HttpRangeTransferEngine(
+            okHttpClient = okHttpClient,
+            chunkSizeBytes = chunkSizeBytes,
+            allowLoopbackHttpForTest = allowLoopbackHttp
+        )
+        workManagerSchedulingEnabled = enableWorkManagerScheduling
+        mediaExtractorValidationEnabled = enableMediaExtractorCheck
+        loadTombstones()
+        restoreRecoveredQueueState()
+    }
 
     init {
         ensureLofiQDirectoryExists()
+        loadTombstones()
+        restoreRecoveredQueueState()
         reconcileDownloads()
+        observeConnectivityAndPolicyChanges()
+        observeDatabaseDownloads()
+    }
+
+    private fun restoreRecoveredQueueState() {
+        val recovered = persistenceStore.loadAndRecover()
+        if (recovered.isEmpty()) return
+
+        val restoredInfos = mutableMapOf<String, TrackDownloadInfo>()
+        for ((songId, record) in recovered) {
+            val recoveredState = runCatching { DownloadState.valueOf(record.stateName) }.getOrDefault(DownloadState.FAILED)
+            if (recoveredState != DownloadState.COMPLETED && recoveredState != DownloadState.CANCELLED) {
+                restoredInfos[songId] = record.toTrackDownloadInfo(recoveredState)
+            }
+        }
+        if (restoredInfos.isNotEmpty()) {
+            _downloads.update { current -> restoredInfos + current }
+            scope.launch {
+                if (readAutoResumeEnabled() && recovered.values.any { it.stateName == DownloadState.QUEUED.name }) {
+                    scheduleQueueDrain()
+                }
+            }
+        }
+    }
+
+    private fun observeDatabaseDownloads() {
         scope.launch {
-            songDao.observeDownloads().collect { downloadedEntities ->
-                _downloads.update { current ->
-                    val updated = current.toMutableMap()
-                    for (entity in downloadedEntities) {
-                        val file = File(entity.sourceUrl)
-                        val lofiqFile = getPublicFileForSong(entity.id, entity.title, entity.artist)
-                        val legacyFile = getLegacyDownloadFile(entity.id)
-
-                        val resolvedPath = when {
-                            file.exists() && file.length() > 10_000L -> file.absolutePath
-                            lofiqFile.exists() && lofiqFile.length() > 10_000L -> lofiqFile.absolutePath
-                            legacyFile.exists() && legacyFile.length() > 10_000L -> {
-                                migrateLegacyDownload(entity, legacyFile)
-                                lofiqFile.absolutePath
-                            }
-                            entity.sourceUrl.startsWith("content://") -> entity.sourceUrl
-                            else -> null
+            songDao.observeDownloads()
+                .catch { error ->
+                    if (error is CancellationException) throw error
+                    databaseHealthTracker?.reportFailure(error)
+                    emit(emptyList())
+                }
+                .collect { downloadedEntities ->
+                    databaseHealthTracker?.reportHealthy()
+                    val activeDbIds = downloadedEntities.mapTo(HashSet()) { it.id }
+                    _downloads.update { current ->
+                        val updated = current.toMutableMap()
+                        // Prune stale COMPLETED UI entries whose DB row was deleted
+                        updated.entries.removeAll { (id, info) ->
+                            info.state == DownloadState.COMPLETED && !activeDbIds.contains(id)
                         }
-
-                        if (resolvedPath != null) {
-                            if (updated[entity.id]?.state != DownloadState.DOWNLOADING) {
+                        for (entity in downloadedEntities) {
+                            val existingState = updated[entity.id]?.state
+                            if (existingState != null && existingState != DownloadState.IDLE && existingState != DownloadState.COMPLETED && existingState != DownloadState.FAILED) {
+                                continue
+                            }
+                            val resolvedPath = resolveExistingEntityPath(entity)
+                            if (resolvedPath != null) {
                                 updated[entity.id] = TrackDownloadInfo(
                                     songId = entity.id,
                                     state = DownloadState.COMPLETED,
                                     progress = 1f,
-                                    localFilePath = resolvedPath
+                                    localFilePath = resolvedPath,
+                                    targetQuality = AudioQuality.fromString(entity.quality),
+                                    deliveredContainerExt = AudioContainerIntegrityValidator
+                                        .inferContainerFromMimeOrCodec(
+                                            AudioContainerIntegrityValidator.mimeTypeForPathOrUri(resolvedPath),
+                                            null
+                                        )?.extension ?: File(resolvedPath).extension.takeIf { it.isNotBlank() }
                                 )
                             }
                         }
+                        updated
                     }
-                    updated
+                    _storageStats.value = computeStorageStatsFromEntities(downloadedEntities)
+                }
+        }
+    }
+
+    private fun tombstoneFile(): File {
+        if (!metaDirectory.exists()) runCatching { metaDirectory.mkdirs() }
+        return File(metaDirectory, "deleted_tombstones_v1.json")
+    }
+
+    private fun loadTombstones() {
+        synchronized(tombstoneLock) {
+            deletedTombstones.clear()
+            val file = tombstoneFile()
+            if (!file.isFile) return
+            val cutoff = System.currentTimeMillis() - 30L * 24L * 60L * 60L * 1000L
+            runCatching {
+                val obj = org.json.JSONObject(file.readText())
+                val keys = obj.keys()
+                while (keys.hasNext()) {
+                    val key = keys.next()
+                    val ts = obj.optLong(key, 0L)
+                    if (ts >= cutoff) {
+                        deletedTombstones[key] = ts
+                    }
                 }
             }
         }
+    }
+
+    private fun persistTombstonesLocked() {
+        runCatching {
+            val cutoff = System.currentTimeMillis() - 30L * 24L * 60L * 60L * 1000L
+            val obj = org.json.JSONObject()
+            deletedTombstones.entries.removeAll { it.value < cutoff }
+            deletedTombstones.forEach { (k, v) -> obj.put(k, v) }
+            val dst = tombstoneFile()
+            val tmp = File(dst.parentFile, "${dst.name}.tmp")
+            tmp.writeText(obj.toString())
+            if (!tmp.renameTo(dst)) {
+                dst.writeText(obj.toString())
+                tmp.delete()
+            }
+        }
+    }
+
+    private fun buildTombstoneKeys(
+        songId: String,
+        title: String? = null,
+        artist: String? = null,
+        sourceUrl: String? = null,
+        fileName: String? = null
+    ): List<String> = buildList {
+        if (songId.isNotBlank()) {
+            add("id:${songId.lowercase()}")
+            add("safe:${songId.replace(Regex("""[^a-zA-Z0-9_-]"""), "_").lowercase()}")
+        }
+        if (!title.isNullOrBlank()) {
+            val cleanT = sanitizeFileName(title).lowercase()
+            val cleanA = sanitizeFileName(artist.orEmpty()).lowercase()
+            if (cleanT.isNotBlank()) {
+                add("ta:$cleanT||$cleanA")
+                add("title:$cleanT")
+            }
+        }
+        if (!sourceUrl.isNullOrBlank()) {
+            add("url:$sourceUrl")
+            if (!sourceUrl.startsWith("content://")) {
+                add("fname:${File(sourceUrl).name.lowercase()}")
+            }
+        }
+        if (!fileName.isNullOrBlank()) {
+            add("fname:${fileName.lowercase()}")
+        }
+    }
+
+    private fun recordDeletedTombstone(
+        songId: String,
+        title: String? = null,
+        artist: String? = null,
+        sourceUrl: String? = null,
+        fileName: String? = null
+    ) {
+        val now = System.currentTimeMillis()
+        synchronized(tombstoneLock) {
+            buildTombstoneKeys(songId, title, artist, sourceUrl, fileName).forEach { key ->
+                deletedTombstones[key] = now
+            }
+            persistTombstonesLocked()
+        }
+    }
+
+    private fun clearDeletedTombstone(song: Song) {
+        synchronized(tombstoneLock) {
+            var changed = false
+            buildTombstoneKeys(song.id, song.title, song.artist, song.sourceUrl).forEach { key ->
+                if (deletedTombstones.remove(key) != null) changed = true
+            }
+            AudioContainerIntegrityValidator.SUPPORTED_EXTENSIONS.forEach { ext ->
+                val displayName = buildDisplayFileName(song.title, song.artist, song.id, ext).lowercase()
+                if (deletedTombstones.remove("fname:$displayName") != null) changed = true
+            }
+            if (changed) persistTombstonesLocked()
+        }
+    }
+
+    private fun isFileTombstoned(file: File): Boolean {
+        val fnameKey = "fname:${file.name.lowercase()}"
+        if (deletedTombstones.containsKey(fnameKey)) return true
+        val stem = file.nameWithoutExtension
+        val safeKey = "safe:${stem.lowercase()}"
+        if (deletedTombstones.containsKey(safeKey)) return true
+        val idKey = "id:${stem.lowercase()}"
+        if (deletedTombstones.containsKey(idKey)) return true
+        val stableId = "id:dl_${file.name.replace(Regex("""[^a-zA-Z0-9_-]"""), "_").lowercase()}"
+        if (deletedTombstones.containsKey(stableId)) return true
+        if (stem.contains(" - ")) {
+            val parts = stem.split(" - ", limit = 2)
+            val t = sanitizeFileName(parts[0]).lowercase()
+            val a = sanitizeFileName(parts[1]).lowercase()
+            if (deletedTombstones.containsKey("ta:$t||$a")) return true
+        }
+        return false
+    }
+
+    private fun resolveExistingEntityPath(entity: SongEntity): String? {
+        if (entity.sourceUrl.isNotBlank()) {
+            if (entity.sourceUrl.startsWith("content://")) {
+                if (com.lofiq.core.common.NetworkConnectivityUiHelper.isReadableLocalUriOrFile(context, entity.sourceUrl)) {
+                    return entity.sourceUrl
+                }
+            } else {
+                val direct = File(entity.sourceUrl)
+                if (direct.exists() && direct.isFile && direct.length() > AudioContainerIntegrityValidator.MIN_VALID_AUDIO_BYTES) {
+                    return direct.absolutePath
+                }
+            }
+        }
+        val found = findAnyExistingDownloadFile(entity.id, entity.title, entity.artist)
+        if (found != null) return found.absolutePath
+        val mediaUri = findMediaStoreUri(buildDisplayFileName(entity.title, entity.artist, entity.id, "m4a"))
+        if (mediaUri != null) return mediaUri.toString()
+        return null
+    }
+
+    private fun observeConnectivityAndPolicyChanges() {
+        scope.launch {
+            networkQualityMonitor.connectivityState.collect { state ->
+                val online = state.isOnlineAndValidated ||
+                    state.status == NetworkConnectivityStatus.ONLINE ||
+                    state.status == NetworkConnectivityStatus.RECONNECTED
+                val onWifi = state.transport == NetworkTransportType.WIFI
+                val wifiOnly = readWifiOnlySetting()
+                val autoResume = readAutoResumeEnabled()
+
+                if (!online) return@collect
+
+                if (wifiOnly && !onWifi) {
+                    // Enforce Wi-Fi Only on active/queued non-paused tasks when shifting to Cellular
+                    for ((songId, record) in persistenceStore.getAll()) {
+                        if (!record.userPaused &&
+                            (record.stateName == DownloadState.DOWNLOADING.name ||
+                                record.stateName == DownloadState.QUEUED.name ||
+                                record.stateName == DownloadState.WAITING_FOR_NETWORK.name)
+                        ) {
+                            controlActions[songId] = ControlAction.PAUSE
+                            val waitingRec = record.copy(
+                                stateName = DownloadState.WAITING_FOR_WIFI.name,
+                                wifiOnlyDeferred = true,
+                                updatedAtMs = System.currentTimeMillis()
+                            )
+                            persistenceStore.upsert(waitingRec)
+                            _downloads.update {
+                                it + (songId to waitingRec.toTrackDownloadInfo(DownloadState.WAITING_FOR_WIFI, "Waiting for Wi-Fi…"))
+                            }
+                        }
+                    }
+                    return@collect
+                }
+
+                if (autoResume) {
+                    val waitingIds = persistenceStore.getAll().values
+                        .filter {
+                            !it.userPaused && (
+                                it.stateName == DownloadState.WAITING_FOR_NETWORK.name ||
+                                    (it.stateName == DownloadState.WAITING_FOR_WIFI.name && (!wifiOnly || onWifi))
+                                )
+                        }
+                        .map { it.song.id }
+                    if (waitingIds.isNotEmpty()) {
+                        for (songId in waitingIds) {
+                            val rec = persistenceStore.get(songId) ?: continue
+                            val queuedRec = rec.copy(
+                                stateName = DownloadState.QUEUED.name,
+                                wifiOnlyDeferred = false,
+                                errorMessage = null,
+                                updatedAtMs = System.currentTimeMillis()
+                            )
+                            persistenceStore.upsert(queuedRec)
+                            _downloads.update { it + (songId to queuedRec.toTrackDownloadInfo(DownloadState.QUEUED)) }
+                        }
+                        scheduleQueueDrain()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun isOnlineNow(): Boolean {
+        val state = runCatching { networkQualityMonitor.connectivityState.value }.getOrNull()
+        if (state != null) {
+            return state.isOnlineAndValidated ||
+                state.status == NetworkConnectivityStatus.ONLINE ||
+                state.status == NetworkConnectivityStatus.RECONNECTED
+        }
+        val token = runCatching { networkQualityMonitor.connectivityToken() }.getOrDefault("")
+        if (token.isEmpty()) return true
+        return token == NetworkConnectivityStatus.ONLINE.name || token == NetworkConnectivityStatus.RECONNECTED.name
+    }
+
+    private fun isWifiNow(): Boolean {
+        val transport = runCatching { networkQualityMonitor.getActiveTransport() }.getOrDefault(NetworkTransportType.WIFI)
+        return transport == NetworkTransportType.WIFI
+    }
+
+    private suspend fun readPreferredQuality(): AudioQuality {
+        return runCatching { preferences?.downloadQuality?.firstOrNull() }.getOrNull() ?: AudioQuality.HIGH
+    }
+
+    private suspend fun readWifiOnlySetting(): Boolean {
+        return runCatching { preferences?.downloadWifiOnly?.firstOrNull() }.getOrNull() ?: false
+    }
+
+    private suspend fun readSafTreeUriSetting(): String? {
+        return runCatching { preferences?.downloadSafTreeUri?.firstOrNull() }.getOrNull()?.takeIf { it.isNotBlank() }
+    }
+
+    private suspend fun readAutoResumeEnabled(): Boolean {
+        return runCatching { preferences?.downloadAutoResume?.firstOrNull() }.getOrNull() ?: true
     }
 
     /**
      * Ensures the Music/LofiQ public directory exists in device shared storage.
      */
     fun ensureLofiQDirectoryExists(): File {
-        val musicDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC)
+        val musicDir = runCatching {
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC)
+        }.getOrNull() ?: File(context.filesDir, "Music")
         val lofiqDir = File(musicDir, "LofiQ")
         try {
             if (!lofiqDir.exists()) {
@@ -118,439 +505,1039 @@ class TrackDownloadManager @Inject constructor(
         return lofiqDir
     }
 
-    fun getPublicLofiQDir(): File {
-        return ensureLofiQDirectoryExists()
+    fun getPublicLofiQDir(): File = ensureLofiQDirectoryExists()
+
+    fun getPartialDownloadsDir(): File {
+        val dir = File(context.filesDir, "partial_downloads")
+        if (!dir.exists()) runCatching { dir.mkdirs() }
+        return dir
     }
 
     fun sanitizeFileName(name: String): String {
         return name.replace(Regex("""[\\/:*?"<>|]"""), "_")
+            .replace("..", "_")
             .replace(Regex("""\s+"""), " ")
             .trim()
+            .trimStart('.')
     }
 
-    fun buildDisplayFileName(title: String, artist: String, fallbackId: String): String {
+    internal fun getManagedDownloadRoots(): List<File> {
+        val publicDir = runCatching { getPublicLofiQDir() }.getOrNull()
+        val privateDir = File(context.getExternalFilesDir(Environment.DIRECTORY_MUSIC) ?: context.filesDir, "downloads")
+        val legacyDir = File(context.filesDir, "downloads")
+        val partialDir = getPartialDownloadsDir()
+        return listOfNotNull(publicDir, privateDir, legacyDir, partialDir, context.cacheDir)
+    }
+
+    fun buildDisplayFileName(
+        title: String,
+        artist: String,
+        fallbackId: String,
+        extension: String = "m4a"
+    ): String {
         val cleanTitle = sanitizeFileName(title).ifBlank { "Track_$fallbackId" }
         val cleanArtist = sanitizeFileName(artist).ifBlank { "Unknown Artist" }
-        return "$cleanTitle - $cleanArtist.m4a"
+        val ext = extension.trim().lowercase().trimStart('.').ifBlank { "m4a" }
+        return "$cleanTitle - $cleanArtist.$ext"
     }
 
-    fun getPublicFileForSong(songId: String, title: String? = null, artist: String? = null): File {
+    fun getPublicFileForSong(
+        songId: String,
+        title: String? = null,
+        artist: String? = null,
+        extension: String = "m4a"
+    ): File {
         val dir = getPublicLofiQDir()
+        val ext = extension.trim().lowercase().trimStart('.').ifBlank { "m4a" }
         val fileName = if (!title.isNullOrBlank()) {
-            buildDisplayFileName(title, artist ?: "", songId)
+            buildDisplayFileName(title, artist ?: "", songId, ext)
         } else {
-            "${songId.replace(Regex("""[^a-zA-Z0-9_-]"""), "_")}.m4a"
+            "${songId.replace(Regex("""[^a-zA-Z0-9_-]"""), "_")}.$ext"
         }
         return File(dir, fileName)
     }
 
-    fun getPrivateDownloadFile(songId: String, title: String? = null, artist: String? = null): File {
+    fun getPrivateDownloadFile(
+        songId: String,
+        title: String? = null,
+        artist: String? = null,
+        extension: String = "m4a"
+    ): File {
         val dir = File(context.getExternalFilesDir(Environment.DIRECTORY_MUSIC) ?: context.filesDir, "downloads")
+        val ext = extension.trim().lowercase().trimStart('.').ifBlank { "m4a" }
         val fileName = if (!title.isNullOrBlank()) {
-            buildDisplayFileName(title, artist ?: "", songId)
+            buildDisplayFileName(title, artist ?: "", songId, ext)
         } else {
-            "${songId.replace(Regex("""[^a-zA-Z0-9_-]"""), "_")}.m4a"
+            "${songId.replace(Regex("""[^a-zA-Z0-9_-]"""), "_")}.$ext"
         }
         return File(dir, fileName)
     }
 
-    private fun getLegacyDownloadFile(songId: String): File {
+    private fun getLegacyDownloadFile(songId: String, extension: String = "m4a"): File {
         val dir = File(context.getExternalFilesDir(null) ?: context.filesDir, "downloads")
-        return File(dir, "${songId.replace(Regex("""[^a-zA-Z0-9_-]"""), "_")}.m4a")
+        return File(dir, "${songId.replace(Regex("""[^a-zA-Z0-9_-]"""), "_")}.$extension")
+    }
+
+    private fun findAnyExistingDownloadFile(songId: String, title: String? = null, artist: String? = null): File? {
+        for (ext in AudioContainerIntegrityValidator.SUPPORTED_EXTENSIONS) {
+            val pub = getPublicFileForSong(songId, title, artist, ext)
+            if (pub.exists() && pub.isFile && pub.length() > AudioContainerIntegrityValidator.MIN_VALID_AUDIO_BYTES) {
+                return pub
+            }
+            val priv = getPrivateDownloadFile(songId, title, artist, ext)
+            if (priv.exists() && priv.isFile && priv.length() > AudioContainerIntegrityValidator.MIN_VALID_AUDIO_BYTES) {
+                return priv
+            }
+            val leg = getLegacyDownloadFile(songId, ext)
+            if (leg.exists() && leg.isFile && leg.length() > AudioContainerIntegrityValidator.MIN_VALID_AUDIO_BYTES) {
+                return leg
+            }
+        }
+        return null
     }
 
     fun getDownloadedFile(songId: String, title: String? = null, artist: String? = null): File? {
         val info = _downloads.value[songId]
-        if (info?.localFilePath != null) {
+        if (info?.localFilePath != null && !info.localFilePath.startsWith("content://")) {
             val f = File(info.localFilePath)
-            if (f.exists() && f.length() > 10_000L) return f
+            if (f.exists() && f.isFile && f.length() > AudioContainerIntegrityValidator.MIN_VALID_AUDIO_BYTES) return f
         }
-        val lofiqFile = getPublicFileForSong(songId, title, artist)
-        if (lofiqFile.exists() && lofiqFile.length() > 10_000L) return lofiqFile
-
-        val legacyFile = getLegacyDownloadFile(songId)
-        if (legacyFile.exists() && legacyFile.length() > 10_000L) return legacyFile
-
-        val privateFile = getPrivateDownloadFile(songId, title, artist)
-        if (privateFile.exists() && privateFile.length() > 10_000L) return privateFile
-
-        return null
+        return findAnyExistingDownloadFile(songId, title, artist)
     }
 
     fun getDownloadInfo(songId: String): TrackDownloadInfo {
         return _downloads.value[songId] ?: TrackDownloadInfo(songId)
     }
 
+    fun getPersistedSongSnapshot(songId: String): Song? {
+        return persistenceStore.get(songId)?.song
+    }
+
     fun isDownloaded(song: Song): Boolean {
         val info = _downloads.value[song.id]
-        if (info?.state == DownloadState.COMPLETED) {
-            val path = info.localFilePath
-            if (path != null) {
-                if (path.startsWith("content://")) return true
-                val f = File(path)
-                if (f.exists() && f.length() > 10_000L) return true
+        if (info?.state == DownloadState.COMPLETED && info.localFilePath != null) {
+            if (info.localFilePath.startsWith("content://")) {
+                if (SafDownloadStorage.documentExists(context, info.localFilePath)) return true
+            } else {
+                val f = File(info.localFilePath)
+                if (f.exists() && f.isFile && f.length() > AudioContainerIntegrityValidator.MIN_VALID_AUDIO_BYTES) return true
             }
         }
         val file = getDownloadedFile(song.id, song.title, song.artist)
-        if (file != null && file.exists() && file.length() > 10_000L) return true
-        if (song.sourceUrl.isNotBlank() && (song.sourceUrl.startsWith("content://") || (File(song.sourceUrl).exists() && File(song.sourceUrl).length() > 10_000L))) return true
+        if (file != null) return true
+        if (song.sourceUrl.isNotBlank()) {
+            if (song.sourceUrl.startsWith("content://") && SafDownloadStorage.documentExists(context, song.sourceUrl)) {
+                return true
+            }
+            val src = File(song.sourceUrl)
+            if (src.exists() && src.isFile && src.length() > AudioContainerIntegrityValidator.MIN_VALID_AUDIO_BYTES) return true
+        }
         return false
     }
 
     fun isDownloaded(songId: String): Boolean {
         val info = _downloads.value[songId]
-        if (info?.state == DownloadState.COMPLETED) {
-            val path = info.localFilePath
-            if (path != null) {
-                if (path.startsWith("content://")) return true
-                val f = File(path)
-                if (f.exists() && f.length() > 10_000L) return true
+        if (info?.state == DownloadState.COMPLETED && info.localFilePath != null) {
+            if (info.localFilePath.startsWith("content://")) {
+                if (SafDownloadStorage.documentExists(context, info.localFilePath)) return true
+            } else {
+                val f = File(info.localFilePath)
+                if (f.exists() && f.isFile && f.length() > AudioContainerIntegrityValidator.MIN_VALID_AUDIO_BYTES) return true
             }
         }
-        val file = getDownloadedFile(songId)
-        return file != null && file.exists() && file.length() > 10_000L
+        return getDownloadedFile(songId) != null
     }
 
+    fun activeAndQueuedCount(): Int {
+        return persistenceStore.getAll().values.count { rec ->
+            !rec.userPaused && rec.stateName in setOf(
+                DownloadState.QUEUED.name,
+                DownloadState.RESOLVING.name,
+                DownloadState.DOWNLOADING.name,
+                DownloadState.VERIFYING.name
+            )
+        }
+    }
+
+    fun hasActiveDownloads(): Boolean = activeAndQueuedCount() > 0
+
+    /**
+     * Enqueues a song for reliable persistent download.
+     * Prevents duplicate concurrent tasks for the same track ID.
+     */
     fun downloadSong(song: Song, saveToPublicStorage: Boolean = true) {
         val songId = song.id
+        clearDeletedTombstone(song)
         if (isDownloaded(song)) {
+            persistenceStore.remove(songId)
             val existingFile = getDownloadedFile(song.id, song.title, song.artist)
-            val filePath = existingFile?.absolutePath ?: song.sourceUrl
+            val resolvedPath = existingFile?.absolutePath ?: _downloads.value[songId]?.localFilePath ?: song.sourceUrl
             _downloads.update {
-                it + (songId to TrackDownloadInfo(songId, DownloadState.COMPLETED, 1f, filePath))
-            }
-            scope.launch {
-                val existing = songDao.getById(songId)
-                val entity = (existing ?: song.toEntity()).copy(
-                    sourceUrl = filePath.ifBlank { existing?.sourceUrl.orEmpty() },
-                    providerId = "local_download"
-                )
-                songDao.insertOrUpdate(entity)
+                it + (songId to TrackDownloadInfo(songId, DownloadState.COMPLETED, 1f, resolvedPath))
             }
             return
         }
 
-        activeJobs[songId]?.cancel()
-        val job = scope.launch {
-            val tempFile = File(context.cacheDir, "lofiq_dl_${songId.hashCode()}_${System.currentTimeMillis()}.tmp")
-            try {
-                _downloads.update {
-                    it + (songId to TrackDownloadInfo(songId, DownloadState.DOWNLOADING, 0.05f))
-                }
-                notificationHelper.updateProgress(song, 0.05f, force = true)
-
-                LofiQLogger.i(LofiQLogger.Category.PLAYBACK, "[DOWNLOAD] Resolving stream for '${song.title}'")
-                val resolveReq = ResolveRequest(
-                    songId = song.id,
-                    songTitle = song.title,
-                    artistName = song.artist,
-                    albumName = song.album,
-                    durationSeconds = song.durationSeconds,
-                    preferredQuality = song.quality
-                )
-                val resolution = resolverManager.resolve(resolveReq)
-                val streamUrl = resolution.streamUrl
-
-                if (streamUrl.isBlank()) {
-                    throw IllegalStateException("Unable to resolve audio stream URL")
-                }
-
-                _downloads.update {
-                    it + (songId to TrackDownloadInfo(songId, DownloadState.DOWNLOADING, 0.20f))
-                }
-                notificationHelper.updateProgress(song, 0.20f)
-
-                val httpRequestBuilder = Request.Builder()
-                    .url(streamUrl)
-
-                resolution.headers.forEach { (key, value) ->
-                    httpRequestBuilder.header(key, value)
-                }
-                if (!resolution.headers.containsKey("User-Agent")) {
-                    httpRequestBuilder.header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
-                }
-
-                val httpRequest = httpRequestBuilder.build()
-
-                val response = okHttpClient.newCall(httpRequest).execute()
-                if (!response.isSuccessful) throw IllegalStateException("Download HTTP ${response.code}")
-
-                val body = response.body ?: throw IllegalStateException("Empty response body")
-                val contentLength = body.contentLength().coerceAtLeast(1L)
-
-                if (tempFile.exists()) {
-                    tempFile.delete()
-                }
-
-                body.byteStream().use { input ->
-                    FileOutputStream(tempFile).use { output ->
-                        val buffer = ByteArray(8 * 1024)
-                        var bytesRead: Int
-                        var totalRead = 0L
-                        var lastProgress = 0.20f
-
-                        while (input.read(buffer).also { bytesRead = it } != -1 && isActive) {
-                            output.write(buffer, 0, bytesRead)
-                            totalRead += bytesRead
-                            val currentProgress = 0.20f + (totalRead.toFloat() / contentLength.toFloat()) * 0.65f
-                            if (currentProgress - lastProgress >= 0.04f || currentProgress >= 0.85f) {
-                                lastProgress = currentProgress
-                                _downloads.update {
-                                    it + (songId to TrackDownloadInfo(songId, DownloadState.DOWNLOADING, currentProgress.coerceIn(0f, 0.85f)))
-                                }
-                                notificationHelper.updateProgress(song, currentProgress)
-                            }
-                        }
-                    }
-                }
-
-                if (!isActive) {
-                    if (tempFile.exists()) tempFile.delete()
-                    notificationHelper.cancelNotification(songId)
-                    return@launch
-                }
-
-                if (tempFile.exists() && tempFile.length() > 10_000L) {
-                    // Update progress while downloading artwork & embedding tags
-                    _downloads.update {
-                        it + (songId to TrackDownloadInfo(songId, DownloadState.DOWNLOADING, 0.90f))
-                    }
-                    notificationHelper.updateProgress(song, 0.90f)
-
-                    // 1. Fetch album art image bytes
-                    val artworkUrl = song.highResArtworkUrl.ifBlank { song.artworkUrl }
-                    val artworkBytes = if (artworkUrl.isNotBlank()) {
-                        fetchArtworkBytes(artworkUrl)
-                    } else null
-
-                    // 2. Embed cover artwork, title, artist & album tags into the audio container
-                    runCatching {
-                        AudioTagEmbedder.embedMetadata(
-                            audioFile = tempFile,
-                            title = song.title,
-                            artist = song.artist,
-                            album = song.album.ifBlank { "LofiQ Downloads" },
-                            rawArtworkBytes = artworkBytes
-                        )
-                    }.onFailure { e ->
-                        LofiQLogger.w(LofiQLogger.Category.PLAYBACK, "[DOWNLOAD] Tag embedding error for '${song.title}': ${e.message}")
-                    }
-
-                    _downloads.update {
-                        it + (songId to TrackDownloadInfo(songId, DownloadState.DOWNLOADING, 0.96f))
-                    }
-                    notificationHelper.updateProgress(song, 0.96f)
-
-                    // 3. Save to Public Storage (Music/LofiQ) or Private in-app storage based on permission
-                    val displayFileName = buildDisplayFileName(song.title, song.artist, song.id)
-                    val (savedPath, contentUri) = if (saveToPublicStorage) {
-                        saveAudioToPublicLofiQ(song, tempFile, displayFileName)
-                    } else {
-                        saveAudioToPrivateAppStorage(song, tempFile, displayFileName)
-                    }
-
-                    val finalSourceUrl = savedPath.ifBlank { contentUri?.toString().orEmpty() }
-
-                    // Save into Room Song Database
-                    songDao.insertOrUpdate(
-                        SongEntity(
-                            id = song.id,
-                            title = song.title,
-                            artist = song.artist,
-                            album = song.album,
-                            durationSeconds = song.durationSeconds,
-                            artworkUrl = song.artworkUrl,
-                            highResArtworkUrl = song.highResArtworkUrl,
-                            sourceUrl = finalSourceUrl,
-                            providerId = "local_download",
-                            quality = song.quality.name,
-                            addedAt = System.currentTimeMillis()
-                        )
-                    )
-
-                    _downloads.update {
-                        it + (songId to TrackDownloadInfo(songId, DownloadState.COMPLETED, 1f, finalSourceUrl))
-                    }
-                    notificationHelper.cancelNotification(songId)
-                    LofiQLogger.i(LofiQLogger.Category.PLAYBACK, "[DOWNLOAD] Successfully saved '${song.title}' (public=$saveToPublicStorage, path=$finalSourceUrl)")
-                } else {
-                    if (tempFile.exists()) tempFile.delete()
-                    notificationHelper.cancelNotification(songId)
-                    throw IllegalStateException("Downloaded file is empty or corrupted")
-                }
-
-            } catch (e: CancellationException) {
-                if (tempFile.exists()) tempFile.delete()
-                notificationHelper.cancelNotification(songId)
-                _downloads.update { it + (songId to TrackDownloadInfo(songId, DownloadState.IDLE)) }
-            } catch (e: Exception) {
-                if (tempFile.exists()) tempFile.delete()
-                notificationHelper.cancelNotification(songId)
-                LofiQLogger.e(LofiQLogger.Category.PLAYBACK, "[DOWNLOAD] Failed for '${song.title}': ${e.message}")
-                _downloads.update { it + (songId to TrackDownloadInfo(songId, DownloadState.FAILED)) }
-            } finally {
-                if (tempFile.exists()) tempFile.delete()
-                notificationHelper.cancelNotification(songId)
-                activeJobs.remove(songId)
-            }
-        }
-        activeJobs[songId] = job
-    }
-
-    private suspend fun fetchArtworkBytes(url: String): ByteArray? {
-        return withContext(dispatchers.io) {
-            try {
-                val req = Request.Builder()
-                    .url(url)
-                    .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
-                    .build()
-                val response = okHttpClient.newCall(req).execute()
-                if (response.isSuccessful) {
-                    val body = response.body ?: return@withContext null
-                    val bytes = body.bytes()
-                    if (bytes.size > 64) bytes else null
-                } else null
-            } catch (e: Exception) {
-                LofiQLogger.w(LofiQLogger.Category.PLAYBACK, "[DOWNLOAD] Failed to fetch artwork from $url: ${e.message}")
-                null
-            }
-        }
-    }
-
-    private fun saveAudioToPrivateAppStorage(
-        song: Song,
-        tempFile: File,
-        fileName: String
-    ): Pair<String, Uri?> {
-        val privateDir = File(context.getExternalFilesDir(Environment.DIRECTORY_MUSIC) ?: context.filesDir, "downloads")
-        if (!privateDir.exists()) {
-            privateDir.mkdirs()
-        }
-        val targetFile = File(privateDir, fileName)
-        if (targetFile.exists()) targetFile.delete()
-        tempFile.copyTo(targetFile, overwrite = true)
-        LofiQLogger.i(LofiQLogger.Category.PLAYBACK, "[DOWNLOAD] Saved '${song.title}' to private in-app storage: ${targetFile.absolutePath}")
-        return Pair(targetFile.absolutePath, null)
-    }
-
-    private fun saveAudioToPublicLofiQ(
-        song: Song,
-        tempFile: File,
-        fileName: String
-    ): Pair<String, Uri?> {
-        val lofiqDir = ensureLofiQDirectoryExists()
-        var resultPath = ""
-        var resultUri: Uri? = null
-
-        // On Android 10+ (API 29+), use MediaStore to save directly into Music/LofiQ
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            try {
-                // Remove any stale existing entry with identical name
-                val existingUri = findMediaStoreUri(fileName)
-                if (existingUri != null) {
-                    runCatching { context.contentResolver.delete(existingUri, null, null) }
-                }
-
-                val contentValues = ContentValues().apply {
-                    put(MediaStore.Audio.Media.DISPLAY_NAME, fileName)
-                    put(MediaStore.Audio.Media.TITLE, song.title)
-                    put(MediaStore.Audio.Media.ARTIST, song.artist)
-                    put(MediaStore.Audio.Media.ALBUM, song.album)
-                    put(MediaStore.Audio.Media.MIME_TYPE, "audio/mp4")
-                    put(MediaStore.Audio.Media.RELATIVE_PATH, "Music/LofiQ")
-                    put(MediaStore.Audio.Media.IS_PENDING, 1)
-                    put(MediaStore.Audio.Media.IS_MUSIC, 1)
-                    if (song.durationSeconds > 0) {
-                        put(MediaStore.Audio.Media.DURATION, song.durationSeconds * 1000)
-                    }
-                }
-
-                val uri = context.contentResolver.insert(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, contentValues)
-                if (uri != null) {
-                    context.contentResolver.openOutputStream(uri)?.use { out ->
-                        tempFile.inputStream().use { input ->
-                            input.copyTo(out)
-                        }
-                    }
-                    contentValues.clear()
-                    contentValues.put(MediaStore.Audio.Media.IS_PENDING, 0)
-                    context.contentResolver.update(uri, contentValues, null, null)
-
-                    resultUri = uri
-                    resultPath = getFilePathFromContentUri(uri) ?: File(lofiqDir, fileName).absolutePath
-                }
-            } catch (e: Exception) {
-                LofiQLogger.w(LofiQLogger.Category.PLAYBACK, "[DOWNLOAD] MediaStore insert error: ${e.message}, falling back to direct file")
-            }
+        val currentJob = activeJobs[songId]
+        val existingRecord = persistenceStore.get(songId)
+        if (currentJob?.isActive == true && existingRecord != null && !existingRecord.userPaused) {
+            // Duplicate download prevention
+            return
         }
 
-        // Direct File copy fallback (for API < 29 or if MediaStore insert failed)
-        if (resultPath.isBlank()) {
-            val targetFile = File(lofiqDir, fileName)
-            if (targetFile.exists()) targetFile.delete()
-            tempFile.copyTo(targetFile, overwrite = true)
-            resultPath = targetFile.absolutePath
-        }
-
-        // Always notify Android MediaScanner so all other music players on the device index the track immediately!
-        if (resultPath.isNotBlank()) {
-            runCatching {
-                MediaScannerConnection.scanFile(
-                    context,
-                    arrayOf(resultPath),
-                    arrayOf("audio/mp4")
-                ) { path, scannedUri ->
-                    LofiQLogger.i(LofiQLogger.Category.PLAYBACK, "[DOWNLOAD] MediaScanner indexed: path=$path uri=$scannedUri")
-                }
-            }
-        }
-
-        return Pair(resultPath, resultUri)
-    }
-
-    private fun migrateLegacyDownload(entity: SongEntity, legacyFile: File) {
+        controlActions.remove(songId)
         scope.launch {
-            try {
-                val displayFileName = buildDisplayFileName(entity.title, entity.artist, entity.id)
-                val targetFile = File(ensureLofiQDirectoryExists(), displayFileName)
-                if (!targetFile.exists()) {
-                    legacyFile.copyTo(targetFile, overwrite = true)
-                }
-                runCatching { legacyFile.delete() }
+            val preferredQuality = readPreferredQuality()
+            val wifiOnly = readWifiOnlySetting()
+            val safTreeUri = readSafTreeUriSetting()
 
-                val (path, uri) = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    saveAudioToPublicLofiQ(
-                        Song(
-                            id = entity.id,
-                            title = entity.title,
-                            artist = entity.artist,
-                            album = entity.album,
-                            durationSeconds = entity.durationSeconds,
-                            artworkUrl = entity.artworkUrl,
-                            highResArtworkUrl = entity.highResArtworkUrl
-                        ),
-                        targetFile,
-                        displayFileName
-                    )
-                } else {
-                    Pair(targetFile.absolutePath, null)
-                }
+            val partialFileName = existingRecord?.partialFileName ?: DownloadRecoveryPolicy.partialFileNameForSong(songId)
+            val partialFile = persistenceStore.partialFileFor(songId, partialFileName)
+            val existingPartBytes = if (partialFile.exists() && partialFile.isFile) partialFile.length().coerceAtLeast(0L) else 0L
 
-                val finalPath = path.ifBlank { targetFile.absolutePath }
-                songDao.insertOrUpdate(entity.copy(sourceUrl = finalPath))
-                _downloads.update { it + (entity.id to TrackDownloadInfo(entity.id, DownloadState.COMPLETED, 1f, finalPath)) }
-                LofiQLogger.i(LofiQLogger.Category.PLAYBACK, "[DOWNLOAD] Migrated legacy track '${entity.title}' to Music/LofiQ")
-            } catch (e: Exception) {
-                LofiQLogger.w(LofiQLogger.Category.PLAYBACK, "[DOWNLOAD] Failed migrating legacy download ${entity.id}: ${e.message}")
+            val initialState = when {
+                !isOnlineNow() -> DownloadState.WAITING_FOR_NETWORK
+                wifiOnly && !isWifiNow() -> DownloadState.WAITING_FOR_WIFI
+                else -> DownloadState.QUEUED
+            }
+
+            val record = (existingRecord ?: PersistedDownloadRecord(
+                song = song.copy(lyrics = null), // Keep persistence compact
+                stateName = initialState.name,
+                saveToPublicStorage = saveToPublicStorage,
+                safTreeUri = safTreeUri,
+                requestedQuality = preferredQuality.name,
+                partialFileName = partialFileName
+            )).copy(
+                song = song.copy(lyrics = null),
+                stateName = initialState.name,
+                saveToPublicStorage = saveToPublicStorage,
+                safTreeUri = safTreeUri,
+                requestedQuality = preferredQuality.name,
+                bytesWritten = existingPartBytes,
+                userPaused = false,
+                wifiOnlyDeferred = initialState == DownloadState.WAITING_FOR_WIFI,
+                errorMessage = null,
+                updatedAtMs = System.currentTimeMillis()
+            )
+            persistenceStore.upsert(record)
+            _downloads.update {
+                val msg = when (initialState) {
+                    DownloadState.WAITING_FOR_NETWORK -> "Waiting for internet…"
+                    DownloadState.WAITING_FOR_WIFI -> "Waiting for Wi-Fi…"
+                    else -> null
+                }
+                it + (songId to record.toTrackDownloadInfo(initialState, msg))
+            }
+
+            if (initialState == DownloadState.QUEUED) {
+                scheduleQueueDrain()
             }
         }
+    }
+
+    /**
+     * Pauses an active or queued download immediately while keeping the `.part` file intact for later HTTP Range resume.
+     */
+    fun pauseDownload(songId: String) {
+        controlActions[songId] = ControlAction.PAUSE
+        activeJobTokens[songId] = -1L // Immediately supersede any in-flight job even if resumed quickly afterwards
+        activeHttpCalls.remove(songId)?.cancel()
+        activeJobs[songId]?.cancel()
+        activeJobs.remove(songId)
+        notificationHelper.cancelNotification(songId)
+
+        val record = persistenceStore.get(songId)
+        if (record != null) {
+            val partFile = persistenceStore.partialFileFor(songId, record.partialFileName)
+            val partBytes = if (partFile.exists() && partFile.isFile) partFile.length().coerceAtLeast(0L) else record.bytesWritten
+            val pausedRecord = record.copy(
+                stateName = DownloadState.PAUSED.name,
+                bytesWritten = partBytes,
+                userPaused = true,
+                wifiOnlyDeferred = false,
+                errorMessage = null,
+                updatedAtMs = System.currentTimeMillis()
+            )
+            persistenceStore.upsert(pausedRecord)
+            _downloads.update { it + (songId to pausedRecord.toTrackDownloadInfo(DownloadState.PAUSED, "Paused")) }
+        } else {
+            _downloads.update { cur ->
+                val prev = cur[songId] ?: return@update cur
+                cur + (songId to prev.copy(state = DownloadState.PAUSED, speedBytesPerSec = 0L, etaSeconds = -1L, errorMessage = "Paused"))
+            }
+        }
+    }
+
+    /**
+     * Resumes a paused, failed, or deferred download from its preserved partial offset.
+     */
+    fun resumeDownload(songId: String) {
+        controlActions.remove(songId)
+        scope.launch {
+            val record = persistenceStore.get(songId)
+            if (record == null) {
+                val dbSong = songDao.getById(songId)?.toDomain()
+                if (dbSong != null) {
+                    downloadSong(dbSong)
+                }
+                return@launch
+            }
+            val wifiOnly = readWifiOnlySetting()
+            val nextState = when {
+                !isOnlineNow() -> DownloadState.WAITING_FOR_NETWORK
+                wifiOnly && !isWifiNow() -> DownloadState.WAITING_FOR_WIFI
+                else -> DownloadState.QUEUED
+            }
+            val partFile = persistenceStore.partialFileFor(songId, record.partialFileName)
+            val partBytes = if (partFile.exists() && partFile.isFile) partFile.length().coerceAtLeast(0L) else 0L
+            val resumed = record.copy(
+                stateName = nextState.name,
+                bytesWritten = partBytes,
+                userPaused = false,
+                wifiOnlyDeferred = nextState == DownloadState.WAITING_FOR_WIFI,
+                errorMessage = null,
+                updatedAtMs = System.currentTimeMillis()
+            )
+            persistenceStore.upsert(resumed)
+            _downloads.update { it + (songId to resumed.toTrackDownloadInfo(nextState)) }
+            if (nextState == DownloadState.QUEUED) {
+                scheduleQueueDrain()
+            }
+        }
+    }
+
+    fun retryDownload(songId: String) {
+        resumeDownload(songId)
+    }
+
+    /**
+     * Cancels a queued, active, or paused download and securely removes partial temporary files.
+     */
+    fun cancelDownload(songId: String) {
+        controlActions[songId] = ControlAction.CANCEL
+        activeJobTokens[songId] = -2L
+        activeHttpCalls.remove(songId)?.cancel()
+        val priorJob = activeJobs.remove(songId)
+        priorJob?.cancel()
+        val record = persistenceStore.get(songId)
+        val partialName = record?.partialFileName ?: DownloadRecoveryPolicy.partialFileNameForSong(songId)
+        val cleanPartialAndStore: () -> Unit = {
+            val partFile = persistenceStore.partialFileFor(songId, partialName)
+            if (partFile.exists()) runCatching { partFile.delete() }
+            val legacyCachePart = File(context.cacheDir, DownloadRecoveryPolicy.partialFileNameForSong(songId))
+            if (legacyCachePart.exists()) runCatching { legacyCachePart.delete() }
+            persistenceStore.remove(songId)
+        }
+        cleanPartialAndStore()
+        notificationHelper.cancelNotification(songId)
+        _downloads.update { it + (songId to TrackDownloadInfo(songId, DownloadState.IDLE)) }
+        if (priorJob != null) {
+            scope.launch {
+                runCatching { priorJob.join() }
+                val mutex = songExecutionMutexes[songId]
+                if (mutex != null) {
+                    mutex.withLock { cleanPartialAndStore() }
+                } else {
+                    cleanPartialAndStore()
+                }
+                cleanupSongTrackingMaps(songId)
+            }
+        } else {
+            cleanupSongTrackingMaps(songId)
+        }
+    }
+
+    private fun cleanupSongTrackingMaps(songId: String) {
+        activeHttpCalls.remove(songId)
+        lastProgressPersistTimes.remove(songId)
+        if (activeJobs[songId]?.isActive != true && persistenceStore.get(songId) == null) {
+            controlActions.remove(songId)
+            activeJobTokens.remove(songId)
+            val mutex = songExecutionMutexes[songId]
+            if (mutex != null && !mutex.isLocked) {
+                songExecutionMutexes.remove(songId, mutex)
+            }
+        }
+    }
+
+    private fun scheduleQueueDrain() {
+        if (workManagerSchedulingEnabled) {
+            TrackDownloadWorker.enqueueDrain(context)
+        }
+        scope.launch {
+            drainQueueFromWorker()
+        }
+    }
+
+    /**
+     * Executes all `QUEUED` downloads bounded by `Semaphore(MAX_CONCURRENT_DOWNLOADS)` (2).
+     * Invoked both directly and from [TrackDownloadWorker] foreground dataSync service.
+     */
+    suspend fun drainQueueFromWorker() = withContext(dispatchers.io) {
+        val queuedRecords = persistenceStore.getAll().values
+            .filter { !it.userPaused && it.stateName == DownloadState.QUEUED.name }
+            .sortedBy { it.updatedAtMs }
+
+        if (queuedRecords.isEmpty()) return@withContext
+
+        val launchedJobs = mutableListOf<Job>()
+        for (record in queuedRecords) {
+            val songId = record.song.id
+            if (activeJobs[songId]?.isActive == true) continue
+            val myToken = jobTokenGenerator.incrementAndGet()
+            activeJobTokens[songId] = myToken
+            val songMutex = songExecutionMutexes.computeIfAbsent(songId) { Mutex() }
+            val job = scope.launch {
+                try {
+                    songMutex.withLock {
+                        if (activeJobTokens[songId] != myToken) return@withLock
+                        downloadSemaphore.withPermit {
+                            executeSingleDownload(songId, myToken)
+                        }
+                    }
+                } finally {
+                    activeJobs.remove(songId)
+                    cleanupSongTrackingMaps(songId)
+                }
+            }
+            activeJobs[songId] = job
+            launchedJobs.add(job)
+        }
+        launchedJobs.forEach { runCatching { it.join() } }
+    }
+
+    private suspend fun executeSingleDownload(songId: String, jobToken: Long) {
+        var record = persistenceStore.get(songId) ?: return
+        if (controlActions[songId] == ControlAction.CANCEL || activeJobTokens[songId] != jobToken) return
+        if (controlActions[songId] == ControlAction.PAUSE || record.userPaused) {
+            val paused = record.copy(stateName = DownloadState.PAUSED.name, userPaused = true, updatedAtMs = System.currentTimeMillis())
+            persistenceStore.upsert(paused)
+            _downloads.update { it + (songId to paused.toTrackDownloadInfo(DownloadState.PAUSED, "Paused")) }
+            return
+        }
+
+        val wifiOnly = readWifiOnlySetting()
+        if (!isOnlineNow()) {
+            val waiting = record.copy(stateName = DownloadState.WAITING_FOR_NETWORK.name, updatedAtMs = System.currentTimeMillis())
+            persistenceStore.upsert(waiting)
+            _downloads.update { it + (songId to waiting.toTrackDownloadInfo(DownloadState.WAITING_FOR_NETWORK, "Waiting for internet…")) }
+            return
+        }
+        if (wifiOnly && !isWifiNow()) {
+            val waiting = record.copy(stateName = DownloadState.WAITING_FOR_WIFI.name, wifiOnlyDeferred = true, updatedAtMs = System.currentTimeMillis())
+            persistenceStore.upsert(waiting)
+            _downloads.update { it + (songId to waiting.toTrackDownloadInfo(DownloadState.WAITING_FOR_WIFI, "Waiting for Wi-Fi…")) }
+            return
+        }
+
+        val configuredSafUri = record.safTreeUri ?: readSafTreeUriSetting()
+        if (!configuredSafUri.isNullOrBlank()) {
+            val safDescriptor = SafDownloadStorage.inspectSafFolder(context, configuredSafUri)
+            if (safDescriptor.status != SafDownloadStorage.SafFolderStatus.WRITABLE) {
+                val msg = "Download folder ${safDescriptor.displayLabel.lowercase()}. Check Storage settings."
+                markFailed(record, msg)
+                return
+            }
+        }
+
+        val preferredQuality = runCatching { AudioQuality.valueOf(record.requestedQuality) }.getOrDefault(AudioQuality.HIGH)
+        val partialFile = persistenceStore.partialFileFor(songId, record.partialFileName)
+
+        // Pre-flight space check for at least conservative 8 MB prior to knowing Content-Length
+        if (!SafDownloadStorage.hasSufficientFreeSpace(getPartialDownloadsDir(), 8L * 1024L * 1024L)) {
+            markFailed(record, "Insufficient storage space on device.")
+            return
+        }
+
+        var urlRefreshAttempts = 0
+        var transientAttempt = 0
+        var currentResolution: ResolutionResult? = null
+
+        try {
+            while (true) {
+                if (controlActions[songId] == ControlAction.CANCEL) {
+                    cleanupCancelledPart(songId, partialFile)
+                    return
+                }
+                if (controlActions[songId] == ControlAction.PAUSE || activeJobTokens[songId] != jobToken) {
+                    if (activeJobTokens[songId] == -1L || controlActions[songId] == ControlAction.PAUSE) {
+                        persistPausedState(songId, partialFile, record)
+                    }
+                    return
+                }
+
+                // Resolve URL if missing, expired, or refreshed after 401/403/410
+                val existingUrl = record.streamUrl?.takeIf { it.isNotBlank() }
+                val urlExpired = record.streamExpiryEpochMs > 0L && System.currentTimeMillis() >= record.streamExpiryEpochMs - 30_000L
+                val activeResolution = if (existingUrl != null && !urlExpired && currentResolution == null) {
+                    ResolutionResult(
+                        songId = record.song.id,
+                        streamUrl = existingUrl,
+                        mimeType = AudioContainerIntegrityValidator.mimeFor(
+                            AudioContainerIntegrityValidator.inferContainerFromMimeOrCodec(null, record.deliveredCodec)
+                        ),
+                        bitrateKbps = record.deliveredBitrateKbps ?: preferredQuality.bitrateKbps,
+                        quality = preferredQuality,
+                        providerId = record.song.providerId,
+                        codec = record.deliveredCodec ?: "aac",
+                        expiryEpochMs = record.streamExpiryEpochMs
+                    )
+                } else {
+                    if (currentResolution == null) {
+                        val resolvingRec = record.copy(stateName = DownloadState.RESOLVING.name, updatedAtMs = System.currentTimeMillis())
+                        persistenceStore.upsert(resolvingRec)
+                        record = resolvingRec
+                        _downloads.update { it + (songId to resolvingRec.toTrackDownloadInfo(DownloadState.RESOLVING)) }
+                        notificationHelper.updateProgress(record.song, 0.05f, force = true, indeterminate = true, statusLabel = "Preparing")
+
+                        val resolved = resolverManager.resolve(
+                            ResolveRequest(
+                                songId = record.song.id,
+                                songTitle = record.song.title,
+                                artistName = record.song.artist,
+                                albumName = record.song.album,
+                                durationSeconds = record.song.durationSeconds,
+                                preferredQuality = preferredQuality,
+                                providerHint = record.song.providerId.takeIf { it.isNotBlank() && it != "local_download" }
+                            )
+                        )
+                        if (!transferEngine.isTrustedDownloadUrl(resolved.streamUrl)) {
+                            markFailed(record, "Invalid or insecure resolved audio stream.")
+                            return
+                        }
+
+                        val newContainer = AudioContainerIntegrityValidator.inferContainerFromMimeOrCodec(resolved.mimeType, resolved.codec)
+                        val partialLen = if (partialFile.exists()) partialFile.length() else 0L
+                        val repChanged = partialLen > 0L && !DownloadRecoveryPolicy.isRepresentationCompatible(
+                            previousCodec = record.deliveredCodec,
+                            newCodec = resolved.codec,
+                            previousContainer = record.deliveredContainer,
+                            newContainer = newContainer?.extension,
+                            previousBitrateKbps = record.deliveredBitrateKbps,
+                            newBitrateKbps = resolved.bitrateKbps,
+                            previousExpectedBytes = record.expectedTotalBytes,
+                            newExpectedBytes = -1L
+                        )
+                        if (repChanged && partialFile.exists()) {
+                            LofiQLogger.w(LofiQLogger.Category.PLAYBACK, "[DOWNLOAD] Stream representation changed on refresh for $songId; restarting clean partial")
+                            runCatching { partialFile.delete() }
+                        }
+
+                        record = record.copy(
+                            streamUrl = resolved.streamUrl,
+                            streamHeaders = resolved.headers,
+                            streamExpiryEpochMs = resolved.expiryEpochMs,
+                            deliveredQuality = resolved.quality.name,
+                            deliveredCodec = resolved.codec,
+                            deliveredContainer = newContainer?.extension,
+                            deliveredBitrateKbps = resolved.bitrateKbps,
+                            bytesWritten = if (repChanged) 0L else partialLen,
+                            expectedTotalBytes = if (repChanged) -1L else record.expectedTotalBytes,
+                            eTag = if (repChanged) null else record.eTag,
+                            lastModified = if (repChanged) null else record.lastModified,
+                            acceptRangesSupported = if (repChanged) null else record.acceptRangesSupported,
+                            updatedAtMs = System.currentTimeMillis()
+                        )
+                        persistenceStore.upsert(record)
+                        resolved
+                    } else {
+                        currentResolution
+                    }
+                }
+
+                // Transition to DOWNLOADING
+                val downloadingRec = record.copy(stateName = DownloadState.DOWNLOADING.name, errorMessage = null, updatedAtMs = System.currentTimeMillis())
+                persistenceStore.upsert(downloadingRec)
+                record = downloadingRec
+                _downloads.update { it + (songId to downloadingRec.toTrackDownloadInfo(DownloadState.DOWNLOADING)) }
+
+                val transferResult = transferEngine.transferToPartialFile(
+                    url = activeResolution.streamUrl,
+                    headers = record.streamHeaders.ifEmpty { activeResolution.headers },
+                    partialFile = partialFile,
+                    initialExpectedTotalBytes = record.expectedTotalBytes,
+                    initialETag = record.eTag,
+                    initialLastModified = record.lastModified,
+                    initialAcceptRanges = record.acceptRangesSupported,
+                    isPauseRequested = { controlActions[songId] == ControlAction.PAUSE },
+                    isCancelRequested = { controlActions[songId] == ControlAction.CANCEL },
+                    isSuperseded = { activeJobTokens[songId] != jobToken },
+                    onCallCreated = { call -> activeHttpCalls[songId] = call },
+                    onMetadataObserved = { bytesWritten, totalBytes, eTag, lastMod, acceptRanges ->
+                        if (totalBytes > 0L && !SafDownloadStorage.hasSufficientFreeSpace(getPartialDownloadsDir(), totalBytes - bytesWritten)) {
+                            controlActions[songId] = ControlAction.CANCEL
+                        }
+                        val updatedMeta = record.copy(
+                            bytesWritten = bytesWritten,
+                            expectedTotalBytes = totalBytes,
+                            eTag = eTag,
+                            lastModified = lastMod,
+                            acceptRangesSupported = acceptRanges,
+                            updatedAtMs = System.currentTimeMillis()
+                        )
+                        record = updatedMeta
+                        persistenceStore.upsert(updatedMeta)
+                    },
+                    onProgress = { tp ->
+                        val ratio = if (tp.totalBytes > 0L) {
+                            (tp.downloadedBytes.toFloat() / tp.totalBytes.toFloat()).coerceIn(0f, 0.94f)
+                        } else {
+                            0.45f
+                        }
+                        _downloads.update { currentMap ->
+                            currentMap + (songId to TrackDownloadInfo(
+                                songId = songId,
+                                state = DownloadState.DOWNLOADING,
+                                progress = ratio,
+                                bytesDownloaded = tp.downloadedBytes,
+                                totalBytes = tp.totalBytes,
+                                speedBytesPerSec = tp.speedBytesPerSec,
+                                etaSeconds = tp.etaSeconds,
+                                isIndeterminate = tp.isIndeterminate,
+                                targetQuality = preferredQuality,
+                                deliveredContainerExt = record.deliveredContainer,
+                                deliveredBitrateKbps = record.deliveredBitrateKbps ?: 0
+                            ))
+                        }
+                        notificationHelper.updateProgress(
+                            song = record.song,
+                            progress = ratio,
+                            indeterminate = tp.isIndeterminate
+                        )
+                        val now = System.currentTimeMillis()
+                        val lastPersist = lastProgressPersistTimes[songId] ?: 0L
+                        if (now - lastPersist >= PROGRESS_PERSIST_INTERVAL_MS) {
+                            lastProgressPersistTimes[songId] = now
+                            record = record.copy(bytesWritten = tp.downloadedBytes, expectedTotalBytes = tp.totalBytes, updatedAtMs = now)
+                            persistenceStore.upsert(record)
+                        }
+                    }
+                )
+
+                when (transferResult) {
+                    is HttpRangeTransferEngine.TransferResult.Cancelled -> {
+                        cleanupCancelledPart(songId, partialFile)
+                        return
+                    }
+                    is HttpRangeTransferEngine.TransferResult.Paused -> {
+                        if (activeJobTokens[songId] == jobToken || controlActions[songId] == ControlAction.PAUSE || activeJobTokens[songId] == -1L) {
+                            persistPausedState(
+                                songId = songId,
+                                partialFile = partialFile,
+                                baseRecord = record.copy(
+                                    expectedTotalBytes = transferResult.expectedTotalBytes,
+                                    eTag = transferResult.eTag,
+                                    lastModified = transferResult.lastModified,
+                                    acceptRangesSupported = transferResult.acceptRangesSupported
+                                )
+                            )
+                        }
+                        return
+                    }
+                    is HttpRangeTransferEngine.TransferResult.ExpiredOrAuthRequired -> {
+                        if (urlRefreshAttempts < MAX_URL_REFRESH_ATTEMPTS) {
+                            urlRefreshAttempts++
+                            runCatching { resolverManager.invalidateCache(record.song.id, preferredQuality) }
+                            currentResolution = null
+                            val representationMismatch = transferResult.httpCode == 206 || transferResult.httpCode == 416
+                            if (representationMismatch && partialFile.exists()) {
+                                runCatching { partialFile.delete() }
+                            }
+                            record = record.copy(
+                                streamUrl = null,
+                                streamExpiryEpochMs = 0L,
+                                streamHeaders = emptyMap(),
+                                bytesWritten = if (representationMismatch) 0L else record.bytesWritten,
+                                expectedTotalBytes = if (representationMismatch) -1L else record.expectedTotalBytes,
+                                eTag = if (representationMismatch) null else record.eTag,
+                                lastModified = if (representationMismatch) null else record.lastModified,
+                                acceptRangesSupported = if (representationMismatch) null else record.acceptRangesSupported
+                            )
+                            persistenceStore.upsert(record)
+                            delay(250L)
+                            continue
+                        }
+                        markFailed(record, transferResult.message)
+                        return
+                    }
+                    is HttpRangeTransferEngine.TransferResult.RateLimited -> {
+                        if (transientAttempt < MAX_TRANSIENT_RETRIES) {
+                            transientAttempt++
+                            delay(transferResult.retryAfterMs.coerceIn(500L, 15_000L))
+                            continue
+                        }
+                        markFailed(record, "Rate limited by provider (${transferResult.httpCode}). Retry shortly.")
+                        return
+                    }
+                    is HttpRangeTransferEngine.TransferResult.PermanentError -> {
+                        markFailed(record, transferResult.message)
+                        return
+                    }
+                    is HttpRangeTransferEngine.TransferResult.NetworkOrIoError -> {
+                        val onWifi = isWifiNow()
+                        val online = isOnlineNow()
+                        if (!online || (readWifiOnlySetting() && !onWifi)) {
+                            val deferState = if (online && readWifiOnlySetting()) DownloadState.WAITING_FOR_WIFI else DownloadState.WAITING_FOR_NETWORK
+                            val deferred = record.copy(
+                                stateName = deferState.name,
+                                bytesWritten = transferResult.bytesWritten,
+                                expectedTotalBytes = transferResult.expectedTotalBytes,
+                                eTag = transferResult.eTag,
+                                lastModified = transferResult.lastModified,
+                                acceptRangesSupported = transferResult.acceptRangesSupported,
+                                wifiOnlyDeferred = deferState == DownloadState.WAITING_FOR_WIFI,
+                                updatedAtMs = System.currentTimeMillis()
+                            )
+                            persistenceStore.upsert(deferred)
+                            _downloads.update {
+                                it + (songId to deferred.toTrackDownloadInfo(
+                                    deferState,
+                                    if (deferState == DownloadState.WAITING_FOR_WIFI) "Waiting for Wi-Fi…" else "Waiting for internet…"
+                                ))
+                            }
+                            notificationHelper.cancelNotification(songId)
+                            return
+                        }
+                        if (transientAttempt < MAX_TRANSIENT_RETRIES) {
+                            transientAttempt++
+                            delay(1_500L * transientAttempt)
+                            continue
+                        }
+                        markFailed(record, "Network interrupted (${transferResult.error.message ?: "I/O error"}). Tap Retry to resume.")
+                        return
+                    }
+                    is HttpRangeTransferEngine.TransferResult.Completed -> {
+                        finalizeVerifiedDownload(
+                            songId = songId,
+                            record = record,
+                            partialFile = partialFile,
+                            completedTransfer = transferResult,
+                            resolution = activeResolution,
+                            preferredQuality = preferredQuality
+                        )
+                        return
+                    }
+                }
+            }
+        } catch (ce: CancellationException) {
+            if (controlActions[songId] == ControlAction.CANCEL) {
+                cleanupCancelledPart(songId, partialFile)
+            } else if (controlActions[songId] == ControlAction.PAUSE) {
+                persistPausedState(songId, partialFile, record)
+            }
+            throw ce
+        } catch (e: Exception) {
+            LofiQLogger.e(LofiQLogger.Category.PLAYBACK, "[DOWNLOAD] Execution failed for '${record.song.title}': ${e.message}", e)
+            val msg = e.message ?: "Download failed"
+            if (DownloadRecoveryPolicy.shouldWaitForNetwork(isOnlineNow(), e, transientAttempt)) {
+                val waiting = record.copy(stateName = DownloadState.WAITING_FOR_NETWORK.name, updatedAtMs = System.currentTimeMillis())
+                persistenceStore.upsert(waiting)
+                _downloads.update { it + (songId to waiting.toTrackDownloadInfo(DownloadState.WAITING_FOR_NETWORK, "Waiting for internet…")) }
+                notificationHelper.cancelNotification(songId)
+            } else {
+                markFailed(record, msg)
+            }
+        } finally {
+            activeHttpCalls.remove(songId)
+            lastProgressPersistTimes.remove(songId)
+        }
+    }
+
+    private suspend fun finalizeVerifiedDownload(
+        songId: String,
+        record: PersistedDownloadRecord,
+        partialFile: File,
+        completedTransfer: HttpRangeTransferEngine.TransferResult.Completed,
+        resolution: ResolutionResult,
+        preferredQuality: AudioQuality
+    ) {
+        val verifying = record.copy(stateName = DownloadState.VERIFYING.name, updatedAtMs = System.currentTimeMillis())
+        persistenceStore.upsert(verifying)
+        _downloads.update { it + (songId to verifying.toTrackDownloadInfo(DownloadState.VERIFYING).copy(progress = 0.94f)) }
+
+        val hintedContainer = AudioContainerIntegrityValidator.inferContainerFromMimeOrCodec(
+            mimeType = completedTransfer.detectedMimeType ?: resolution.mimeType,
+            codec = resolution.codec
+        )
+
+        val integrity = if (mediaExtractorValidationEnabled) {
+            AudioContainerIntegrityValidator.verifyFile(
+                file = partialFile,
+                expectedBytes = completedTransfer.expectedTotalBytes,
+                expectedContainer = hintedContainer
+            )
+        } else {
+            AudioContainerIntegrityValidator.verifyFile(
+                file = partialFile,
+                expectedBytes = completedTransfer.expectedTotalBytes,
+                expectedContainer = hintedContainer,
+                trackPresenceVerifier = { true }
+            )
+        }
+
+        if (!integrity.isValid) {
+            LofiQLogger.w(LofiQLogger.Category.PLAYBACK, "[DOWNLOAD] Integrity check failed for $songId (${integrity.failureReason}): ${integrity.message}")
+            runCatching { partialFile.delete() }
+            markFailed(record.copy(bytesWritten = 0L, expectedTotalBytes = -1L, eTag = null), integrity.message.ifBlank { "Corrupted or invalid audio file rejected" })
+            return
+        }
+
+        val container = integrity.container ?: hintedContainer ?: AudioContainerIntegrityValidator.AudioContainer.M4A
+        val finalExt = container.extension
+        val finalMime = container.mimeType
+
+        // Embed artwork & metadata into temp file BEFORE atomic commit to SAF/MediaStore.
+        // Note: AudioTagEmbedder safely tags M4A/MP3 (preserving ReplayGain TXXX) and cleanly skips WebM/Ogg/FLAC.
+        val artworkBytes = downloadArtworkBytes(record.song.highResArtworkUrl.ifBlank { record.song.artworkUrl })
+        runCatching {
+            AudioTagEmbedder.embedMetadata(
+                audioFile = partialFile,
+                title = record.song.title,
+                artist = record.song.artist,
+                album = record.song.album,
+                rawArtworkBytes = artworkBytes
+            )
+        }
+
+        _downloads.update {
+            it + (songId to TrackDownloadInfo(
+                songId = songId,
+                state = DownloadState.VERIFYING,
+                progress = 0.97f,
+                bytesDownloaded = partialFile.length(),
+                totalBytes = partialFile.length(),
+                targetQuality = preferredQuality,
+                deliveredContainerExt = finalExt,
+                deliveredBitrateKbps = resolution.bitrateKbps
+            ))
+        }
+
+        val finalUriOrPath = commitVerifiedTempFile(
+            song = record.song,
+            tempAudioFile = partialFile,
+            extension = finalExt,
+            mimeType = finalMime,
+            saveToPublicStorage = record.saveToPublicStorage,
+            safTreeUri = record.safTreeUri ?: readSafTreeUriSetting()
+        )
+
+        if (finalUriOrPath.isNullOrBlank()) {
+            markFailed(record, "Unable to save verified file to selected storage.")
+            return
+        }
+
+        if (controlActions[songId] == ControlAction.CANCEL || activeJobTokens[songId] == -2L) {
+            if (partialFile.exists()) runCatching { partialFile.delete() }
+            persistenceStore.remove(songId)
+            return
+        }
+
+        val existingEntity = songDao.getById(songId)
+        val offlineEntity = record.song.copy(
+            sourceUrl = finalUriOrPath,
+            providerId = "local_download",
+            quality = resolution.quality.takeIf { it != AudioQuality.AUTO } ?: preferredQuality,
+            addedAt = existingEntity?.addedAt ?: System.currentTimeMillis()
+        ).toEntity()
+        songDao.insertOrUpdate(offlineEntity)
+
+        if (partialFile.exists()) runCatching { partialFile.delete() }
+        val completedRecord = record.copy(
+            stateName = DownloadState.COMPLETED.name,
+            bytesWritten = integrity.actualBytes,
+            expectedTotalBytes = integrity.actualBytes,
+            deliveredContainer = finalExt,
+            destinationPath = finalUriOrPath,
+            streamHeaders = emptyMap(),
+            errorMessage = null,
+            updatedAtMs = System.currentTimeMillis()
+        )
+        persistenceStore.upsert(completedRecord)
+        // Completed tracks live cleanly in Room + filesystem; prune transient queue entry after saving history state
+        persistenceStore.remove(songId)
+
+        notificationHelper.cancelNotification(songId)
+        val completedInfo = TrackDownloadInfo(
+            songId = songId,
+            state = DownloadState.COMPLETED,
+            progress = 1f,
+            localFilePath = finalUriOrPath,
+            bytesDownloaded = integrity.actualBytes,
+            totalBytes = integrity.actualBytes,
+            targetQuality = preferredQuality,
+            deliveredContainerExt = finalExt,
+            deliveredBitrateKbps = resolution.bitrateKbps
+        )
+        _downloads.update { it + (songId to completedInfo) }
+        val updatedEntities = runCatching { songDao.getDownloadsSync() }.getOrDefault(emptyList())
+        _storageStats.value = computeStorageStatsFromEntities(updatedEntities)
+        LofiQLogger.i(LofiQLogger.Category.PLAYBACK, "[DOWNLOAD] Completed '${record.song.title}' ($finalExt, ${resolution.bitrateKbps}kbps) -> $finalUriOrPath")
+    }
+
+    private fun commitVerifiedTempFile(
+        song: Song,
+        tempAudioFile: File,
+        extension: String,
+        mimeType: String,
+        saveToPublicStorage: Boolean,
+        safTreeUri: String?
+    ): String? {
+        val displayFileName = buildDisplayFileName(song.title, song.artist, song.id, extension)
+
+        // 1. User-selected SAF folder takes priority if configured
+        if (!safTreeUri.isNullOrBlank()) {
+            val safDocUri = SafDownloadStorage.commitFileToSafTree(
+                context = context,
+                treeUriString = safTreeUri,
+                displayFileName = displayFileName,
+                mimeType = mimeType,
+                sourceTempFile = tempAudioFile
+            )
+            if (safDocUri != null) {
+                return safDocUri.toString()
+            }
+            // Do not silently write elsewhere when a custom SAF folder fails permission/access!
+            return null
+        }
+
+        // 2. Public MediaStore / Music/LofiQ (zero deprecated MediaStore.DATA queries)
+        if (saveToPublicStorage) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                try {
+                    val values = ContentValues().apply {
+                        put(MediaStore.Audio.Media.DISPLAY_NAME, displayFileName)
+                        put(MediaStore.Audio.Media.MIME_TYPE, mimeType)
+                        put(MediaStore.Audio.Media.TITLE, song.title.ifBlank { displayFileName })
+                        put(MediaStore.Audio.Media.ARTIST, song.artist.ifBlank { "Unknown Artist" })
+                        put(MediaStore.Audio.Media.ALBUM, song.album.ifBlank { "LofiQ Downloads" })
+                        put(MediaStore.Audio.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MUSIC}/LofiQ")
+                        put(MediaStore.Audio.Media.IS_MUSIC, 1)
+                        put(MediaStore.Audio.Media.IS_PENDING, 1)
+                    }
+                    val resolver = context.contentResolver
+                    val uri = resolver.insert(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, values)
+                    if (uri != null) {
+                        val written = runCatching {
+                            resolver.openOutputStream(uri)?.use { out ->
+                                tempAudioFile.inputStream().use { inp -> inp.copyTo(out) }
+                                out.flush()
+                            }
+                            values.clear()
+                            values.put(MediaStore.Audio.Media.IS_PENDING, 0)
+                            resolver.update(uri, values, null, null)
+                            true
+                        }.getOrElse {
+                            runCatching { resolver.delete(uri, null, null) }
+                            false
+                        }
+                        if (written) {
+                            return uri.toString()
+                        }
+                    }
+                } catch (e: Exception) {
+                    LofiQLogger.w(LofiQLogger.Category.PLAYBACK, "[DOWNLOAD] MediaStore Q+ commit failed, checking app-private fallback: ${e.message}")
+                }
+            } else {
+                // Legacy API 26-28 direct file move into Music/LofiQ
+                val publicFile = getPublicFileForSong(song.id, song.title, song.artist, extension)
+                publicFile.parentFile?.let { if (!it.exists()) it.mkdirs() }
+                val staged = File(publicFile.parentFile, "${publicFile.name}.stage")
+                val copied = runCatching {
+                    tempAudioFile.inputStream().use { inp ->
+                        FileOutputStream(staged).use { out ->
+                            inp.copyTo(out)
+                            out.fd.sync()
+                        }
+                    }
+                    if (publicFile.exists()) publicFile.delete()
+                    staged.renameTo(publicFile) || staged.copyTo(publicFile, overwrite = true).let { staged.delete(); true }
+                }.getOrDefault(false)
+                if (staged.exists()) runCatching { staged.delete() }
+                if (copied && publicFile.exists() && publicFile.length() > AudioContainerIntegrityValidator.MIN_VALID_AUDIO_BYTES) {
+                    runCatching {
+                        MediaScannerConnection.scanFile(context, arrayOf(publicFile.absolutePath), arrayOf(mimeType), null)
+                    }
+                    return publicFile.absolutePath
+                }
+            }
+        }
+
+        // 3. App-private scoped storage fallback (no broad external permission required)
+        val privateFile = getPrivateDownloadFile(song.id, song.title, song.artist, extension)
+        privateFile.parentFile?.let { if (!it.exists()) it.mkdirs() }
+        val stagedPrivate = File(privateFile.parentFile, "${privateFile.name}.stage")
+        val copiedPrivate = runCatching {
+            tempAudioFile.inputStream().use { inp ->
+                FileOutputStream(stagedPrivate).use { out ->
+                    inp.copyTo(out)
+                    out.fd.sync()
+                }
+            }
+            if (privateFile.exists()) privateFile.delete()
+            stagedPrivate.renameTo(privateFile) || stagedPrivate.copyTo(privateFile, overwrite = true).let { stagedPrivate.delete(); true }
+        }.getOrDefault(false)
+        if (stagedPrivate.exists()) runCatching { stagedPrivate.delete() }
+        return if (copiedPrivate && privateFile.exists() && privateFile.length() > AudioContainerIntegrityValidator.MIN_VALID_AUDIO_BYTES) {
+            privateFile.absolutePath
+        } else null
+    }
+
+    private fun downloadArtworkBytes(artworkUrl: String): ByteArray? {
+        if (artworkUrl.isBlank() || (!artworkUrl.startsWith("http://") && !artworkUrl.startsWith("https://"))) {
+            return null
+        }
+        return runCatching {
+            val req = Request.Builder().url(artworkUrl).build()
+            okHttpClient.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) resp.body?.bytes() else null
+            }
+        }.getOrNull()
+    }
+
+    private fun persistPausedState(songId: String, partialFile: File, baseRecord: PersistedDownloadRecord) {
+        val partBytes = if (partialFile.exists() && partialFile.isFile) partialFile.length().coerceAtLeast(0L) else baseRecord.bytesWritten
+        val paused = baseRecord.copy(
+            stateName = DownloadState.PAUSED.name,
+            bytesWritten = partBytes,
+            userPaused = true,
+            updatedAtMs = System.currentTimeMillis()
+        )
+        persistenceStore.upsert(paused)
+        notificationHelper.cancelNotification(songId)
+        _downloads.update { it + (songId to paused.toTrackDownloadInfo(DownloadState.PAUSED, "Paused")) }
+    }
+
+    private fun cleanupCancelledPart(songId: String, partialFile: File) {
+        if (partialFile.exists()) runCatching { partialFile.delete() }
+        persistenceStore.remove(songId)
+        notificationHelper.cancelNotification(songId)
+        _downloads.update { it + (songId to TrackDownloadInfo(songId, DownloadState.IDLE)) }
+    }
+
+    private fun markFailed(record: PersistedDownloadRecord, message: String) {
+        val songId = record.song.id
+        val failed = record.copy(
+            stateName = DownloadState.FAILED.name,
+            errorMessage = message,
+            userPaused = false,
+            updatedAtMs = System.currentTimeMillis()
+        )
+        persistenceStore.upsert(failed)
+        notificationHelper.cancelNotification(songId)
+        _downloads.update { it + (songId to failed.toTrackDownloadInfo(DownloadState.FAILED, message)) }
     }
 
     private fun findMediaStoreUri(fileName: String): Uri? {
         return try {
+            val cleanName = sanitizeFileName(fileName).ifBlank { return null }
             val projection = arrayOf(MediaStore.Audio.Media._ID)
-            val selection = "${MediaStore.Audio.Media.DISPLAY_NAME} = ?"
-            val selectionArgs = arrayOf(fileName)
+            val (selection, selectionArgs) = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                "${MediaStore.Audio.Media.DISPLAY_NAME} = ? AND ${MediaStore.Audio.Media.RELATIVE_PATH} LIKE ?" to
+                    arrayOf(cleanName, "Music/LofiQ%")
+            } else {
+                "${MediaStore.Audio.Media.DISPLAY_NAME} = ?" to arrayOf(cleanName)
+            }
             context.contentResolver.query(
                 MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
                 projection,
@@ -568,115 +1555,403 @@ class TrackDownloadManager @Inject constructor(
         }
     }
 
-    private fun getFilePathFromContentUri(uri: Uri): String? {
-        return try {
-            val proj = arrayOf(MediaStore.Audio.Media.DATA)
-            context.contentResolver.query(uri, proj, null, null, null)?.use { cursor ->
+    private fun deleteManagedMediaStoreEntry(targetFileName: String): Boolean {
+        if (targetFileName.isBlank()) return false
+        val cleanName = sanitizeFileName(targetFileName).ifBlank { return false }
+        var deletedAny = false
+        runCatching {
+            val projection = arrayOf(MediaStore.Audio.Media._ID)
+            val (selection, selectionArgs) = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                "${MediaStore.Audio.Media.DISPLAY_NAME} = ? AND ${MediaStore.Audio.Media.RELATIVE_PATH} LIKE ?" to
+                    arrayOf(cleanName, "Music/LofiQ%")
+            } else {
+                "${MediaStore.Audio.Media.DISPLAY_NAME} = ?" to arrayOf(cleanName)
+            }
+            context.contentResolver.query(
+                MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+                projection,
+                selection,
+                selectionArgs,
+                null
+            )?.use { cursor ->
+                val idCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
+                while (cursor.moveToNext()) {
+                    val uri = ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, cursor.getLong(idCol))
+                    val rows = runCatching { context.contentResolver.delete(uri, null, null) }.getOrDefault(0)
+                    if (rows > 0) deletedAny = true
+                }
+            }
+        }
+        return deletedAny
+    }
+
+    private fun queryContentUriDisplayName(uriString: String): String? {
+        if (!uriString.startsWith("content://")) return null
+        return runCatching {
+            val uri = Uri.parse(uriString)
+            context.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
                 if (cursor.moveToFirst()) {
-                    val idx = cursor.getColumnIndex(MediaStore.Audio.Media.DATA)
-                    if (idx != -1) cursor.getString(idx) else null
+                    val idx = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) cursor.getString(idx)?.takeIf { it.isNotBlank() } else null
                 } else null
             }
-        } catch (_: Exception) {
-            null
+        }.getOrNull()
+    }
+
+    private fun deletePhysicalAndMediaStoreCopiesForEntity(
+        songId: String,
+        title: String?,
+        artist: String?,
+        sourceUrl: String?
+    ) {
+        val targetPath = sourceUrl ?: _downloads.value[songId]?.localFilePath
+        val inferredDisplayName = if (!targetPath.isNullOrBlank() && targetPath.startsWith("content://")) {
+            queryContentUriDisplayName(targetPath)
+        } else null
+        recordDeletedTombstone(
+            songId = songId,
+            title = title,
+            artist = artist,
+            sourceUrl = targetPath,
+            fileName = inferredDisplayName
+        )
+
+        if (!targetPath.isNullOrBlank()) {
+            if (targetPath.startsWith("content://")) {
+                val parsedUri = runCatching { Uri.parse(targetPath) }.getOrNull()
+                if (parsedUri?.authority == MediaStore.AUTHORITY) {
+                    val rowsDeleted = runCatching { context.contentResolver.delete(parsedUri, null, null) }.getOrDefault(0)
+                    if (rowsDeleted == 0 && !inferredDisplayName.isNullOrBlank()) {
+                        deleteManagedMediaStoreEntry(inferredDisplayName)
+                    }
+                } else {
+                    SafDownloadStorage.deleteSafDocumentSafely(context, targetPath)
+                }
+                if (!inferredDisplayName.isNullOrBlank()) {
+                    val pubByName = File(getPublicLofiQDir(), inferredDisplayName)
+                    SafeFilePathValidator.resolveManagedFileForDeletion(pubByName.absolutePath, getManagedDownloadRoots())?.let {
+                        if (it.exists()) it.delete()
+                        deleteManagedMediaStoreEntry(it.name)
+                    }
+                }
+            } else {
+                val safeFile = SafeFilePathValidator.resolveManagedFileForDeletion(
+                    targetPath = targetPath,
+                    managedRoots = getManagedDownloadRoots()
+                )
+                if (safeFile != null) {
+                    if (safeFile.exists()) safeFile.delete()
+                    deleteManagedMediaStoreEntry(safeFile.name)
+                } else {
+                    LofiQLogger.w(LofiQLogger.Category.PLAYBACK, "[DOWNLOAD] Blocked deletion outside managed LofiQ storage for $songId")
+                }
+            }
+        }
+
+        for (ext in AudioContainerIntegrityValidator.SUPPORTED_EXTENSIONS) {
+            val pubFile = getPublicFileForSong(songId, title, artist, ext)
+            SafeFilePathValidator.resolveManagedFileForDeletion(pubFile.absolutePath, getManagedDownloadRoots())?.let {
+                recordDeletedTombstone(songId, title, artist, it.absolutePath, it.name)
+                if (it.exists()) it.delete()
+                deleteManagedMediaStoreEntry(it.name)
+            }
+            val privFile = getPrivateDownloadFile(songId, title, artist, ext)
+            SafeFilePathValidator.resolveManagedFileForDeletion(privFile.absolutePath, getManagedDownloadRoots())?.let {
+                recordDeletedTombstone(songId, title, artist, it.absolutePath, it.name)
+                if (it.exists()) it.delete()
+            }
+            val legFile = getLegacyDownloadFile(songId, ext)
+            SafeFilePathValidator.resolveManagedFileForDeletion(legFile.absolutePath, getManagedDownloadRoots())?.let {
+                recordDeletedTombstone(songId, title, artist, it.absolutePath, it.name)
+                if (it.exists()) it.delete()
+            }
         }
     }
 
-    fun cancelDownload(songId: String) {
-        activeJobs[songId]?.cancel()
-        activeJobs.remove(songId)
-        notificationHelper.cancelNotification(songId)
-        _downloads.update { it + (songId to TrackDownloadInfo(songId, DownloadState.IDLE)) }
-    }
-
     fun deleteDownload(songId: String) {
-        activeJobs[songId]?.cancel()
-        activeJobs.remove(songId)
+        controlActions[songId] = ControlAction.CANCEL
+        activeJobTokens[songId] = -2L
+        activeHttpCalls.remove(songId)?.cancel()
+        val priorJob = activeJobs.remove(songId)
+        priorJob?.cancel()
+        val record = persistenceStore.get(songId)
+        val partialName = record?.partialFileName ?: DownloadRecoveryPolicy.partialFileNameForSong(songId)
+        val part = persistenceStore.partialFileFor(songId, partialName)
+        if (part.exists()) runCatching { part.delete() }
+        val legacyCachePart = File(context.cacheDir, DownloadRecoveryPolicy.partialFileNameForSong(songId))
+        if (legacyCachePart.exists()) runCatching { legacyCachePart.delete() }
+        persistenceStore.remove(songId)
         notificationHelper.cancelNotification(songId)
-        scope.launch {
-            try {
-                val entity = songDao.getById(songId)
-                val targetPath = entity?.sourceUrl ?: _downloads.value[songId]?.localFilePath
+        recordDeletedTombstone(
+            songId = songId,
+            title = record?.song?.title,
+            artist = record?.song?.artist,
+            sourceUrl = record?.destinationPath
+        )
 
-                if (!targetPath.isNullOrBlank()) {
-                    if (targetPath.startsWith("content://")) {
-                        runCatching { context.contentResolver.delete(Uri.parse(targetPath), null, null) }
-                    } else {
-                        val file = File(targetPath)
-                        if (file.exists()) file.delete()
-                        runCatching {
-                            context.contentResolver.delete(
-                                MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
-                                "${MediaStore.Audio.Media.DATA} = ?",
-                                arrayOf(targetPath)
-                            )
+        scope.launch {
+            runCatching { priorJob?.join() }
+            val songMutex = songExecutionMutexes[songId]
+            val deleteBlock: suspend () -> Unit = {
+                reconcileMutex.withLock {
+                    try {
+                        val stalePart = persistenceStore.partialFileFor(songId, partialName)
+                        if (stalePart.exists()) runCatching { stalePart.delete() }
+                        persistenceStore.remove(songId)
+
+                        val entity = songDao.getById(songId)
+                        deletePhysicalAndMediaStoreCopiesForEntity(
+                            songId = songId,
+                            title = entity?.title ?: record?.song?.title,
+                            artist = entity?.artist ?: record?.song?.artist,
+                            sourceUrl = entity?.sourceUrl ?: _downloads.value[songId]?.localFilePath
+                        )
+
+                        val allDownloads = runCatching { songDao.getDownloadsSync() }.getOrDefault(emptyList())
+                        val targetNormTitle = sanitizeFileName(entity?.title ?: record?.song?.title ?: "").lowercase()
+                        val targetNormArtist = sanitizeFileName(entity?.artist ?: record?.song?.artist ?: "").lowercase()
+                        val duplicateIds = allDownloads.filter { other ->
+                            other.id == songId ||
+                                (entity?.sourceUrl?.isNotBlank() == true && other.sourceUrl == entity.sourceUrl) ||
+                                (targetNormTitle.isNotBlank() &&
+                                    sanitizeFileName(other.title).lowercase() == targetNormTitle &&
+                                    sanitizeFileName(other.artist).lowercase() == targetNormArtist)
+                        }.map { it.id }.ifEmpty { listOf(songId) }
+
+                        for (dupId in duplicateIds) {
+                            if (favoriteDao.isFavorite(dupId) || songDao.isReferencedByUserCollections(dupId)) {
+                                songDao.removeDownloadStatus(dupId, fallbackProviderId = "youtube")
+                            } else {
+                                songDao.deleteDownload(dupId)
+                            }
                         }
+
+                        _downloads.update { it - duplicateIds.toSet() }
+                        val remaining = runCatching { songDao.getDownloadsSync() }.getOrDefault(emptyList())
+                        _storageStats.value = computeStorageStatsFromEntities(remaining)
+                        databaseHealthTracker?.reportHealthy()
+                        LofiQLogger.i(LofiQLogger.Category.PLAYBACK, "[DOWNLOAD] Deleted downloaded track $songId (rows=${duplicateIds.size})")
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        databaseHealthTracker?.reportFailure(e)
+                        LofiQLogger.e(LofiQLogger.Category.PLAYBACK, "[DOWNLOAD] Failed to delete download $songId: ${e.message}")
+                    } finally {
+                        cleanupSongTrackingMaps(songId)
                     }
                 }
-
-                // Clean up any matching file in Music/LofiQ
-                val lofiqFile = getPublicFileForSong(songId, entity?.title, entity?.artist)
-                if (lofiqFile.exists()) {
-                    lofiqFile.delete()
-                }
-
-                // Clean up legacy downloads
-                val legacyFile = getLegacyDownloadFile(songId)
-                if (legacyFile.exists()) {
-                    legacyFile.delete()
-                }
-
-                // If song is also a favorite, preserve the song in database so Liked Songs doesn't lose it
-                if (entity != null && favoriteDao.isFavorite(songId)) {
-                    songDao.removeDownloadStatus(songId, fallbackProviderId = "youtube")
-                } else {
-                    songDao.deleteDownload(songId)
-                }
-
-                _downloads.update { it - songId }
-                LofiQLogger.i(LofiQLogger.Category.PLAYBACK, "[DOWNLOAD] Deleted downloaded track $songId")
-            } catch (e: Exception) {
-                LofiQLogger.e(LofiQLogger.Category.PLAYBACK, "[DOWNLOAD] Failed to delete download $songId: ${e.message}")
+            }
+            if (songMutex != null) {
+                songMutex.withLock { deleteBlock() }
+            } else {
+                deleteBlock()
             }
         }
     }
 
     /**
-     * Scans Music/LofiQ and internal downloads folder, discovering any downloaded songs
-     * on the device storage and ensuring they are populated into Room database and downloads state.
+     * Computes count and total disk bytes occupied by completed and partial LofiQ downloads without blocking UI threads.
+     */
+    suspend fun getDownloadedStorageStats(): DownloadStorageStats = withContext(dispatchers.io) {
+        val entities = songDao.getDownloadsSync()
+        val stats = computeStorageStatsFromEntities(entities)
+        _storageStats.value = stats
+        stats
+    }
+
+    private fun computeStorageStatsFromEntities(entities: List<SongEntity>): DownloadStorageStats {
+        val seenPaths = mutableSetOf<String>()
+        var bytes = 0L
+        for (entity in entities) {
+            if (entity.sourceUrl.startsWith("content://")) {
+                if (seenPaths.add(entity.sourceUrl)) {
+                    val uriBytes = queryContentUriByteSize(entity.sourceUrl)
+                    if (uriBytes > 0L) {
+                        bytes += uriBytes
+                    } else {
+                        findAnyExistingDownloadFile(entity.id, entity.title, entity.artist)?.let { f ->
+                            if (f.isFile && seenPaths.add(f.absolutePath)) bytes += f.length()
+                        }
+                    }
+                }
+                continue
+            }
+            val candidates = mutableListOf<File>()
+            entity.sourceUrl.takeIf { it.isNotBlank() }?.let { raw ->
+                SafeFilePathValidator.resolveManagedFileForDeletion(raw, getManagedDownloadRoots())?.let { candidates.add(it) }
+            }
+            findAnyExistingDownloadFile(entity.id, entity.title, entity.artist)?.let { candidates.add(it) }
+            for (file in candidates) {
+                val abs = file.absolutePath
+                if (file.isFile && file.exists() && seenPaths.add(abs)) {
+                    bytes += file.length()
+                }
+            }
+        }
+        val partialDir = getPartialDownloadsDir()
+        val partialBytes = partialDir.listFiles()?.filter { it.isFile }?.sumOf { it.length().coerceAtLeast(0L) } ?: 0L
+        return DownloadStorageStats(
+            count = entities.size,
+            totalBytes = bytes,
+            activeOrQueuedCount = activeAndQueuedCount(),
+            partialBytes = partialBytes
+        )
+    }
+
+    private fun queryContentUriByteSize(uriString: String): Long {
+        return runCatching {
+            val uri = Uri.parse(uriString)
+            context.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(android.provider.OpenableColumns.SIZE)
+                    if (idx >= 0) cursor.getLong(idx).coerceAtLeast(0L) else 0L
+                } else 0L
+            } ?: 0L
+        }.getOrDefault(0L)
+    }
+
+    /**
+     * Safely deletes all LofiQ-downloaded and partial tracks while preserving favorites, playlists, and unrelated local music.
+     */
+    suspend fun deleteAllDownloads(): Int = withContext(dispatchers.io) {
+        if (workManagerSchedulingEnabled) {
+            runCatching {
+                androidx.work.WorkManager.getInstance(context).cancelUniqueWork(TrackDownloadWorker.UNIQUE_WORK_NAME)
+            }
+        }
+        val jobsToAwait = mutableListOf<Job>()
+        activeJobs.keys.toList().forEach { id ->
+            controlActions[id] = ControlAction.CANCEL
+            activeJobTokens[id] = -2L
+            activeHttpCalls.remove(id)?.cancel()
+            activeJobs.remove(id)?.let { job ->
+                job.cancel()
+                jobsToAwait.add(job)
+            }
+            notificationHelper.cancelNotification(id)
+        }
+        jobsToAwait.forEach { runCatching { it.join() } }
+        activeHttpCalls.clear()
+        controlActions.clear()
+        activeJobTokens.clear()
+        lastProgressPersistTimes.clear()
+        persistenceStore.getAll().keys.toList().forEach { id ->
+            val rec = persistenceStore.get(id)
+            if (rec != null) {
+                recordDeletedTombstone(id, rec.song.title, rec.song.artist, rec.destinationPath)
+                val part = persistenceStore.partialFileFor(id, rec.partialFileName)
+                if (part.exists()) runCatching { part.delete() }
+            }
+            persistenceStore.remove(id)
+        }
+        getPartialDownloadsDir().listFiles()?.forEach { f -> if (f.isFile) runCatching { f.delete() } }
+
+        reconcileMutex.withLock {
+            val entities = songDao.getDownloadsSync()
+            var removedCount = 0
+            for (entity in entities) {
+                try {
+                    deletePhysicalAndMediaStoreCopiesForEntity(
+                        songId = entity.id,
+                        title = entity.title,
+                        artist = entity.artist,
+                        sourceUrl = entity.sourceUrl
+                    )
+
+                    if (favoriteDao.isFavorite(entity.id) || songDao.isReferencedByUserCollections(entity.id)) {
+                        songDao.removeDownloadStatus(entity.id, fallbackProviderId = "youtube")
+                    } else {
+                        songDao.deleteDownload(entity.id)
+                    }
+                    removedCount++
+                } catch (e: Exception) {
+                    LofiQLogger.w(LofiQLogger.Category.PLAYBACK, "[DOWNLOAD] Error removing ${entity.id}: ${e.message}")
+                }
+            }
+            _downloads.value = emptyMap()
+            _storageStats.value = DownloadStorageStats(count = 0, totalBytes = 0L, activeOrQueuedCount = 0, partialBytes = 0L)
+            databaseHealthTracker?.reportHealthy()
+            LofiQLogger.i(LofiQLogger.Category.PLAYBACK, "[DOWNLOAD] Cleared $removedCount downloaded track(s)")
+            removedCount
+        }
+    }
+
+    /**
+     * Discovers offline downloads on device storage and reconciles Room records cleanly.
      */
     fun reconcileDownloads() {
         scope.launch {
+            reconcileDownloadsSync()
+        }
+    }
+
+    suspend fun reconcileDownloadsSync() = withContext(dispatchers.io) {
+        reconcileMutex.withLock {
             try {
                 val lofiqDir = getPublicLofiQDir()
+                val privateDir = File(context.getExternalFilesDir(Environment.DIRECTORY_MUSIC) ?: context.filesDir, "downloads")
                 val legacyDir = File(context.getExternalFilesDir(null) ?: context.filesDir, "downloads")
 
-                val currentDownloads = songDao.observeDownloads().firstOrNull() ?: emptyList()
+                val currentDownloads = songDao.getDownloadsSync().ifEmpty {
+                    songDao.observeDownloads().firstOrNull() ?: emptyList()
+                }
                 val currentDownloadsById = currentDownloads.associateBy { it.id }.toMutableMap()
                 val currentDownloadsByPath = currentDownloads.associateBy { it.sourceUrl }.toMutableMap()
+                val trackedNamesLower = HashSet<String>()
+                for (dl in currentDownloads) {
+                    if (dl.sourceUrl.startsWith("content://")) {
+                        queryContentUriDisplayName(dl.sourceUrl)?.let { trackedNamesLower.add(it.lowercase()) }
+                    } else if (dl.sourceUrl.isNotBlank()) {
+                        trackedNamesLower.add(File(dl.sourceUrl).name.lowercase())
+                    }
+                    AudioContainerIntegrityValidator.SUPPORTED_EXTENSIONS.forEach { ext ->
+                        trackedNamesLower.add(buildDisplayFileName(dl.title, dl.artist, dl.id, ext).lowercase())
+                    }
+                }
 
                 val allKnownSongs = songDao.observeAll().firstOrNull() ?: emptyList()
                 val allSongsByTitleArtist = allKnownSongs.associateBy {
                     "${sanitizeFileName(it.title).lowercase()}||${sanitizeFileName(it.artist).lowercase()}"
                 }
 
-                // 1. Scan Music/LofiQ for all offline audio files
-                val lofiqFiles = lofiqDir.listFiles { file ->
-                    file.isFile && file.length() > 10_000L && (file.extension.equals("m4a", ignoreCase = true) || file.extension.equals("mp3", ignoreCase = true))
-                } ?: emptyArray()
+                val scannedDirs = listOf(lofiqDir, privateDir)
+                val discoveredFiles = scannedDirs.flatMap { dir ->
+                    dir.listFiles { file ->
+                        file.isFile &&
+                            file.length() > AudioContainerIntegrityValidator.MIN_VALID_AUDIO_BYTES &&
+                            OfflinePlayabilityChecker.hasSupportedAudioExtension(file.name)
+                    }?.toList() ?: emptyList()
+                }
 
                 val songsToUpsert = mutableListOf<SongEntity>()
                 val infoUpdates = mutableMapOf<String, TrackDownloadInfo>()
 
-                for (file in lofiqFiles) {
+                for (file in discoveredFiles) {
                     val filePath = file.absolutePath
-                    val existingDl = currentDownloadsByPath[filePath]
-                    if (existingDl != null) {
-                        infoUpdates[existingDl.id] = TrackDownloadInfo(existingDl.id, DownloadState.COMPLETED, 1f, filePath)
+                    if (isFileTombstoned(file)) {
+                        SafeFilePathValidator.resolveManagedFileForDeletion(filePath, getManagedDownloadRoots())?.let { safe ->
+                            if (safe.exists()) runCatching { safe.delete() }
+                            deleteManagedMediaStoreEntry(safe.name)
+                        }
                         continue
                     }
 
-                    // Match with known songs
+                    val existingDl = currentDownloadsByPath[filePath]
+                    if (existingDl != null) {
+                        infoUpdates[existingDl.id] = TrackDownloadInfo(
+                            songId = existingDl.id,
+                            state = DownloadState.COMPLETED,
+                            progress = 1f,
+                            localFilePath = filePath,
+                            deliveredContainerExt = file.extension.lowercase()
+                        )
+                        continue
+                    }
+
+                    if (trackedNamesLower.contains(file.name.lowercase())) {
+                        continue
+                    }
+
                     val fileNameWithoutExt = file.nameWithoutExtension
                     var matchedSong: SongEntity? = null
 
@@ -686,59 +1961,56 @@ class TrackDownloadManager @Inject constructor(
                         val artistPart = sanitizeFileName(parts[1]).lowercase()
                         matchedSong = allSongsByTitleArtist["$titlePart||$artistPart"]
                     }
-
                     if (matchedSong == null && fileNameWithoutExt.contains(" - ")) {
                         val titlePart = sanitizeFileName(fileNameWithoutExt.split(" - ", limit = 2)[0]).lowercase()
-                        matchedSong = allKnownSongs.firstOrNull {
-                            sanitizeFileName(it.title).lowercase() == titlePart
-                        }
+                        matchedSong = allKnownSongs.firstOrNull { sanitizeFileName(it.title).lowercase() == titlePart }
                     }
-
                     if (matchedSong == null) {
                         matchedSong = allKnownSongs.firstOrNull {
                             it.id == fileNameWithoutExt ||
-                            it.id.replace(Regex("""[^a-zA-Z0-9_-]"""), "_") == fileNameWithoutExt ||
-                            fileNameWithoutExt.endsWith(it.id)
+                                it.id.replace(Regex("""[^a-zA-Z0-9_-]"""), "_") == fileNameWithoutExt ||
+                                fileNameWithoutExt.endsWith(it.id)
                         }
                     }
 
                     if (matchedSong != null) {
+                        if (deletedTombstones.containsKey("id:${matchedSong.id.lowercase()}")) {
+                            continue
+                        }
                         val updated = matchedSong.copy(
                             sourceUrl = filePath,
                             providerId = "local_download",
                             addedAt = if (matchedSong.providerId == "local_download") matchedSong.addedAt else file.lastModified()
                         )
                         songsToUpsert.add(updated)
-                        infoUpdates[updated.id] = TrackDownloadInfo(updated.id, DownloadState.COMPLETED, 1f, filePath)
+                        infoUpdates[updated.id] = TrackDownloadInfo(
+                            songId = updated.id,
+                            state = DownloadState.COMPLETED,
+                            progress = 1f,
+                            localFilePath = filePath,
+                            deliveredContainerExt = file.extension.lowercase()
+                        )
                         currentDownloadsById[updated.id] = updated
                         currentDownloadsByPath[filePath] = updated
+                        trackedNamesLower.add(file.name.lowercase())
                     } else {
                         val extracted = extractMetadataFromFile(file)
-                        if (extracted != null) {
+                        if (extracted != null && !deletedTombstones.containsKey("id:${extracted.id.lowercase()}")) {
                             songsToUpsert.add(extracted)
-                            infoUpdates[extracted.id] = TrackDownloadInfo(extracted.id, DownloadState.COMPLETED, 1f, filePath)
+                            infoUpdates[extracted.id] = TrackDownloadInfo(
+                                songId = extracted.id,
+                                state = DownloadState.COMPLETED,
+                                progress = 1f,
+                                localFilePath = filePath,
+                                deliveredContainerExt = file.extension.lowercase()
+                            )
                             currentDownloadsById[extracted.id] = extracted
                             currentDownloadsByPath[filePath] = extracted
+                            trackedNamesLower.add(file.name.lowercase())
                         }
                     }
                 }
 
-                // 2. Scan legacy internal downloads directory
-                val legacyFiles = legacyDir.listFiles { file ->
-                    file.isFile && file.length() > 10_000L && file.extension.equals("m4a", ignoreCase = true)
-                } ?: emptyArray()
-
-                for (legacyFile in legacyFiles) {
-                    val rawId = legacyFile.nameWithoutExtension
-                    val matchedSong = allKnownSongs.firstOrNull {
-                        it.id.replace(Regex("""[^a-zA-Z0-9_-]"""), "_") == rawId || it.id == rawId
-                    }
-                    if (matchedSong != null) {
-                        migrateLegacyDownload(matchedSong, legacyFile)
-                    }
-                }
-
-                // Batch persist all newly discovered or updated songs in a single transaction
                 if (songsToUpsert.isNotEmpty()) {
                     songDao.insertOrUpdateAll(songsToUpsert)
                 }
@@ -746,31 +2018,30 @@ class TrackDownloadManager @Inject constructor(
                     _downloads.update { it + infoUpdates }
                 }
 
-                // 3. Clean up genuinely deleted downloads where file no longer exists anywhere
-                val existingFilePaths = (lofiqFiles.map { it.absolutePath } + legacyFiles.map { it.absolutePath }).toSet()
-                val existingFileNames = lofiqFiles.map { it.name }.toSet()
+                val existingFilePaths = discoveredFiles.map { it.absolutePath }.toSet()
                 val deletedIds = mutableListOf<String>()
 
                 for ((id, entity) in currentDownloadsById) {
-                    if (activeJobs[id]?.isActive == true) {
-                        continue // Currently downloading, never delete
+                    if (activeJobs[id]?.isActive == true || persistenceStore.get(id) != null) {
+                        continue
                     }
-                    val f = File(entity.sourceUrl)
-                    val publicF = getPublicFileForSong(entity.id, entity.title, entity.artist)
-                    val privateF = getPrivateDownloadFile(entity.id, entity.title, entity.artist)
-                    val legacyF = getLegacyDownloadFile(entity.id)
-                    val exists = (entity.sourceUrl.isNotBlank() && (existingFilePaths.contains(entity.sourceUrl) || (f.exists() && f.length() > 10_000L))) ||
-                                 existingFilePaths.contains(publicF.absolutePath) ||
-                                 existingFileNames.contains(publicF.name) ||
-                                 (publicF.exists() && publicF.length() > 10_000L) ||
-                                 (privateF.exists() && privateF.length() > 10_000L) ||
-                                 (legacyF.exists() && legacyF.length() > 10_000L) ||
-                                 entity.sourceUrl.startsWith("content://") ||
-                                 findMediaStoreUri(publicF.name) != null ||
-                                 lofiqFiles.any {
-                                     it.nameWithoutExtension.contains(entity.id) ||
-                                     (entity.title.isNotBlank() && it.nameWithoutExtension.startsWith(sanitizeFileName(entity.title), ignoreCase = true))
-                                 }
+                    val isReadableContentUri = entity.sourceUrl.startsWith("content://") &&
+                        (SafDownloadStorage.documentExists(context, entity.sourceUrl) ||
+                            com.lofiq.core.common.NetworkConnectivityUiHelper.isReadableLocalUriOrFile(context, entity.sourceUrl))
+
+                    val exists = (entity.sourceUrl.isNotBlank() && !entity.sourceUrl.startsWith("content://") &&
+                        (existingFilePaths.contains(entity.sourceUrl) ||
+                            (File(entity.sourceUrl).exists() && File(entity.sourceUrl).length() > AudioContainerIntegrityValidator.MIN_VALID_AUDIO_BYTES))) ||
+                        isReadableContentUri ||
+                        findAnyExistingDownloadFile(entity.id, entity.title, entity.artist) != null ||
+                        discoveredFiles.any {
+                            it.nameWithoutExtension.contains(entity.id) ||
+                                (entity.title.isNotBlank() && it.nameWithoutExtension.startsWith(sanitizeFileName(entity.title), ignoreCase = true))
+                        } ||
+                        (legacyDir.exists() && (legacyDir.listFiles()?.any {
+                            it.isFile && it.length() > AudioContainerIntegrityValidator.MIN_VALID_AUDIO_BYTES &&
+                                it.nameWithoutExtension.contains(entity.id)
+                        } == true))
 
                     if (!exists) {
                         deletedIds.add(id)
@@ -778,7 +2049,8 @@ class TrackDownloadManager @Inject constructor(
                 }
 
                 for (id in deletedIds) {
-                    if (favoriteDao.isFavorite(id)) {
+                    // Preserve song metadata if referenced by Liked Songs, any Playlist, or Listening History
+                    if (favoriteDao.isFavorite(id) || songDao.isReferencedByUserCollections(id)) {
                         songDao.removeDownloadStatus(id, fallbackProviderId = "youtube")
                     } else {
                         songDao.deleteDownload(id)
@@ -787,7 +2059,13 @@ class TrackDownloadManager @Inject constructor(
                 if (deletedIds.isNotEmpty()) {
                     _downloads.update { it - deletedIds.toSet() }
                 }
+                val finalEntities = songDao.getDownloadsSync()
+                _storageStats.value = computeStorageStatsFromEntities(finalEntities)
+                databaseHealthTracker?.reportHealthy()
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
+                databaseHealthTracker?.reportFailure(e)
                 LofiQLogger.e(LofiQLogger.Category.PLAYBACK, "[DOWNLOAD] Reconcile error: ${e.message}")
             }
         }
@@ -817,7 +2095,7 @@ class TrackDownloadManager @Inject constructor(
                 runCatching {
                     val artDir = File(context.filesDir, "extracted_art")
                     if (!artDir.exists()) artDir.mkdirs()
-                    val artFile = File(artDir, "${stableId}.jpg")
+                    val artFile = File(artDir, "$stableId.jpg")
                     if (!artFile.exists() || artFile.length() < 100L) {
                         artFile.writeBytes(pic)
                     }
@@ -844,5 +2122,32 @@ class TrackDownloadManager @Inject constructor(
         } finally {
             runCatching { retriever.release() }
         }
+    }
+
+    private fun PersistedDownloadRecord.toTrackDownloadInfo(
+        resolvedState: DownloadState,
+        messageOverride: String? = errorMessage
+    ): TrackDownloadInfo {
+        val ratio = when {
+            resolvedState == DownloadState.COMPLETED -> 1f
+            expectedTotalBytes > 0L -> (bytesWritten.toFloat() / expectedTotalBytes.toFloat()).coerceIn(0f, 0.94f)
+            bytesWritten > 0L -> 0.45f
+            else -> 0f
+        }
+        return TrackDownloadInfo(
+            songId = song.id,
+            state = resolvedState,
+            progress = ratio,
+            localFilePath = destinationPath,
+            errorMessage = messageOverride,
+            bytesDownloaded = bytesWritten,
+            totalBytes = expectedTotalBytes,
+            speedBytesPerSec = 0L,
+            etaSeconds = -1L,
+            isIndeterminate = resolvedState == DownloadState.DOWNLOADING && expectedTotalBytes <= 0L,
+            targetQuality = runCatching { AudioQuality.valueOf(requestedQuality) }.getOrDefault(AudioQuality.HIGH),
+            deliveredContainerExt = deliveredContainer,
+            deliveredBitrateKbps = deliveredBitrateKbps ?: 0
+        )
     }
 }

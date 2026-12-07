@@ -123,12 +123,24 @@ class AppVersionAndReleaseIntegrityTest {
         val mockApkFile = mockk<File>(relaxed = true)
         every { mockApkFile.absolutePath } returns "/fake/cache/LofiQ.apk"
 
+        val certBytes = "TEST_VALID_CERT".toByteArray()
+        val certHash = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(certBytes)
+            .joinToString("") { "%02x".format(it) }
+        val mockSig = mockk<android.content.pm.Signature> {
+            every { toByteArray() } returns certBytes
+        }
+
         val archivePackageInfo = PackageInfo().apply {
             packageName = "com.sargamify.app"
             @Suppress("DEPRECATION")
             versionCode = 73
+            @Suppress("DEPRECATION")
+            signatures = arrayOf(mockSig)
         }
-        every { mockPackageManager.getPackageArchiveInfo("/fake/cache/LofiQ.apk", 0) } returns archivePackageInfo
+        every { mockPackageManager.getPackageArchiveInfo("/fake/cache/LofiQ.apk", any<Int>()) } returns archivePackageInfo
+        every { mockPackageManager.getPackageInfo("com.sargamify.app", any<Int>()) } returns archivePackageInfo
+        appUpdateManager.trustedSignerSha256s = setOf(certHash)
 
         val isValid = appUpdateManager.verifyApkPackage(
             context = mockContext,
@@ -137,7 +149,7 @@ class AppVersionAndReleaseIntegrityTest {
             expectedVersionCode = 73,
             minVersionCode = 72L
         )
-        assertTrue("Downloaded APK with higher version code matching expected must pass", isValid)
+        assertTrue("Downloaded APK with higher version code matching expected and signer must pass", isValid)
     }
 
     @Test

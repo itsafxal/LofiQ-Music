@@ -28,7 +28,10 @@ class FirestoreSyncRepository @Inject constructor(
     private val songDao: SongDao,
     private val favoriteDao: FavoriteDao,
     private val playlistDao: PlaylistDao,
-    private val dispatchers: DispatcherProvider
+    private val dispatchers: DispatcherProvider,
+    private val transactionRunner: com.lofiq.core.database.safety.DatabaseTransactionRunner =
+        com.lofiq.core.database.safety.DatabaseTransactionRunner.DIRECT,
+    private val databaseHealthTracker: com.lofiq.core.database.safety.DatabaseHealthTracker? = null
 ) {
     private val firestore: FirebaseFirestore by lazy { FirebaseFirestore.getInstance() }
     private val auth: FirebaseAuth by lazy { FirebaseAuth.getInstance() }
@@ -66,7 +69,7 @@ class FirestoreSyncRepository @Inject constructor(
                                 val highResArtworkUrl = doc.getString("highResArtworkUrl") ?: artworkUrl
                                 val durationSeconds = (doc.get("durationSeconds") as? Number)?.toLong() ?: 0L
                                 val providerId = doc.getString("providerId") ?: "youtube"
-                                val sourceUrl = doc.getString("sourceUrl") ?: ""
+                                val sourceUrl = com.lofiq.core.security.AuthWebViewPolicy.sanitizeRemoteSourceUrl(doc.getString("sourceUrl"))
                                 val addedAt = (doc.get("addedAt") as? Number)?.toLong() ?: System.currentTimeMillis()
 
                                 if (title.isNotBlank() || songId.isNotBlank()) {
@@ -88,14 +91,23 @@ class FirestoreSyncRepository @Inject constructor(
                                 }
                             }
                             if (songsToInsert.isNotEmpty()) {
-                                songDao.rawInsertOrUpdateAll(songsToInsert.map { it.toEntity() })
-                                favoriteDao.addFavorites(favEntities)
-                                LofiQLogger.i(LofiQLogger.Category.DATABASE, "Realtime sync updated ${favEntities.size} favorites in Room")
+                                runCatching {
+                                    transactionRunner.runInTransaction {
+                                        // Use download-preserving merge so realtime cloud sync never clobbers local offline tracks
+                                        songDao.insertOrUpdateAll(songsToInsert.map { it.toEntity() })
+                                        favoriteDao.addFavorites(favEntities)
+                                    }
+                                }.onFailure { error ->
+                                    databaseHealthTracker?.reportFailure(error)
+                                    LofiQLogger.w(LofiQLogger.Category.DATABASE, "Realtime sync Room write skipped: ${error.message}")
+                                }.onSuccess {
+                                    LofiQLogger.i(LofiQLogger.Category.DATABASE, "Realtime sync updated ${favEntities.size} favorites in Room")
+                                }
                             }
                         }
                     }
                 }
-            LofiQLogger.i(LofiQLogger.Category.DATABASE, "Attached Firestore realtime listeners for UID: $uid")
+            LofiQLogger.i(LofiQLogger.Category.DATABASE, "Attached Firestore realtime listeners")
         } catch (e: Exception) {
             LofiQLogger.w(LofiQLogger.Category.DATABASE, "Failed to start Firestore realtime sync: ${e.message}")
         }
@@ -118,7 +130,7 @@ class FirestoreSyncRepository @Inject constructor(
     suspend fun syncFromCloud(): Boolean = withContext(dispatchers.io) {
         val uid = getCurrentUid() ?: return@withContext false
         try {
-            LofiQLogger.i(LofiQLogger.Category.DATABASE, "Starting Firestore Cloud Sync for UID: $uid")
+            LofiQLogger.i(LofiQLogger.Category.DATABASE, "Starting Firestore Cloud Sync")
 
             // 1. Pull user's in-app liked songs from subcollections & user doc
             val favCollections = listOf("favorites", "liked_songs", "likedSongs", "favoriteSongs")
@@ -144,7 +156,7 @@ class FirestoreSyncRepository @Inject constructor(
                             ?: ((doc.get("durationMs") as? Number)?.toLong()?.div(1000L))
                             ?: 0L
                         val providerId = doc.getString("providerId") ?: doc.getString("source") ?: "youtube"
-                        val sourceUrl = doc.getString("sourceUrl") ?: ""
+                        val sourceUrl = com.lofiq.core.security.AuthWebViewPolicy.sanitizeRemoteSourceUrl(doc.getString("sourceUrl"))
                         val addedAt = (doc.get("addedAt") as? Number)?.toLong()
                             ?: (doc.get("timestamp") as? Number)?.toLong()
                             ?: System.currentTimeMillis()
@@ -247,17 +259,10 @@ class FirestoreSyncRepository @Inject constructor(
             if (songsToInsert.isNotEmpty()) {
                 val distinctSongs = songsToInsert.distinctBy { it.id }
                 val distinctFavs = favEntities.distinctBy { it.songId }
-                val currentDownloads = songDao.observeDownloads().firstOrNull()?.associateBy { it.id } ?: emptyMap()
-                val entitiesToInsert = distinctSongs.map { song ->
-                    val dl = currentDownloads[song.id]
-                    if (dl != null) {
-                        song.toEntity().copy(providerId = "local_download", sourceUrl = dl.sourceUrl)
-                    } else {
-                        song.toEntity()
-                    }
+                transactionRunner.runInTransaction {
+                    songDao.insertOrUpdateAll(distinctSongs.map { it.toEntity() })
+                    favoriteDao.addFavorites(distinctFavs)
                 }
-                songDao.insertOrUpdateAll(entitiesToInsert)
-                favoriteDao.addFavorites(distinctFavs)
                 LofiQLogger.i(LofiQLogger.Category.DATABASE, "Synced ${distinctSongs.size} in-app liked songs from Firestore")
             }
 
@@ -286,43 +291,45 @@ class FirestoreSyncRepository @Inject constructor(
                                 isSystem = false,
                                 createdAt = createdAt
                             )
-                            playlistDao.insertPlaylist(playlistEntity)
-
                             val songsList = doc.get("songs") as? List<Map<String, Any>>
-                            if (!songsList.isNullOrEmpty()) {
-                                for ((index, songMap) in songsList.withIndex()) {
-                                    val sid = songMap["songId"] as? String ?: songMap["id"] as? String ?: continue
-                                    val stitle = songMap["title"] as? String ?: "Unknown"
-                                    val sartist = songMap["artist"] as? String ?: "Unknown"
-                                    val salbum = songMap["album"] as? String ?: ""
-                                    val sartwork = songMap["artworkUrl"] as? String ?: ""
-                                    val sduration = (songMap["durationSeconds"] as? Number)?.toLong() ?: 0L
-                                    val sprovider = songMap["providerId"] as? String ?: "youtube"
+                            transactionRunner.runInTransaction {
+                                playlistDao.insertPlaylist(playlistEntity)
+                                if (!songsList.isNullOrEmpty()) {
+                                    val cloudSongs = mutableListOf<com.lofiq.core.database.entities.SongEntity>()
+                                    val crossRefs = mutableListOf<PlaylistSongCrossRef>()
+                                    val nowMs = System.currentTimeMillis()
+                                    for ((index, songMap) in songsList.withIndex()) {
+                                        val sid = songMap["songId"] as? String ?: songMap["id"] as? String ?: continue
+                                        val stitle = songMap["title"] as? String ?: "Unknown"
+                                        val sartist = songMap["artist"] as? String ?: "Unknown"
+                                        val salbum = songMap["album"] as? String ?: ""
+                                        val sartwork = songMap["artworkUrl"] as? String ?: ""
+                                        val sduration = (songMap["durationSeconds"] as? Number)?.toLong() ?: 0L
+                                        val sprovider = songMap["providerId"] as? String ?: "youtube"
 
-                                    val song = Song(
-                                        id = sid,
-                                        title = stitle,
-                                        artist = sartist,
-                                        album = salbum,
-                                        durationSeconds = sduration,
-                                        artworkUrl = sartwork,
-                                        providerId = sprovider
-                                    )
-                                    val existing = songDao.getById(sid)
-                                    val entityToSave = if (existing?.providerId == "local_download") {
-                                        song.toEntity().copy(providerId = "local_download", sourceUrl = existing.sourceUrl)
-                                    } else {
-                                        song.toEntity()
-                                    }
-                                    songDao.insertOrUpdate(entityToSave)
-                                    playlistDao.addSongToPlaylist(
-                                        PlaylistSongCrossRef(
-                                            playlistId = plId,
-                                            songId = sid,
-                                            position = index,
-                                            addedAt = System.currentTimeMillis()
+                                        val song = Song(
+                                            id = sid,
+                                            title = stitle,
+                                            artist = sartist,
+                                            album = salbum,
+                                            durationSeconds = sduration,
+                                            artworkUrl = sartwork,
+                                            providerId = sprovider
                                         )
-                                    )
+                                        cloudSongs.add(song.toEntity())
+                                        crossRefs.add(
+                                            PlaylistSongCrossRef(
+                                                playlistId = plId,
+                                                songId = sid,
+                                                position = index,
+                                                addedAt = nowMs
+                                            )
+                                        )
+                                    }
+                                    if (cloudSongs.isNotEmpty()) {
+                                        songDao.insertOrUpdateAll(cloudSongs)
+                                        playlistDao.addSongsToPlaylist(crossRefs)
+                                    }
                                 }
                             }
                         }

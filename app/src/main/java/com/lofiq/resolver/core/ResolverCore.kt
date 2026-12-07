@@ -52,7 +52,8 @@ data class ResolveRequest(
     val providerHint: String? = null,
     val allowFallback: Boolean = true,
     val timeoutMs: Long = 15_000L,
-    val requestId: String? = null
+    val requestId: String? = null,
+    val language: String = ""
 )
 
 @Serializable
@@ -70,10 +71,25 @@ data class ResolutionResult(
     val expiryEpochMs: Long = 0L, // 0 = permanent / not expired
     val headers: Map<String, String> = emptyMap(),
     val isCacheable: Boolean = true,
-    val requestId: String = ""
+    val requestId: String = "",
+    val resolvedTitle: String = "",
+    val resolvedArtist: String = "",
+    val cachePolicyVersion: Int = CURRENT_POLICY_VERSION
 ) {
+    companion object {
+        const val CURRENT_POLICY_VERSION: Int = 6
+        private val STREAM_EXPIRE_PARAM_REGEX = Regex("""(?:^|[?&])expire=(\d{9,12})(?:&|$)""")
+    }
+
     val isExpired: Boolean
-        get() = expiryEpochMs in 1..System.currentTimeMillis()
+        get() {
+            val nowMs = System.currentTimeMillis()
+            if (expiryEpochMs in 1..nowMs) return true
+            val match = STREAM_EXPIRE_PARAM_REGEX.find(streamUrl)
+            val urlExpireSec = match?.groupValues?.getOrNull(1)?.toLongOrNull()
+            if (urlExpireSec != null && urlExpireSec * 1000L <= nowMs) return true
+            return false
+        }
 }
 
 /**

@@ -1,35 +1,36 @@
 {
-  "versionCode": 74,
-  "versionName": "1.2.1",
+  "versionCode": 75,
+  "versionName": "2.0.0",
   "minSupportedVersion": 1,
-  "releaseDate": "2026-11-28",
+  "releaseDate": "2026-12-07",
   "apkUrl": "/downloads/LofiQ.apk",
-  "apkSize": "22.1 MB",
-  "checksum": "f02f535752baf8dac928f3db6a33dcfb8d485d657e24a7783b2b5fe5a2f5ef03",
+  "apkSize": "8.6 MB",
+  "checksum": "0dee1caf592abcdd07ac74deec8e4363d1dc3fb1fdde54061b445ae77a906654",
   "releaseNotes": [
-    "🚀 Official Production Release (V1.2.1 - Build 74)",
-    "⚡ Native 120Hz/144Hz Fluidity: Comprehensive rendering optimization eliminating frame drops and UI thread stalls across the entire application.",
-    "🛡️ MediaSession Safeguard & Lifecycle Hardening: Permanent resolution of the recursive notification service loop with monotonic rate limiting.",
-    "🎵 Seamless Playback Stability: 96%+ reduction in frame jank during active playback with 0 missed vsyncs and flawless 50+ track transitions.",
-    "🔒 Screen-Off Background Continuity: Guaranteed background audio continuity, bounded WakeLocks, and zero battery drain.",
-    "✨ Intelligent Adaptive Startup: Ultra-responsive home shelf loading with local cache priority and debounced recommendation jobs."
+    "🚀 Official Production Release (V2.0.0 - Build 75)",
+    "🎵 Intelligent Adaptive Rhythm Pulse & Smooth Animated Blur: Centered Liquid Glass buffering experience with immediate scroll-driven dismissal and 2s inactivity restoration.",
+    "🎞️ Material 3 Variable-Width Recently Played Carousel: Fluid keyline-driven horizontal artwork carousel tuned for 120Hz responsiveness.",
+    "🔒 Strict Song Identity & Language-Locked Autoplay: Provider-verified stream resolution, vocal-music classification, and strict session language protection.",
+    "⚡ Comprehensive 120Hz Rendering & Cold-Start Polish: Reduced frame jank across Home shelves, MiniPlayer, and bottom Liquid Glass navigation (FIX 01–30 & F30-01–33).",
+    "🛡️ Authentic Production Signing (V1/V2/V3) & Verified Dual-CDN OTA Synchronization."
   ],
   "android": {
-    "versionCode": 74,
-    "versionName": "1.2.1",
+    "versionCode": 75,
+    "versionName": "2.0.0",
     "minSupportedVersion": 1,
-    "releaseDate": "2026-11-28",
+    "releaseDate": "2026-12-07",
     "apkUrl": "/downloads/LofiQ.apk",
-    "apkSize": "22.1 MB",
-    "checksum": "f02f535752baf8dac928f3db6a33dcfb8d485d657e24a7783b2b5fe5a2f5ef03",
+    "apkSize": "8.6 MB",
+    "checksum": "0dee1caf592abcdd07ac74deec8e4363d1dc3fb1fdde54061b445ae77a906654",
     "releaseNotes": [
-      "🚀 Official Production Release (V1.2.1 - Build 74)",
-      "⚡ Native 120Hz/144Hz Fluidity: Comprehensive rendering optimization eliminating frame drops and UI thread stalls across the entire application.",
-      "🛡️ MediaSession Safeguard & Lifecycle Hardening: Permanent resolution of the recursive notification service loop with monotonic rate limiting.",
-      "🎵 Seamless Playback Stability: 96%+ reduction in frame jank during active playback with 0 missed vsyncs and flawless 50+ track transitions.",
-      "🔒 Screen-Off Background Continuity: Guaranteed background audio continuity, bounded WakeLocks, and zero battery drain.",
-      "✨ Intelligent Adaptive Startup: Ultra-responsive home shelf loading with local cache priority and debounced recommendation jobs."
-    ]
+      "🚀 Official Production Release (V2.0.0 - Build 75)",
+      "🎵 Intelligent Adaptive Rhythm Pulse & Smooth Animated Blur: Centered Liquid Glass buffering experience with immediate scroll-driven dismissal and 2s inactivity restoration.",
+      "🎞️ Material 3 Variable-Width Recently Played Carousel: Fluid keyline-driven horizontal artwork carousel tuned for 120Hz responsiveness.",
+      "🔒 Strict Song Identity & Language-Locked Autoplay: Provider-verified stream resolution, vocal-music classification, and strict session language protection.",
+      "⚡ Comprehensive 120Hz Rendering & Cold-Start Polish: Reduced frame jank across Home shelves, MiniPlayer, and bottom Liquid Glass navigation (FIX 01–30 & F30-01–33).",
+      "🛡️ Authentic Production Signing (V1/V2/V3) & Verified Dual-CDN OTA Synchronization."
+    ],
+    "apkSizeBytes": 9012675
   },
   "windows": {
     "versionName": "1.0.5",
@@ -63,5 +64,6 @@
       "🎛️ 10-Band Graphic Equalizer, Bass Boost & Spatial Virtualizer synchronized across both slots",
       "⌨️ Windows System Media Transport Controls (SMTC), Hardware Media Keys & LRCLIB Lyrics"
     ]
-  }
+  },
+  "apkSizeBytes": 9012675
 }

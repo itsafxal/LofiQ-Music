@@ -12,6 +12,26 @@ object TrackIdentityMatcher {
         NONE
     }
 
+    private val YOUTUBE_VIDEO_ID_REGEX = Regex("^[A-Za-z0-9_-]{11}$")
+
+    /**
+     * Extracts a canonical 11-character YouTube video ID from raw or `yt_`-prefixed song IDs.
+     */
+    fun extractYouTubeVideoId(rawId: String): String? {
+        val trimmed = rawId.trim()
+        if (trimmed.isBlank() || trimmed.contains(" ")) return null
+        if (trimmed.startsWith("yt_")) {
+            val stripped = trimmed.removePrefix("yt_")
+            return stripped.takeIf { YOUTUBE_VIDEO_ID_REGEX.matches(it) }
+        }
+        return trimmed.takeIf { YOUTUBE_VIDEO_ID_REGEX.matches(it) && !it.all { ch -> ch.isDigit() } }
+    }
+
+    fun isExplicitYouTubeId(rawId: String): Boolean {
+        val trimmed = rawId.trim()
+        return trimmed.startsWith("yt_") && extractYouTubeVideoId(trimmed) != null
+    }
+
     data class CandidateTrack(
         val providerId: String,
         val providerTrackId: String,
@@ -145,8 +165,39 @@ object TrackIdentityMatcher {
     val INCOMPATIBLE_VERSION_KEYWORDS = listOf(
         "karaoke",
         "karaoke version",
+        "karaoke track",
         "karaoke with lyrics",
         "instrumental",
+        "instrumental version",
+        "bgm",
+        "b.g.m",
+        "background music",
+        "background score",
+        "original score",
+        "original background score",
+        "theme music",
+        "theme track",
+        "title theme",
+        "announcement theme",
+        "official announcement",
+        "teaser theme",
+        "trailer theme",
+        "trailer score",
+        "promo theme",
+        "first look theme",
+        "glimpse theme",
+        "motion poster",
+        "hero theme",
+        "villain theme",
+        "character theme",
+        "bgm theme",
+        "instrumental theme",
+        "score theme",
+        "opening theme",
+        "ending theme",
+        "ost score",
+        "film score",
+        "movie score",
         "backing track",
         "minus one",
         "minus 1",
@@ -162,9 +213,28 @@ object TrackIdentityMatcher {
         "piano cover",
         "flute cover",
         "violin cover",
+        "tune only",
+        "only tune",
+        "flute tune",
+        "piano tune",
+        "violin tune",
+        "guitar tune",
+        "flute version",
+        "piano version",
+        "violin version",
+        "guitar version",
+        "whistle theme",
+        "whistle version",
+        "music only",
+        "only music",
+        "caller tune",
+        "hello tune",
         "slowed",
         "reverb",
         "slowed+reverb",
+        "sped up",
+        "speed up",
+        "nightcore",
         "8d audio",
         "8d",
         "ringtone",
@@ -174,15 +244,67 @@ object TrackIdentityMatcher {
         "review"
     )
 
-    fun isKaraokeOrIncompatibleTrack(title: String, artist: String = "", channel: String = ""): Boolean {
-        val combined = "$title $artist $channel".lowercase(Locale.ROOT)
-        return INCOMPATIBLE_VERSION_KEYWORDS.any { kw ->
-            if (kw.contains(" ") || kw.contains("+") || kw.contains("-")) {
-                combined.contains(kw)
-            } else {
-                Regex("\\b${Regex.escape(kw)}\\b", RegexOption.IGNORE_CASE).containsMatchIn(combined)
+    private val VERSION_MODIFIER_GROUPS: Map<String, List<String>> = mapOf(
+        "bgm_instrumental" to listOf(
+            "bgm", "b.g.m", "background music", "background score", "original score",
+            "original background score", "theme music", "theme track", "title theme",
+            "announcement theme", "official announcement", "teaser theme", "trailer theme",
+            "trailer score", "promo theme", "first look theme", "glimpse theme",
+            "motion poster", "hero theme", "villain theme", "character theme",
+            "bgm theme", "instrumental theme", "score theme", "opening theme", "ending theme",
+            "ost score", "film score", "movie score", "instrumental", "instrumental version",
+            "tune only", "only tune", "flute tune", "piano tune", "violin tune", "guitar tune",
+            "flute version", "piano version", "violin version", "guitar version",
+            "whistle theme", "whistle version", "music only", "only music",
+            "ringtone", "caller tune", "hello tune"
+        ),
+        "karaoke" to listOf(
+            "karaoke", "karaoke version", "karaoke track", "karaoke with lyrics",
+            "backing track", "minus one", "minus 1", "female key", "male key"
+        ),
+        "slowed_reverb" to listOf("slowed", "reverb", "slowed+reverb", "sped up", "speed up", "nightcore", "8d audio", "8d"),
+        "remix_mashup" to listOf("remix", "mashup", "dj mix"),
+        "lofi" to listOf("lofi", "lo-fi"),
+        "unplugged_reprise" to listOf("unplugged", "reprise", "acoustic version")
+    )
+
+    private val LIVE_VERSION_REGEX = Regex(
+        """(?:\(|\[|-\s*)live\b|\blive\s+(?:version|performance|concert|session|unplugged|at\b)""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private fun containsKeywordPhrase(text: String, keyword: String): Boolean {
+        return if (keyword.contains(" ") || keyword.contains("+") || keyword.contains("-") || keyword.contains(".")) {
+            text.contains(keyword)
+        } else {
+            Regex("\\b${Regex.escape(keyword)}\\b", RegexOption.IGNORE_CASE).containsMatchIn(text)
+        }
+    }
+
+    private fun detectVersionGroups(text: String): Set<String> {
+        val lower = text.lowercase(Locale.ROOT)
+        val matched = mutableSetOf<String>()
+        VERSION_MODIFIER_GROUPS.forEach { (group, keywords) ->
+            if (keywords.any { kw -> containsKeywordPhrase(lower, kw) }) {
+                matched.add(group)
             }
         }
+        if (LIVE_VERSION_REGEX.containsMatchIn(lower)) {
+            matched.add("live")
+        }
+        return matched
+    }
+
+    fun userRequestsSpecialVersion(requestedTitle: String): Boolean {
+        if (requestedTitle.isBlank()) return false
+        val lower = requestedTitle.lowercase(Locale.ROOT)
+        if (detectVersionGroups(lower).isNotEmpty()) return true
+        return INCOMPATIBLE_VERSION_KEYWORDS.any { kw -> containsKeywordPhrase(lower, kw) }
+    }
+
+    fun isKaraokeOrIncompatibleTrack(title: String, artist: String = "", channel: String = ""): Boolean {
+        val combined = "$title $artist $channel".lowercase(Locale.ROOT)
+        return INCOMPATIBLE_VERSION_KEYWORDS.any { kw -> containsKeywordPhrase(combined, kw) }
     }
 
     private val LANGUAGE_KEYWORDS = mapOf(
@@ -212,6 +334,7 @@ object TrackIdentityMatcher {
             text = text.replace(entity, replacement)
         }
         text = text.replace(NOISE_SUFFIX_REGEX, "")
+            .replace(Regex("(?i)\\s*[-–—|]\\s*from\\s+[\"'].*?[\"']\\s*$"), "")
             .replace(FEAT_SUFFIX_REGEX, "")
             .replace(UNBRACKETED_NOISE_REGEX, "")
             .trim()
@@ -365,7 +488,7 @@ object TrackIdentityMatcher {
         val candidateChannel = candidate.channelName.ifBlank {
             if (TrustedMusicChannels.isTrustedChannel(candidate.artist)) candidate.artist else ""
         }
-        val isTrustedChannelMatch = TrustedMusicChannels.isTrustedChannel(candidateChannel) ||
+        val isTrustedChannelSource = TrustedMusicChannels.isTrustedChannel(candidateChannel) ||
                 TrustedMusicChannels.isTrustedChannel(candidate.artist) ||
                 (candidate.providerId.equals("jiosaavn", ignoreCase = true)) ||
                 segments.any { TrustedMusicChannels.isTrustedChannel(it) }
@@ -390,6 +513,12 @@ object TrackIdentityMatcher {
             else -> 0.35
         }
 
+        val isReqArtistSpecified = normReqArtist.isNotBlank() &&
+                !isGenericArtist(normReqArtist) &&
+                !TrustedMusicChannels.isTrustedChannel(requestedArtist)
+
+        val isTrustedChannelMatch = isTrustedChannelSource && (!isReqArtistSpecified || isArtistMatch || titleScore >= 0.85)
+
         // 6. Contradictory Evidence Detection
         val (isContradictory, contradictoryReason) = checkContradictoryEvidence(
             requestedTitle = requestedTitle,
@@ -399,8 +528,9 @@ object TrackIdentityMatcher {
             candidateLang = candLang
         )
 
-        val isTitleAccepted = titleScore >= 0.55
-        val isDurationAccepted = requestedDurationSec <= 0 || candidate.durationSeconds <= 0 || durationDiff <= 45
+        val isTitleAccepted = titleScore >= 0.62
+        val isDurationAccepted = requestedDurationSec <= 0 || candidate.durationSeconds <= 0 ||
+                (durationDiff <= 45 && (durationDiff <= 25 || titleScore >= 0.85))
 
         if (isContradictory) {
             return MatchEvaluation(
@@ -420,10 +550,6 @@ object TrackIdentityMatcher {
 
         // Strict Artist Check: If requested artist is known and candidate artist is known but distinct (conflicting),
         // reject candidate immediately rather than falling back to trusted channel or language
-        val isReqArtistSpecified = normReqArtist.isNotBlank() &&
-                !isGenericArtist(normReqArtist) &&
-                !TrustedMusicChannels.isTrustedChannel(requestedArtist)
-
         val isCandArtistSpecified = normCandArtist.isNotBlank() &&
                 !isGenericArtist(normCandArtist) &&
                 !TrustedMusicChannels.isTrustedChannel(candidate.artist)
@@ -541,23 +667,25 @@ object TrackIdentityMatcher {
         val candText = "${candidate.title} ${candidate.artist} ${candidate.channelName}".lowercase(Locale.ROOT)
         val reqText = "$requestedTitle $requestedArtist".lowercase(Locale.ROOT)
 
-        // 1. Incompatible version check (karaoke, instrumental, tribute, cover, slowed, reverb, etc.)
+        // 1. Incompatible / derivative version check (BGM, instrumental, karaoke, tribute, cover, slowed, reverb, live, remix, lofi)
         for (kw in INCOMPATIBLE_VERSION_KEYWORDS) {
-            val candHasKw = if (kw.contains(" ") || kw.contains("+") || kw.contains("-")) {
-                candText.contains(kw)
-            } else {
-                Regex("\\b${Regex.escape(kw)}\\b", RegexOption.IGNORE_CASE).containsMatchIn(candText)
-            }
-
-            val reqHasKw = if (kw.contains(" ") || kw.contains("+") || kw.contains("-")) {
-                reqText.contains(kw)
-            } else {
-                Regex("\\b${Regex.escape(kw)}\\b", RegexOption.IGNORE_CASE).containsMatchIn(reqText)
-            }
-
+            val candHasKw = containsKeywordPhrase(candText, kw)
+            val reqHasKw = containsKeywordPhrase(reqText, kw)
             if (candHasKw && !reqHasKw) {
                 return true to "Incompatible track version ($kw) when original track requested"
             }
+        }
+
+        val reqGroups = detectVersionGroups(reqText)
+        val candGroups = detectVersionGroups(candText)
+        val unexpectedCandGroup = candGroups.firstOrNull { it !in reqGroups }
+        if (unexpectedCandGroup != null) {
+            return true to "Version mismatch ($unexpectedCandGroup) not requested by user"
+        }
+        val requiredSpecialGroups = setOf("bgm_instrumental", "karaoke", "slowed_reverb", "lofi", "remix_mashup")
+        val missingRequiredGroup = reqGroups.firstOrNull { it in requiredSpecialGroups && it !in candGroups }
+        if (missingRequiredGroup != null) {
+            return true to "Requested special version ($missingRequiredGroup) missing from candidate"
         }
 
         // 2. Conflicting language check (when both requested and candidate languages are known and distinct)
@@ -629,8 +757,9 @@ object TrackIdentityMatcher {
         if (reqTokens.containsAll(candTokens)) {
             val extraTokens = reqTokens - candTokens
             val ratio = candTokens.size.toDouble() / reqTokens.size.toDouble()
+            // Symmetrically reject single-word candidate matching only 1 token of a multi-word title (e.g., "Tere" vs "Tere Bina")
             if (candTokens.size == 1 && extraTokens.isNotEmpty() && !extraTokens.any { it in titleNoise }) {
-                return (0.75 + (0.25 * ratio)).coerceIn(0.65, 0.95)
+                return (0.40 * ratio)
             }
             return (0.80 + (0.20 * ratio)).coerceIn(0.70, 1.0)
         }
@@ -639,7 +768,7 @@ object TrackIdentityMatcher {
             val extraTokens = transReqTokens - transCandTokens
             val ratio = transCandTokens.size.toDouble() / transReqTokens.size.toDouble()
             if (transCandTokens.size == 1 && extraTokens.isNotEmpty() && !extraTokens.any { it in titleNoise }) {
-                return (0.75 + (0.25 * ratio)).coerceIn(0.65, 0.95)
+                return (0.40 * ratio)
             }
             return (0.80 + (0.20 * ratio)).coerceIn(0.70, 1.0)
         }
@@ -656,7 +785,8 @@ object TrackIdentityMatcher {
     }
 
     private fun calculateArtistScore(req: String, cand: String): Double {
-        if (req.isBlank() || cand.isBlank() || isGenericArtist(req)) return 0.75
+        if (req.isBlank() || cand.isBlank()) return 0.0
+        if (isGenericArtist(req)) return 0.0
         val normReq = normalize(req)
         val normCand = normalize(cand)
         if (normReq == normCand) return 1.0
@@ -687,7 +817,7 @@ object TrackIdentityMatcher {
 
         val reqTokens = extractArtistTokens(req)
         val candTokens = extractArtistTokens(cand)
-        if (reqTokens.isEmpty() || candTokens.isEmpty()) return 0.60
+        if (reqTokens.isEmpty() || candTokens.isEmpty()) return 0.0
 
         // Substring / key name matching (e.g. Yesudas, Chithra, Harisankar, Sushin, Anirudh)
         val reqTokens3 = reqTokens.filter { it.length >= 3 }

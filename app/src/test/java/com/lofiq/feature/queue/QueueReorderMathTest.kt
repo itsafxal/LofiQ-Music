@@ -93,4 +93,44 @@ class QueueReorderMathTest {
 
         assertEquals(listOf("Song B", "Song A", "Song C", "Song D"), mutable)
     }
+
+    @Test
+    fun testComputeQueueDragOffsetYDrawPhaseHelper() {
+        assertEquals(
+            0f,
+            computeQueueDragOffsetY(
+                isDragging = false,
+                dragStartRelIndex = 1,
+                draggedCurrentIndex = 2,
+                measuredRowHeightPx = 180f,
+                defaultRowHeightPx = 180f,
+                accumulatedDragY = 95f
+            ),
+            0.001f
+        )
+        assertEquals(
+            -85f,
+            computeQueueDragOffsetY(
+                isDragging = true,
+                dragStartRelIndex = 1,
+                draggedCurrentIndex = 2,
+                measuredRowHeightPx = 180f,
+                defaultRowHeightPx = 180f,
+                accumulatedDragY = 95f
+            ),
+            0.001f
+        )
+        assertEquals(
+            -80f,
+            computeQueueDragOffsetY(
+                isDragging = true,
+                dragStartRelIndex = 0,
+                draggedCurrentIndex = 1,
+                measuredRowHeightPx = 0f,
+                defaultRowHeightPx = 180f,
+                accumulatedDragY = 100f
+            ),
+            0.001f
+        )
+    }
 }

@@ -33,6 +33,8 @@ import com.lofiq.ui.haptics.rememberHaptics
 import com.lofiq.ui.theme.AccentWhite
 import com.lofiq.ui.theme.BrandTeal
 import com.lofiq.ui.theme.TextPrimary
+import com.lofiq.ui.theme.lightweightLiquidGlass
+import com.lofiq.ui.theme.liquidGlassRim
 import com.lofiq.ui.theme.TextSecondary
 
 data class AudioOutputManager(
@@ -44,7 +46,9 @@ data class AudioOutputManager(
 
 @Composable
 fun rememberCurrentAudioDevice(
-    routingManager: AudioRoutingManager? = null
+    routingManager: AudioRoutingManager? = null,
+    pipelineSummary: String? = null,
+    onOpenAudioPipeline: (() -> Unit)? = null
 ): Pair<AudioOutputDevice, () -> Unit> {
     val context = LocalContext.current
     var showSwitcherSheet by remember { mutableStateOf(false) }
@@ -63,6 +67,8 @@ fun rememberCurrentAudioDevice(
                 onOpenSystemSwitcher = {
                     routingManager.launchSystemOutputSwitcher(context)
                 },
+                pipelineSummary = pipelineSummary,
+                onOpenAudioPipeline = onOpenAudioPipeline,
                 onDismiss = { showSwitcherSheet = false }
             )
         }
@@ -75,6 +81,8 @@ fun rememberCurrentAudioDevice(
         if (showSwitcherSheet) {
             AudioOutputSwitcherSheet(
                 manager = audioOutputManager,
+                pipelineSummary = pipelineSummary,
+                onOpenAudioPipeline = onOpenAudioPipeline,
                 onDismiss = { showSwitcherSheet = false }
             )
         }
@@ -273,6 +281,8 @@ private fun getFallbackAudioOutputDevices(
 @Composable
 fun AudioOutputSwitcherSheet(
     manager: AudioOutputManager,
+    pipelineSummary: String? = null,
+    onOpenAudioPipeline: (() -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
     AudioOutputSwitcherSheet(
@@ -280,6 +290,8 @@ fun AudioOutputSwitcherSheet(
         availableDevices = manager.availableDevices,
         onSelectDevice = manager.switchToDevice,
         onOpenSystemSwitcher = manager.openSystemSwitcher,
+        pipelineSummary = pipelineSummary,
+        onOpenAudioPipeline = onOpenAudioPipeline,
         onDismiss = onDismiss
     )
 }
@@ -291,6 +303,8 @@ fun AudioOutputSwitcherSheet(
     availableDevices: List<AudioOutputDevice>,
     onSelectDevice: (AudioOutputDevice) -> Unit,
     onOpenSystemSwitcher: (() -> Unit)? = null,
+    pipelineSummary: String? = null,
+    onOpenAudioPipeline: (() -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
     val haptics = rememberHaptics()
@@ -343,8 +357,14 @@ fun AudioOutputSwitcherSheet(
                 Box(
                     modifier = Modifier
                         .size(36.dp)
-                        .clip(CircleShape)
-                        .background(Color.White.copy(alpha = 0.08f))
+                        .lightweightLiquidGlass(
+                            shape = CircleShape,
+                            surfaceTint = Color.White.copy(alpha = 0.08f),
+                            tintAlpha = 0.36f,
+                            rimAlpha = 0.24f,
+                            classicSurfaceColor = Color.White.copy(alpha = 0.08f),
+                            classicBorderColor = Color.Transparent
+                        )
                         .clickable(onClick = onDismiss),
                     contentAlignment = Alignment.Center
                 ) {
@@ -364,6 +384,11 @@ fun AudioOutputSwitcherSheet(
                     .clip(RoundedCornerShape(16.dp))
                     .background(Color(0xFF16161D))
                     .border(1.dp, Color(0xFF262633), RoundedCornerShape(16.dp))
+                    .liquidGlassRim(
+                        shape = RoundedCornerShape(16.dp),
+                        highlightAlpha = 0.48f,
+                        rimColor = Color.White.copy(alpha = 0.14f)
+                    )
             ) {
                 availableDevices.forEachIndexed { index, device ->
                     val isSelected = device.id == currentDevice.id || device.isCurrent
@@ -452,6 +477,69 @@ fun AudioOutputSwitcherSheet(
                             modifier = Modifier.padding(horizontal = 16.dp)
                         )
                     }
+                }
+            }
+
+            if (onOpenAudioPipeline != null) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(Color(0xFF16161D))
+                        .border(1.dp, Color(0xFF262633), RoundedCornerShape(16.dp))
+                        .clickable {
+                            haptics.play(Haptic.Tap)
+                            onDismiss()
+                            onOpenAudioPipeline()
+                        }
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(CircleShape)
+                            .background(Color.White.copy(alpha = 0.08f)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.GraphicEq,
+                            contentDescription = "Audio Pipeline",
+                            tint = AccentWhite.copy(alpha = 0.9f),
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Audio Pipeline",
+                            style = MaterialTheme.typography.bodyLarge.copy(
+                                color = AccentWhite,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 15.sp
+                            ),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = pipelineSummary?.takeIf { it.isNotBlank() } ?: "Live signal path",
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                color = TextSecondary,
+                                fontSize = 12.sp
+                            ),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    Icon(
+                        imageVector = Icons.Rounded.ChevronRight,
+                        contentDescription = null,
+                        tint = TextSecondary,
+                        modifier = Modifier.size(18.dp)
+                    )
                 }
             }
 

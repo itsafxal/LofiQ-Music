@@ -11,6 +11,7 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -21,9 +22,11 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -34,6 +37,9 @@ import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.lofiq.core.common.TimeFormatUtils
 import com.lofiq.core.model.Song
+import com.lofiq.ui.backdrop.backdrops.emptyBackdrop
+import com.lofiq.ui.backdrop.backdrops.layerBackdrop
+import com.lofiq.ui.backdrop.backdrops.rememberLayerBackdrop
 import com.lofiq.ui.haptics.Haptic
 import com.lofiq.ui.haptics.rememberHaptics
 import com.lofiq.ui.theme.*
@@ -58,7 +64,17 @@ fun CollectionDetailScreen(
     onSongMoreClick: ((Song) -> Unit)? = null,
     onCollectionMoreClick: (() -> Unit)? = null,
     onSyncClick: (() -> Unit)? = null,
+    heroPlaceholderIcon: ImageVector = Icons.AutoMirrored.Rounded.QueueMusic,
+    emptyStateMessage: String = "No songs in this collection.",
+    isLoading: Boolean = false,
+    errorMessage: String? = null,
+    onRetry: (() -> Unit)? = null,
+    topBarExtraAction: (@Composable () -> Unit)? = null,
     headerBottomContent: (@Composable () -> Unit)? = null,
+    isLoadingMoreTracks: Boolean = false,
+    hasMoreTracks: Boolean = false,
+    loadMoreTracksError: String? = null,
+    onLoadMoreTracks: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val brandColor = LocalBrandColor.current
@@ -98,25 +114,58 @@ fun CollectionDetailScreen(
         }
     }
 
+    val detailBgBackdropDraw: androidx.compose.ui.graphics.drawscope.ContentDrawScope.() -> Unit = remember {
+        {
+            drawRect(BackgroundBlack)
+            drawContent()
+        }
+    }
+    val detailBgBackdrop = rememberLayerBackdrop(onDraw = detailBgBackdropDraw)
+    val useDetailBgBackdrop = isLiquidGlass && backdropUrl.isNotBlank() && isGlassRenderEffectSupported()
+
     Box(
         modifier = modifier.fillMaxSize().background(BackgroundBlack)
     ) {
         // Dynamic Ambient Blurred Backdrop with Enhanced Dark Scrim for High Legibility
         if (backdropUrl.isNotBlank()) {
-            DynamicArtworkBackground(
-                artworkUrl = backdropUrl,
-                scrimBrush = Brush.verticalGradient(
-                    0.00f to Color.Black.copy(alpha = 0.50f),
-                    0.25f to Color.Black.copy(alpha = 0.60f),
-                    0.55f to Color.Black.copy(alpha = 0.76f),
-                    1.00f to Color.Black.copy(alpha = 0.92f)
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .then(if (useDetailBgBackdrop) Modifier.layerBackdrop(detailBgBackdrop) else Modifier)
+            ) {
+                DynamicArtworkBackground(
+                    artworkUrl = backdropUrl,
+                    scrimBrush = Brush.verticalGradient(
+                        0.00f to Color.Black.copy(alpha = 0.50f),
+                        0.25f to Color.Black.copy(alpha = 0.60f),
+                        0.55f to Color.Black.copy(alpha = 0.76f),
+                        1.00f to Color.Black.copy(alpha = 0.92f)
+                    )
                 )
-            )
+            }
         }
 
         val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+        val safeTopInsets = WindowInsets.statusBars.union(WindowInsets.displayCutout)
+            .only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)
+
+        val detailListState = rememberLazyListState()
+        LaunchedEffect(detailListState, filteredTracks.size, hasMoreTracks, isLoadingMoreTracks, searchQuery) {
+            if (onLoadMoreTracks == null || !hasMoreTracks || searchQuery.isNotBlank()) return@LaunchedEffect
+            snapshotFlow {
+                val info = detailListState.layoutInfo
+                val lastVisible = info.visibleItemsInfo.lastOrNull()?.index ?: 0
+                val total = info.totalItemsCount
+                total > 0 && lastVisible >= (total - 4)
+            }.collect { nearEnd ->
+                if (nearEnd && hasMoreTracks && !isLoadingMoreTracks && loadMoreTracksError == null) {
+                    onLoadMoreTracks()
+                }
+            }
+        }
 
         LazyColumn(
+            state = detailListState,
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(top = 0.dp, bottom = 175.dp + navBarBottom)
         ) {
@@ -125,96 +174,10 @@ fun CollectionDetailScreen(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .statusBarsPadding()
-                        .padding(horizontal = 20.dp, vertical = 8.dp),
+                        .windowInsetsPadding(WindowInsets.statusBars.union(WindowInsets.displayCutout).only(WindowInsetsSides.Top))
+                        .padding(start = 20.dp, end = 20.dp, top = 64.dp, bottom = 8.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    // TOP BAR: Back button on Left, Options/Menu on Right
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 4.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        IconButton(
-                            onClick = onBack,
-                            modifier = Modifier
-                                .size(42.dp)
-                                .clip(CircleShape)
-                                .then(
-                                    if (isLiquidGlass) {
-                                        Modifier
-                                            .background(LiquidGlassTokens.PillGlassFill)
-                                            .border(LiquidGlassTokens.specularBorderStroke(0.35f), CircleShape)
-                                    } else {
-                                        Modifier.background(Color.Black.copy(alpha = 0.40f))
-                                    }
-                                )
-                        ) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                                contentDescription = "Back",
-                                tint = AccentWhite,
-                                modifier = Modifier.size(22.dp)
-                            )
-                        }
-
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            IconButton(
-                                onClick = { isSearchActive = !isSearchActive },
-                                modifier = Modifier
-                                    .size(42.dp)
-                                    .clip(CircleShape)
-                                    .then(
-                                        if (isLiquidGlass) {
-                                            Modifier
-                                                .background(if (isSearchActive) LiquidGlassTokens.GlassPillActive else LiquidGlassTokens.PillGlassFill)
-                                                .border(LiquidGlassTokens.specularBorderStroke(0.35f), CircleShape)
-                                        } else {
-                                            Modifier.background(if (isSearchActive) Color.White.copy(alpha = 0.25f) else Color.Black.copy(alpha = 0.40f))
-                                        }
-                                    )
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Search,
-                                    contentDescription = "Search",
-                                    tint = AccentWhite,
-                                    modifier = Modifier.size(20.dp)
-                                )
-                            }
-
-                            if (onCollectionMoreClick != null) {
-                                IconButton(
-                                    onClick = onCollectionMoreClick,
-                                    modifier = Modifier
-                                        .size(42.dp)
-                                        .clip(CircleShape)
-                                        .then(
-                                            if (isLiquidGlass) {
-                                                Modifier
-                                                    .background(LiquidGlassTokens.PillGlassFill)
-                                                    .border(LiquidGlassTokens.specularBorderStroke(0.35f), CircleShape)
-                                            } else {
-                                                Modifier.background(Color.Black.copy(alpha = 0.40f))
-                                            }
-                                        )
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.MoreHoriz,
-                                        contentDescription = "Options",
-                                        tint = AccentWhite,
-                                        modifier = Modifier.size(22.dp)
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(14.dp))
 
                     // HERO ARTWORK: 2x2 Collage OR Single Square Artwork
                     Box(
@@ -265,7 +228,7 @@ fun CollectionDetailScreen(
                             )
                         } else {
                             Icon(
-                                imageVector = Icons.AutoMirrored.Rounded.QueueMusic,
+                                imageVector = heroPlaceholderIcon,
                                 contentDescription = null,
                                 tint = AccentWhite.copy(alpha = 0.6f),
                                 modifier = Modifier.size(64.dp)
@@ -325,6 +288,7 @@ fun CollectionDetailScreen(
                     Spacer(modifier = Modifier.height(20.dp))
 
                     // ACTION BUTTONS ROW (Shuffle, Big Play, Search, More)
+                    val actionsEnabled = tracks.isNotEmpty() && !isLoading
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.Center,
@@ -333,8 +297,10 @@ fun CollectionDetailScreen(
                         // Shuffle Button
                         IconButton(
                             onClick = onShuffle,
+                            enabled = actionsEnabled,
                             modifier = Modifier
                                 .size(48.dp)
+                                .alpha(if (actionsEnabled) 1f else 0.38f)
                                 .clip(CircleShape)
                                 .then(
                                     if (isLiquidGlass) {
@@ -359,8 +325,10 @@ fun CollectionDetailScreen(
                         // Hero Solid White Play Button
                         IconButton(
                             onClick = onPlayAll,
+                            enabled = actionsEnabled,
                             modifier = Modifier
                                 .size(60.dp)
+                                .alpha(if (actionsEnabled) 1f else 0.42f)
                                 .clip(CircleShape)
                                 .background(AccentWhite)
                         ) {
@@ -489,13 +457,48 @@ fun CollectionDetailScreen(
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.spacedBy(16.dp)
                         ) {
-                            Text(
-                                text = if (searchQuery.isNotBlank()) "No songs match \"$searchQuery\"" else "No songs in this collection.",
-                                color = Color.White.copy(alpha = 0.78f),
-                                fontSize = 14.sp,
-                                textAlign = androidx.compose.ui.text.style.TextAlign.Center
-                            )
-                            if (onSyncClick != null && searchQuery.isBlank()) {
+                            if (isLoading) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(28.dp),
+                                    strokeWidth = 2.5.dp,
+                                    color = AccentWhite
+                                )
+                                Text(
+                                    text = "Loading tracks...",
+                                    color = Color.White.copy(alpha = 0.78f),
+                                    fontSize = 14.sp,
+                                    textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                                )
+                            } else {
+                                Text(
+                                    text = when {
+                                        searchQuery.isNotBlank() -> "No songs match \"$searchQuery\""
+                                        !errorMessage.isNullOrBlank() -> errorMessage
+                                        else -> emptyStateMessage
+                                    },
+                                    color = Color.White.copy(alpha = 0.78f),
+                                    fontSize = 14.sp,
+                                    textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                                )
+                                if (onRetry != null && searchQuery.isBlank()) {
+                                    Button(
+                                        onClick = onRetry,
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = AccentWhite,
+                                            contentColor = BackgroundBlack
+                                        ),
+                                        shape = RoundedCornerShape(20.dp),
+                                        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Refresh,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text("Retry", fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                                    }
+                                } else if (onSyncClick != null && searchQuery.isBlank()) {
                                 Button(
                                     onClick = onSyncClick,
                                     colors = ButtonDefaults.buttonColors(
@@ -512,6 +515,7 @@ fun CollectionDetailScreen(
                                     )
                                     Spacer(modifier = Modifier.width(8.dp))
                                     Text("Sync Now", fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                                }
                                 }
                             }
                         }
@@ -641,6 +645,127 @@ fun CollectionDetailScreen(
                                 modifier = Modifier.size(20.dp)
                             )
                         }
+                    }
+                }
+                if (isLoadingMoreTracks || loadMoreTracksError != null) {
+                    item(key = "collection_pagination_footer") {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 18.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            if (isLoadingMoreTracks) {
+                                CircularProgressIndicator(
+                                    color = AccentWhite.copy(alpha = 0.75f),
+                                    modifier = Modifier.size(22.dp),
+                                    strokeWidth = 2.dp
+                                )
+                            } else if (loadMoreTracksError != null && onLoadMoreTracks != null) {
+                                TextButton(onClick = onLoadMoreTracks) {
+                                    Text(
+                                        text = "$loadMoreTracksError • Retry",
+                                        color = AccentWhite.copy(alpha = 0.85f),
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Pinned top bar safely below Android status bar & display cutout across all scroll positions
+        Row(
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .fillMaxWidth()
+                .background(
+                    Brush.verticalGradient(
+                        0.0f to Color.Black.copy(alpha = 0.78f),
+                        0.68f to Color.Black.copy(alpha = 0.42f),
+                        1.0f to Color.Transparent
+                    )
+                )
+                .windowInsetsPadding(safeTopInsets)
+                .padding(horizontal = 20.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            IconButton(
+                onClick = onBack,
+                modifier = Modifier
+                    .size(42.dp)
+                    .liquidGlass(
+                        shape = CircleShape,
+                        backdrop = if (useDetailBgBackdrop) detailBgBackdrop else emptyBackdrop(),
+                        tintAlpha = 0.34f,
+                        enableShadow = false,
+                        classicSurfaceColor = Color.Black.copy(alpha = 0.40f),
+                        classicBorderColor = Color.Transparent
+                    )
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                    contentDescription = "Back",
+                    tint = AccentWhite,
+                    modifier = Modifier.size(22.dp)
+                )
+            }
+
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                IconButton(
+                    onClick = { isSearchActive = !isSearchActive },
+                    modifier = Modifier
+                        .size(42.dp)
+                        .liquidGlass(
+                            shape = CircleShape,
+                            backdrop = if (useDetailBgBackdrop) detailBgBackdrop else emptyBackdrop(),
+                            tintAlpha = if (isSearchActive) 0.44f else 0.34f,
+                            enableShadow = false,
+                            classicSurfaceColor = if (isSearchActive) Color.White.copy(alpha = 0.25f) else Color.Black.copy(alpha = 0.40f),
+                            classicBorderColor = Color.Transparent
+                        )
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Search,
+                        contentDescription = "Search",
+                        tint = AccentWhite,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+
+                if (topBarExtraAction != null) {
+                    topBarExtraAction()
+                }
+
+                if (onCollectionMoreClick != null) {
+                    IconButton(
+                        onClick = onCollectionMoreClick,
+                        modifier = Modifier
+                            .size(42.dp)
+                            .clip(CircleShape)
+                            .then(
+                                if (isLiquidGlass) {
+                                    Modifier
+                                        .background(LiquidGlassTokens.PillGlassFill)
+                                        .border(LiquidGlassTokens.specularBorderStroke(0.35f), CircleShape)
+                                } else {
+                                    Modifier.background(Color.Black.copy(alpha = 0.40f))
+                                }
+                            )
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.MoreHoriz,
+                            contentDescription = "Options",
+                            tint = AccentWhite,
+                            modifier = Modifier.size(22.dp)
+                        )
                     }
                 }
             }

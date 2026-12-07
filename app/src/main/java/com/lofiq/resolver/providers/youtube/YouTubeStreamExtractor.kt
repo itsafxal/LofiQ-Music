@@ -7,6 +7,9 @@ import com.lofiq.core.model.AudioQuality
 import com.lofiq.resolver.core.ResolveRequest
 import com.lofiq.resolver.core.ResolutionResult
 import com.lofiq.resolver.core.ResolverException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.selects.select
+import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.*
 import okhttp3.MediaType.Companion.toMediaType
@@ -28,36 +31,17 @@ class YouTubeStreamExtractor @Inject constructor(
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
     suspend fun extractAudioStream(request: ResolveRequest): ResolutionResult = withContext(dispatchers.io) {
-        val videoId = request.songId
+        val videoId = com.lofiq.resolver.core.TrackIdentityMatcher.extractYouTubeVideoId(request.songId) ?: request.songId
         var lastStatusReason: String? = null
-        val authHeaders = try {
-            authRepository?.getAuthHeaders() ?: emptyMap()
-        } catch (e: Exception) {
-            emptyMap()
+
+        // 1 & 2. Race highest-success unthrottled InnerTube clients (Android VR + Android) in parallel
+        // so cold-start playback avoids sequential failure RTT when one client throttles/403s.
+        val racedFast = extractFastestInitialClient(videoId, request.preferredQuality)
+        if (racedFast.first != null && isValidResolutionResult(racedFast.first!!)) {
+            return@withContext racedFast.first!!
         }
-
-        val isAuth = authHeaders.isNotEmpty()
-
-        // 1. Try Android Client InnerTube Player API (Direct unthrottled signed audio streams - fastest & most reliable)
-        try {
-            val (androidResult, androidReason) = extractViaInnerTubeAndroid(videoId, request.preferredQuality)
-            if (androidResult != null && isValidResolutionResult(androidResult)) {
-                return@withContext androidResult
-            }
-            if (androidReason != null) lastStatusReason = androidReason
-        } catch (e: Exception) {
-            LofiQLogger.w(LofiQLogger.Category.RESOLVER, "InnerTube Android extraction failed for $videoId: ${e.message}")
-        }
-
-        // 2. Try Android VR Client InnerTube Player API (High resilience unthrottled VR stream)
-        try {
-            val (vrResult, vrReason) = extractViaInnerTubeAndroidVr(videoId, request.preferredQuality)
-            if (vrResult != null && isValidResolutionResult(vrResult)) {
-                return@withContext vrResult
-            }
-            if (vrReason != null) lastStatusReason = vrReason
-        } catch (e: Exception) {
-            LofiQLogger.w(LofiQLogger.Category.RESOLVER, "InnerTube Android VR extraction failed for $videoId: ${e.message}")
+        if (racedFast.second != null) {
+            lastStatusReason = racedFast.second
         }
 
         // 3. Try Android Music Client InnerTube Player API (High resilience unthrottled audio stream)
@@ -115,19 +99,30 @@ class YouTubeStreamExtractor @Inject constructor(
             LofiQLogger.w(LofiQLogger.Category.RESOLVER, "InnerTube TVHTML5 extraction failed for $videoId: ${e.message}")
         }
 
-        // 8. Try Public Piped & Invidious Stream Mirror Fallback
+        // 8. Try Public Piped & Invidious Stream Mirror Fallback (strictly bounded so JioSaavn fallback isn't stalled)
         try {
-            val (pipedResult, pipedReason) = extractViaPipedFallback(videoId, request.preferredQuality)
-            if (pipedResult != null && isValidResolutionResult(pipedResult)) {
-                LofiQLogger.i(LofiQLogger.Category.RESOLVER, "Resolved YouTube audio stream via mirror proxy for $videoId")
-                return@withContext pipedResult
+            val mirrorBudgetMs = if (request.allowFallback) 1_500L else 3_500L
+            val pipedPair = kotlinx.coroutines.withTimeoutOrNull(mirrorBudgetMs) {
+                extractViaPipedFallback(videoId, request.preferredQuality)
             }
-            if (pipedReason != null) lastStatusReason = pipedReason
+            if (pipedPair != null) {
+                val (pipedResult, pipedReason) = pipedPair
+                if (pipedResult != null && isValidResolutionResult(pipedResult)) {
+                    LofiQLogger.i(LofiQLogger.Category.RESOLVER, "Resolved YouTube audio stream via mirror proxy for $videoId")
+                    return@withContext pipedResult
+                }
+                if (pipedReason != null) lastStatusReason = pipedReason
+            }
         } catch (e: Exception) {
             LofiQLogger.w(LofiQLogger.Category.RESOLVER, "Mirror stream fallback failed for $videoId: ${e.message}")
         }
 
-        // 9. Fallback to YouTube Music Web Remix client
+        // 9. Fallback to YouTube Music Web Remix client (load auth headers lazily only if needed)
+        val authHeaders = try {
+            authRepository?.getAuthHeaders() ?: emptyMap()
+        } catch (_: Exception) {
+            emptyMap()
+        }
         try {
             val (webResult, webReason) = extractViaInnerTubeWebRemix(videoId, request.preferredQuality, authHeaders)
             if (webResult != null && isValidResolutionResult(webResult)) {
@@ -163,6 +158,42 @@ class YouTubeStreamExtractor @Inject constructor(
             songId = videoId,
             reason = structuredReason
         )
+    }
+
+    private suspend fun extractFastestInitialClient(
+        videoId: String,
+        preferredQuality: AudioQuality
+    ): Pair<ResolutionResult?, String?> = supervisorScope {
+        val dAndroid = async {
+            runCatching { extractViaInnerTubeAndroid(videoId, preferredQuality) }
+                .getOrElse { e ->
+                    LofiQLogger.w(LofiQLogger.Category.RESOLVER, "InnerTube Android extraction failed for $videoId: ${e.message}")
+                    null to e.message
+                }
+        }
+        val dVr = async {
+            runCatching { extractViaInnerTubeAndroidVr(videoId, preferredQuality) }
+                .getOrElse { e ->
+                    LofiQLogger.w(LofiQLogger.Category.RESOLVER, "InnerTube Android VR extraction failed for $videoId: ${e.message}")
+                    null to e.message
+                }
+        }
+
+        val first = select<Pair<Boolean, Pair<ResolutionResult?, String?>>> {
+            dAndroid.onAwait { true to it }
+            dVr.onAwait { false to it }
+        }
+        val winner = first.second
+        if (winner.first != null && isValidResolutionResult(winner.first!!)) {
+            if (first.first) dVr.cancel() else dAndroid.cancel()
+            return@supervisorScope winner
+        }
+
+        val other = if (first.first) dVr.await() else dAndroid.await()
+        if (other.first != null && isValidResolutionResult(other.first!!)) {
+            return@supervisorScope other
+        }
+        null to (other.second ?: winner.second)
     }
 
     private fun getClientCountry(): String = java.util.Locale.getDefault().country.takeIf { it.isNotBlank() } ?: "IN"
@@ -789,18 +820,9 @@ class YouTubeStreamExtractor @Inject constructor(
                 return Pair(null, emptyReason)
             }
 
-            // Select best audio stream based on preferred quality among valid playable streams
-            val sortedStreams = validAudioStreams.sortedByDescending { it.bitrate }
-            val selected = when (preferredQuality) {
-                AudioQuality.DATA_SAVER -> sortedStreams.last()
-                AudioQuality.STANDARD -> {
-                    sortedStreams.firstOrNull { it.bitrate in 90_000..140_000 }
-                        ?: if (sortedStreams.size > 1) sortedStreams[sortedStreams.size / 2] else sortedStreams.first()
-                }
-                AudioQuality.HIGH, AudioQuality.AUTO -> {
-                    sortedStreams.first()
-                }
-            }
+            // Strongly prefer audio-only streams over combined video+audio containers so Media3 never
+            // initializes a hardware video decoder (e.g., c2.qti.avc.decoder) or wastes video bandwidth.
+            val selected = selectPreferredAudioFormat(validAudioStreams, preferredQuality)
 
             val expiryEpochMs = extractExpiryFromUrl(selected.url)
 
@@ -888,7 +910,7 @@ class YouTubeStreamExtractor @Inject constructor(
         }
     }
 
-    private data class ExtractedAudioFormat(
+    internal data class ExtractedAudioFormat(
         val url: String,
         val mimeType: String,
         val bitrate: Int,
@@ -897,4 +919,23 @@ class YouTubeStreamExtractor @Inject constructor(
         val sampleRate: Int = 44100,
         val channels: Int = 2
     )
+
+    companion object {
+        internal fun selectPreferredAudioFormat(
+            streams: List<ExtractedAudioFormat>,
+            preferredQuality: AudioQuality
+        ): ExtractedAudioFormat {
+            val pureAudio = streams.filter { it.mimeType.startsWith("audio/") }
+            val pool = if (pureAudio.isNotEmpty()) pureAudio else streams
+            val sorted = pool.sortedByDescending { it.bitrate }
+            return when (preferredQuality) {
+                AudioQuality.DATA_SAVER -> sorted.last()
+                AudioQuality.STANDARD -> {
+                    sorted.firstOrNull { it.bitrate in 90_000..140_000 }
+                        ?: if (sorted.size > 1) sorted[sorted.size / 2] else sorted.first()
+                }
+                AudioQuality.HIGH, AudioQuality.AUTO -> sorted.first()
+            }
+        }
+    }
 }

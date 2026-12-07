@@ -3,8 +3,11 @@ package com.lofiq.ui.components
 import android.graphics.drawable.BitmapDrawable
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.AnimationSpec
 import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
+import com.lofiq.ui.theme.LocalReducedMotionEnabled
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -57,7 +60,8 @@ private val paletteCache = object : LinkedHashMap<String, ArtworkAtmospherePalet
 @Composable
 fun AmbientAppAtmosphere(
     currentSong: Song?,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    isActive: Boolean = true
 ) {
     val context = LocalContext.current
     var currentPalette by remember { mutableStateOf<ArtworkAtmospherePalette?>(null) }
@@ -128,53 +132,65 @@ fun AmbientAppAtmosphere(
         computeAmbientTone(secondaryColor, currentPalette, lightness = 0.18f, saturationScale = 0.70f)
     }
 
-    val animatedTopColor by animateColorAsState(
+    val reduceMotion = LocalPerformanceModeEnabled.current || LocalReducedMotionEnabled.current
+    val colorSpec: AnimationSpec<Color> = remember(isActive, reduceMotion) {
+        if (!isActive || reduceMotion) snap() else tween(durationMillis = 850, easing = atmosphereEasing)
+    }
+
+    val animatedTopColorState = animateColorAsState(
         targetValue = topTarget,
-        animationSpec = tween(durationMillis = 850, easing = atmosphereEasing),
+        animationSpec = colorSpec,
         label = "AmbientTopAtmosphere"
     )
 
-    val animatedMidColor by animateColorAsState(
+    val animatedMidColorState = animateColorAsState(
         targetValue = midTarget,
-        animationSpec = tween(durationMillis = 850, easing = atmosphereEasing),
+        animationSpec = colorSpec,
         label = "AmbientMidAtmosphere"
     )
 
-    val animatedBottomColor by animateColorAsState(
+    val animatedBottomColorState = animateColorAsState(
         targetValue = bottomTarget,
-        animationSpec = tween(durationMillis = 850, easing = atmosphereEasing),
+        animationSpec = colorSpec,
         label = "AmbientBottomAtmosphere"
     )
 
-    val animatedBloomColor by animateColorAsState(
+    val animatedBloomColorState = animateColorAsState(
         targetValue = bloomTarget,
-        animationSpec = tween(durationMillis = 850, easing = atmosphereEasing),
+        animationSpec = colorSpec,
         label = "AmbientBloomAtmosphere"
     )
 
-    val animatedSecondaryBloomColor by animateColorAsState(
+    val animatedSecondaryBloomColorState = animateColorAsState(
         targetValue = secondaryBloomTarget,
-        animationSpec = tween(durationMillis = 850, easing = atmosphereEasing),
+        animationSpec = colorSpec,
         label = "AmbientSecondaryBloomAtmosphere"
     )
 
-    val artUrl = currentSong?.highResArtworkUrl
-        ?.ifEmpty { currentSong.artworkUrl }
-        .orEmpty()
+    val scrimBrush = remember {
+        Brush.verticalGradient(
+            0.00f to Color.Black.copy(alpha = 0.28f),
+            0.35f to Color.Black.copy(alpha = 0.36f),
+            0.70f to Color.Black.copy(alpha = 0.52f),
+            1.00f to Color.Black.copy(alpha = 0.68f)
+        )
+    }
 
     Box(
         modifier = modifier
             .fillMaxSize()
             .background(BackgroundBlack)
     ) {
-        // LAYER 1: Exact Artwork Color Canvas Gradient & Multi-Stop Radial Blooms (0ms GPU shader overhead, 120Hz/144Hz native)
-        if (currentSong != null && currentPalette != null) {
-            Canvas(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .graphicsLayer()
-            ) {
-                // Full vertical gradient spanning 100% top to bottom edge with rich theme color
+        // Single merged Canvas layer: reads color states purely in draw phase so 850ms song crossfades
+        // cause 0 Compose recompositions in root hierarchy.
+        if (currentSong != null && currentPalette != null && isActive) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val animatedTopColor = animatedTopColorState.value
+                val animatedMidColor = animatedMidColorState.value
+                val animatedBottomColor = animatedBottomColorState.value
+                val animatedBloomColor = animatedBloomColorState.value
+                val animatedSecondaryBloomColor = animatedSecondaryBloomColorState.value
+
                 drawRect(
                     brush = Brush.verticalGradient(
                         0.00f to animatedTopColor,
@@ -183,45 +199,31 @@ fun AmbientAppAtmosphere(
                     )
                 )
 
-                // Atmospheric radial bloom near upper screen (dominant tone)
                 drawCircle(
                     brush = Brush.radialGradient(
                         colors = listOf(
-                            animatedBloomColor.copy(alpha = 0.45f),
-                            animatedBloomColor.copy(alpha = 0.15f),
+                            animatedBloomColor.copy(alpha = 0.42f),
+                            animatedBloomColor.copy(alpha = 0.14f),
                             Color.Transparent
                         ),
                         center = Offset(size.width * 0.5f, size.height * 0.20f),
-                        radius = size.width * 0.95f
+                        radius = size.width * 0.92f
                     )
                 )
 
-                // Atmospheric radial bloom near lower screen (secondary accent tone)
                 drawCircle(
                     brush = Brush.radialGradient(
                         colors = listOf(
-                            animatedSecondaryBloomColor.copy(alpha = 0.28f),
+                            animatedSecondaryBloomColor.copy(alpha = 0.26f),
                             Color.Transparent
                         ),
                         center = Offset(size.width * 0.5f, size.height * 0.80f),
-                        radius = size.width * 0.95f
+                        radius = size.width * 0.92f
                     )
                 )
-            }
-        }
 
-        // LAYER 3: Progressive Soft Legibility Scrim
-        // Guarantees pristine contrast and readability for all text, search inputs,
-        // shelf carousels, and bottom bar controls across Home UI, Search, and Library.
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            drawRect(
-                brush = Brush.verticalGradient(
-                    0.00f to Color.Black.copy(alpha = 0.25f),
-                    0.35f to Color.Black.copy(alpha = 0.35f),
-                    0.70f to Color.Black.copy(alpha = 0.50f),
-                    1.00f to Color.Black.copy(alpha = 0.65f)
-                )
-            )
+                drawRect(brush = scrimBrush)
+            }
         }
     }
 }

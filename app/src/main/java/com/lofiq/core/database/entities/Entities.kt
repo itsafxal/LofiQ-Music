@@ -5,7 +5,13 @@ import androidx.room.ForeignKey
 import androidx.room.Index
 import androidx.room.PrimaryKey
 
-@Entity(tableName = "songs")
+@Entity(
+    tableName = "songs",
+    indices = [
+        Index(value = ["providerId"]),
+        Index(value = ["addedAt"])
+    ]
+)
 data class SongEntity(
     @PrimaryKey val id: String,
     val title: String,
@@ -54,7 +60,10 @@ data class PlaylistEntity(
 @Entity(
     tableName = "playlist_songs",
     primaryKeys = ["playlistId", "songId"],
-    indices = [Index(value = ["songId"])],
+    indices = [
+        Index(value = ["songId"]),
+        Index(value = ["playlistId", "position"])
+    ],
     foreignKeys = [
         ForeignKey(
             entity = PlaylistEntity::class,
@@ -82,7 +91,10 @@ data class FavoriteEntity(
 
 @Entity(
     tableName = "playback_history",
-    indices = [Index(value = ["playedAt"])]
+    indices = [
+        Index(value = ["playedAt"]),
+        Index(value = ["songId"])
+    ]
 )
 data class PlaybackHistoryEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,

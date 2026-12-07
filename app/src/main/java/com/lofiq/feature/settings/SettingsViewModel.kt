@@ -3,9 +3,12 @@ package com.lofiq.feature.settings
 import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.lofiq.core.common.NetworkQualityMonitor
+import com.lofiq.core.common.NetworkTransportType
 import com.lofiq.core.model.AudioQuality
 import com.lofiq.core.update.AppUpdateManager
 import com.lofiq.core.update.UpdateInfo
+import com.lofiq.data.download.TrackDownloadManager
 import com.lofiq.data.repository.SettingsRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -21,14 +24,25 @@ import com.lofiq.core.model.SeekbarStyle
 
 data class SettingsUiState(
     val audioQuality: AudioQuality = AudioQuality.AUTO,
+    val wifiAudioQuality: AudioQuality = AudioQuality.AUTO,
+    val mobileAudioQuality: AudioQuality = AudioQuality.AUTO,
+    val activeNetworkTransport: NetworkTransportType = NetworkTransportType.NONE,
+    val downloadQuality: AudioQuality = AudioQuality.HIGH,
+    val downloadWifiOnly: Boolean = false,
+    val downloadSafTreeUri: String? = null,
+    val downloadFolderLabel: String = "Music/LofiQ (Default)",
+    val downloadFolderStatus: com.lofiq.data.download.SafDownloadStorage.SafFolderStatus = com.lofiq.data.download.SafDownloadStorage.SafFolderStatus.NOT_CONFIGURED,
     val crossfadeSeconds: Int = 8,
     val dynamicBackground: Boolean = true,
     val liquidGlassEnabled: Boolean = false,
-    val fullScreenArtworkEnabled: Boolean = true,
+    val fullScreenArtworkEnabled: Boolean = false,
     val appIconTheme: AppIconTheme = AppIconTheme.PURPLE,
     val customBrandColorHex: String? = null,
     val seekbarStyle: SeekbarStyle = SeekbarStyle.LOFIQ_WAVE,
     val performanceModeEnabled: Boolean = false,
+    val downloadedCount: Int = 0,
+    val downloadedBytes: Long = 0L,
+    val isDeletingDownloads: Boolean = false,
     val cacheClearedMessage: String? = null,
     val isCheckingUpdate: Boolean = false,
     val isDownloadingUpdate: Boolean = false,
@@ -46,11 +60,30 @@ class SettingsViewModel @Inject constructor(
     @ApplicationContext private val context: Context,
     private val settingsRepository: SettingsRepository,
     private val appIconManager: AppIconManager,
-    val appUpdateManager: AppUpdateManager
+    val appUpdateManager: AppUpdateManager,
+    private val trackDownloadManager: TrackDownloadManager,
+    private val networkQualityMonitor: NetworkQualityMonitor
 ) : ViewModel() {
 
+    private val _searchQuery = MutableStateFlow("")
+    val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
+
+    private val _storageState = MutableStateFlow(StorageStateHolder())
     private val _updateState = MutableStateFlow(
         UpdateStateHolder()
+    )
+
+    private data class StorageStateHolder(
+        val downloadedCount: Int = 0,
+        val downloadedBytes: Long = 0L,
+        val isDeletingDownloads: Boolean = false
+    )
+
+    private data class NetworkSettingsPack(
+        val legacyQuality: AudioQuality,
+        val wifiQuality: AudioQuality,
+        val mobileQuality: AudioQuality,
+        val activeTransport: NetworkTransportType
     )
 
     data class UpdateStateHolder(
@@ -70,9 +103,22 @@ class SettingsViewModel @Inject constructor(
         val crossfadeSec: Int
     )
 
+    private data class DownloadSettingsPack(
+        val quality: AudioQuality,
+        val wifiOnly: Boolean,
+        val safTreeUri: String?
+    )
+
     val uiState: StateFlow<SettingsUiState> = combine(
         combine(
-            settingsRepository.audioQuality,
+            combine(
+                settingsRepository.audioQuality,
+                settingsRepository.wifiAudioQuality,
+                settingsRepository.mobileAudioQuality,
+                networkQualityMonitor.observeActiveTransport()
+            ) { legacyQ, wifiQ, mobileQ, transport ->
+                NetworkSettingsPack(legacyQ, wifiQ, mobileQ, transport)
+            },
             settingsRepository.dynamicBackground,
             settingsRepository.liquidGlassEnabled,
             settingsRepository.fullScreenArtworkEnabled,
@@ -85,9 +131,12 @@ class SettingsViewModel @Inject constructor(
             ) { iconTheme, customHex, seekStyle, perfMode, crossfade ->
                 VisualSettingsPack(iconTheme, customHex, seekStyle, perfMode, crossfade)
             }
-        ) { quality, dynamicBg, liquidGlass, fullScreenArtwork, pack ->
+        ) { netPack, dynamicBg, liquidGlass, fullScreenArtwork, pack ->
             SettingsUiState(
-                audioQuality = quality,
+                audioQuality = netPack.legacyQuality,
+                wifiAudioQuality = netPack.wifiQuality,
+                mobileAudioQuality = netPack.mobileQuality,
+                activeNetworkTransport = netPack.activeTransport,
                 crossfadeSeconds = pack.crossfadeSec,
                 dynamicBackground = dynamicBg,
                 liquidGlassEnabled = liquidGlass,
@@ -98,9 +147,26 @@ class SettingsViewModel @Inject constructor(
                 performanceModeEnabled = pack.performanceMode
             )
         },
+        combine(
+            settingsRepository.downloadQuality,
+            settingsRepository.downloadWifiOnly,
+            settingsRepository.downloadSafTreeUri
+        ) { dlQuality, dlWifiOnly, dlSafUri ->
+            DownloadSettingsPack(dlQuality, dlWifiOnly, dlSafUri)
+        },
+        _storageState,
         _updateState
-    ) { baseState, updateState ->
+    ) { baseState, dlPack, storageState, updateState ->
+        val folderDescriptor = com.lofiq.data.download.SafDownloadStorage.inspectSafFolder(context, dlPack.safTreeUri)
         baseState.copy(
+            downloadQuality = dlPack.quality,
+            downloadWifiOnly = dlPack.wifiOnly,
+            downloadSafTreeUri = dlPack.safTreeUri,
+            downloadFolderLabel = folderDescriptor.displayLabel,
+            downloadFolderStatus = folderDescriptor.status,
+            downloadedCount = storageState.downloadedCount,
+            downloadedBytes = storageState.downloadedBytes,
+            isDeletingDownloads = storageState.isDeletingDownloads,
             isCheckingUpdate = updateState.isChecking,
             isDownloadingUpdate = updateState.isDownloading,
             downloadProgress = updateState.downloadProgress,
@@ -167,9 +233,86 @@ class SettingsViewModel @Inject constructor(
         }
     }
 
+    init {
+        refreshStorageStats()
+        viewModelScope.launch {
+            runCatching {
+                trackDownloadManager.storageStats.collect { stats ->
+                    _storageState.update {
+                        it.copy(downloadedCount = stats.count, downloadedBytes = stats.totalBytes)
+                    }
+                }
+            }
+        }
+    }
+
     fun setAudioQuality(quality: AudioQuality) {
         viewModelScope.launch {
             settingsRepository.setAudioQuality(quality)
+        }
+    }
+
+    fun setWifiAudioQuality(quality: AudioQuality) {
+        viewModelScope.launch {
+            settingsRepository.setWifiAudioQuality(quality)
+        }
+    }
+
+    fun setMobileAudioQuality(quality: AudioQuality) {
+        viewModelScope.launch {
+            settingsRepository.setMobileAudioQuality(quality)
+        }
+    }
+
+    fun setDownloadQuality(quality: AudioQuality) {
+        viewModelScope.launch {
+            settingsRepository.setDownloadQuality(quality)
+        }
+    }
+
+    fun setDownloadWifiOnly(wifiOnly: Boolean) {
+        viewModelScope.launch {
+            settingsRepository.setDownloadWifiOnly(wifiOnly)
+        }
+    }
+
+    fun setDownloadSafTreeUri(uriString: String?) {
+        viewModelScope.launch {
+            settingsRepository.setDownloadSafTreeUri(uriString)
+        }
+    }
+
+    fun clearDownloadSafTreeUri() {
+        viewModelScope.launch {
+            val previous = uiState.value.downloadSafTreeUri
+            com.lofiq.data.download.SafDownloadStorage.releasePersistableTreePermission(context, previous)
+            settingsRepository.setDownloadSafTreeUri(null)
+        }
+    }
+
+    fun refreshStorageStats() {
+        viewModelScope.launch {
+            trackDownloadManager.reconcileDownloadsSync()
+            val stats = trackDownloadManager.getDownloadedStorageStats()
+            _storageState.update {
+                it.copy(downloadedCount = stats.count, downloadedBytes = stats.totalBytes)
+            }
+        }
+    }
+
+    fun deleteAllDownloads(onComplete: (Int) -> Unit = {}) {
+        viewModelScope.launch {
+            _storageState.update { it.copy(isDeletingDownloads = true) }
+            val removed = trackDownloadManager.deleteAllDownloads()
+            val stats = trackDownloadManager.getDownloadedStorageStats()
+            _storageState.update {
+                it.copy(
+                    downloadedCount = stats.count,
+                    downloadedBytes = stats.totalBytes,
+                    isDeletingDownloads = false
+                )
+            }
+            onComplete(removed)
         }
     }
 
@@ -203,6 +346,14 @@ class SettingsViewModel @Inject constructor(
         }
     }
 
+    fun setSearchQuery(query: String) {
+        _searchQuery.value = query
+    }
+
+    fun clearSearchQuery() {
+        _searchQuery.value = ""
+    }
+
     fun clearCache() {
         viewModelScope.launch {
             settingsRepository.clearCache()
@@ -211,6 +362,21 @@ class SettingsViewModel @Inject constructor(
 
     fun checkForUpdates() {
         viewModelScope.launch {
+            val token = runCatching { networkQualityMonitor.connectivityToken() }.getOrDefault("")
+            val isOnline = if (token.isEmpty()) true else {
+                token == com.lofiq.core.common.NetworkConnectivityStatus.ONLINE.name ||
+                    token == com.lofiq.core.common.NetworkConnectivityStatus.RECONNECTED.name
+            }
+            if (!isOnline) {
+                _updateState.update {
+                    it.copy(
+                        isChecking = false,
+                        updateError = "You're offline. Connect to Wi-Fi or mobile data to check for updates.",
+                        isUpToDate = false
+                    )
+                }
+                return@launch
+            }
             _updateState.update { it.copy(isChecking = true, updateError = null, isUpToDate = false) }
             val result = appUpdateManager.checkForUpdate(context)
             result.onSuccess { info ->

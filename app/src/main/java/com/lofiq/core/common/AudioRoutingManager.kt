@@ -14,6 +14,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import androidx.annotation.VisibleForTesting
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -21,6 +22,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -84,12 +86,25 @@ data class AudioOutputDevice(
  * 4. Maintain volume integrity by avoiding AudioAttributes.USAGE_VOICE_COMMUNICATION misuse.
  * 5. Provide observable real-time StateFlow updates across player UI and sheets.
  */
+@androidx.media3.common.util.UnstableApi
 @Singleton
 class AudioRoutingManager @Inject constructor(
     @ApplicationContext private val context: Context,
     private val exoPlayer: ExoPlayer,
+    @com.lofiq.di.PlaybackModule.FadePlayer private val fadePlayer: ExoPlayer? = null,
     private val dispatchers: DispatcherProvider
 ) {
+    constructor(
+        context: Context,
+        exoPlayer: ExoPlayer,
+        dispatchers: DispatcherProvider
+    ) : this(
+        context = context,
+        exoPlayer = exoPlayer,
+        fadePlayer = null,
+        dispatchers = dispatchers
+    )
+
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val managerScope = CoroutineScope(SupervisorJob() + dispatchers.main)
 
@@ -99,34 +114,88 @@ class AudioRoutingManager @Inject constructor(
     private val _availableRoutes = MutableStateFlow<List<AudioOutputDevice>>(emptyList())
     val availableRoutes: StateFlow<List<AudioOutputDevice>> = _availableRoutes.asStateFlow()
 
+    private val _preferredRouteId = MutableStateFlow<String?>(null)
+    val preferredRouteId: StateFlow<String?> = _preferredRouteId.asStateFlow()
+
+    private val _lastRoutingApplySucceeded = MutableStateFlow(true)
+    val lastRoutingApplySucceeded: StateFlow<Boolean> = _lastRoutingApplySucceeded.asStateFlow()
+
+    private val managedPlayers = java.util.Collections.synchronizedSet(LinkedHashSet<ExoPlayer>()).apply {
+        add(exoPlayer)
+        if (fadePlayer != null) add(fadePlayer)
+    }
+
     private var preferredAudioDeviceInfo: AudioDeviceInfo? = null
     private var isListenersRegistered = false
+    private var isBroadcastReceiverRegistered = false
+    private var mediaRouter2Callback: Any? = null
+    private val isReleased = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    fun registerPlayer(player: ExoPlayer) {
+        managedPlayers.add(player)
+        applyPreferredDeviceToPlayer(player)
+    }
+
+    fun applyPreferredDeviceToPlayer(player: ExoPlayer): Boolean {
+        return runCatching {
+            player.setPreferredAudioDevice(preferredAudioDeviceInfo)
+            true
+        }.getOrElse { error ->
+            LofiQLogger.w(LofiQLogger.Category.PLAYBACK, "[ROUTING] Failed to apply preferred device to player: ${error.message}")
+            false
+        }
+    }
+
+    fun syncPreferredDeviceToPlayers(): Boolean {
+        val snapshot = synchronized(managedPlayers) { managedPlayers.toList() }
+        if (snapshot.isEmpty()) return false
+        var allOk = true
+        for (player in snapshot) {
+            if (!applyPreferredDeviceToPlayer(player)) {
+                allOk = false
+            }
+        }
+        return allOk
+    }
 
     private val audioDeviceCallback = object : AudioDeviceCallback() {
         override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
             managerScope.launch {
                 LofiQLogger.d(LofiQLogger.Category.PLAYBACK, "[ROUTING] Audio devices added: ${addedDevices?.size ?: 0}")
-                refreshRoutes()
-                delay(300)
-                refreshRoutes()
+                handleDevicesAdded(addedDevices)
             }
         }
 
         override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
             managerScope.launch {
                 LofiQLogger.d(LofiQLogger.Category.PLAYBACK, "[ROUTING] Audio devices removed: ${removedDevices?.size ?: 0}")
-                // If preferred device was removed, reset preferred audio device
-                if (preferredAudioDeviceInfo != null && removedDevices != null) {
-                    if (removedDevices.any { it.id == preferredAudioDeviceInfo?.id }) {
-                        preferredAudioDeviceInfo = null
-                        exoPlayer.setPreferredAudioDevice(null)
-                    }
-                }
-                refreshRoutes()
-                delay(300)
-                refreshRoutes()
+                handleDevicesRemoved(removedDevices)
             }
         }
+    }
+
+    @VisibleForTesting
+    internal suspend fun handleDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
+        if (preferredAudioDeviceInfo != null) {
+            syncPreferredDeviceToPlayers()
+        }
+        refreshRoutes()
+        delay(300)
+        refreshRoutes()
+    }
+
+    @VisibleForTesting
+    internal suspend fun handleDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
+        // If user's preferred device disconnected, clear stale references across BOTH player slots cleanly
+        val currentPreferred = preferredAudioDeviceInfo
+        if (currentPreferred != null && removedDevices != null && removedDevices.any { it.id == currentPreferred.id }) {
+            preferredAudioDeviceInfo = null
+            _preferredRouteId.value = null
+            syncPreferredDeviceToPlayers()
+        }
+        refreshRoutes()
+        delay(300)
+        refreshRoutes()
     }
 
     private val broadcastReceiver = object : BroadcastReceiver() {
@@ -170,6 +239,7 @@ class AudioRoutingManager @Inject constructor(
                 } else {
                     context.registerReceiver(broadcastReceiver, filter)
                 }
+                isBroadcastReceiverRegistered = true
             } catch (secEx: SecurityException) {
                 LofiQLogger.w(LofiQLogger.Category.PLAYBACK, "[ROUTING] Full bluetooth filter failed ($secEx). Falling back to safe audio intents.")
                 val safeFilter = IntentFilter().apply {
@@ -181,6 +251,7 @@ class AudioRoutingManager @Inject constructor(
                 } else {
                     context.registerReceiver(broadcastReceiver, safeFilter)
                 }
+                isBroadcastReceiverRegistered = true
             }
 
             // Register MediaRouter2 callback on Android 11+ (API 30+)
@@ -195,6 +266,7 @@ class AudioRoutingManager @Inject constructor(
                         }
                     }
                     mr2.registerRouteCallback(context.mainExecutor, routeCallback, android.media.RouteDiscoveryPreference.Builder(emptyList(), true).build())
+                    mediaRouter2Callback = routeCallback
                 } catch (mrEx: Throwable) {
                     LofiQLogger.w(LofiQLogger.Category.PLAYBACK, "[ROUTING] MediaRouter2 callback registration error: ${mrEx.message}")
                 }
@@ -349,14 +421,15 @@ class AudioRoutingManager @Inject constructor(
         available: List<AudioOutputDevice>,
         outputDevices: List<AudioDeviceInfo>
     ): AudioOutputDevice {
-        // 1. Explicit ExoPlayer Preferred Device override
+        // 1. Explicit ExoPlayer Preferred Device override (verified still connected)
         if (preferredAudioDeviceInfo != null) {
             val matched = available.firstOrNull { it.rawDeviceInfo?.id == preferredAudioDeviceInfo?.id }
             if (matched != null) {
                 return matched
             } else {
                 preferredAudioDeviceInfo = null
-                exoPlayer.setPreferredAudioDevice(null)
+                _preferredRouteId.value = null
+                syncPreferredDeviceToPlayers()
             }
         }
 
@@ -432,32 +505,73 @@ class AudioRoutingManager @Inject constructor(
     }
 
     /**
-     * Seamlessly routes media audio playback to target device without stopping playback,
-     * restarting the player, or modifying volume.
+     * Seamlessly routes media audio playback to target device across ALL player slots
+     * (playerSlotA and playerSlotB) without stopping playback, restarting the player, or modifying volume.
      */
     fun switchToDevice(target: AudioOutputDevice) {
-        try {
-            if (target.routeType == AudioOutputRouteType.PHONE_SPEAKER) {
-                val speaker = target.rawDeviceInfo ?: audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+        if (target.rawDeviceInfo?.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO) {
+            LofiQLogger.w(LofiQLogger.Category.PLAYBACK, "[ROUTING] Rejected telephony SCO device for media playback routing")
+            _lastRoutingApplySucceeded.value = false
+            return
+        }
+
+        val targetDeviceInfo: AudioDeviceInfo? = when {
+            target.routeType == AudioOutputRouteType.PHONE_SPEAKER -> {
+                target.rawDeviceInfo ?: audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
                     .firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
-                if (speaker != null) {
-                    preferredAudioDeviceInfo = speaker
-                    exoPlayer.setPreferredAudioDevice(speaker)
-                } else {
-                    preferredAudioDeviceInfo = null
-                    exoPlayer.setPreferredAudioDevice(null)
-                }
-            } else if (target.rawDeviceInfo != null) {
-                preferredAudioDeviceInfo = target.rawDeviceInfo
-                exoPlayer.setPreferredAudioDevice(target.rawDeviceInfo)
-            } else {
-                preferredAudioDeviceInfo = null
-                exoPlayer.setPreferredAudioDevice(null)
             }
-        } catch (e: Exception) {
-            LofiQLogger.w(LofiQLogger.Category.PLAYBACK, "[ROUTING] setPreferredAudioDevice failed: ${e.message}")
+            target.rawDeviceInfo != null -> target.rawDeviceInfo
+            else -> null
+        }
+
+        if (target.routeType != AudioOutputRouteType.PHONE_SPEAKER && targetDeviceInfo == null) {
+            LofiQLogger.w(LofiQLogger.Category.PLAYBACK, "[ROUTING] Ignored route switch without resolvable AudioDeviceInfo for ${target.name}")
+            _lastRoutingApplySucceeded.value = false
+            return
+        }
+
+        val previousPreferred = preferredAudioDeviceInfo
+        val previousPreferredId = _preferredRouteId.value
+        preferredAudioDeviceInfo = targetDeviceInfo
+        _preferredRouteId.value = if (targetDeviceInfo != null) target.id else null
+
+        val applied = syncPreferredDeviceToPlayers()
+        _lastRoutingApplySucceeded.value = applied
+        if (!applied) {
+            // Do not claim preferred device selection succeeded when player routing call fails
+            preferredAudioDeviceInfo = previousPreferred
+            _preferredRouteId.value = previousPreferredId
         }
         refreshRoutes()
+    }
+
+    fun clearPreferredRoute() {
+        preferredAudioDeviceInfo = null
+        _preferredRouteId.value = null
+        _lastRoutingApplySucceeded.value = syncPreferredDeviceToPlayers()
+        refreshRoutes()
+    }
+
+    fun release() {
+        if (!isReleased.compareAndSet(false, true)) return
+        if (isListenersRegistered) {
+            runCatching { audioManager.unregisterAudioDeviceCallback(audioDeviceCallback) }
+            if (isBroadcastReceiverRegistered) {
+                runCatching { context.unregisterReceiver(broadcastReceiver) }
+                isBroadcastReceiverRegistered = false
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val cb = mediaRouter2Callback as? android.media.MediaRouter2.RouteCallback
+                if (cb != null) {
+                    runCatching {
+                        android.media.MediaRouter2.getInstance(context).unregisterRouteCallback(cb)
+                    }
+                }
+                mediaRouter2Callback = null
+            }
+            isListenersRegistered = false
+        }
+        runCatching { managerScope.cancel() }
     }
 
     /**

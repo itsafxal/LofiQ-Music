@@ -36,19 +36,18 @@ import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Before
-import org.junit.Ignore
 import org.junit.Test
 import java.io.File
+import java.lang.reflect.Proxy
 import java.nio.file.Files
 import kotlin.math.cos
 import kotlin.math.sin
 
 @OptIn(ExperimentalCoroutinesApi::class)
-@Ignore("Superseded by ScreenOffPlaybackRegressionTest which verifies gapless crossfade with actual media item lifecycle")
 class PlaybackEngineGaplessCrossfadeTest {
 
     private class FakeSlotState(val slotName: String, val audioSessionId: Int) {
-        var listener: Player.Listener? = null
+        val listeners = mutableListOf<Player.Listener>()
         val items = mutableListOf<MediaItem>()
         var volume: Float = 1f
         var playWhenReady: Boolean = false
@@ -58,76 +57,114 @@ class PlaybackEngineGaplessCrossfadeTest {
         var durationMs: Long = 180_000L
         var bufferedMs: Long = 30_000L
         var repeatMode: Int = Player.REPEAT_MODE_OFF
-        val volumeHistory = mutableListOf<Float>()
         var focusRequestedCount: Int = 0
     }
 
     private fun buildMockSlot(state: FakeSlotState): ExoPlayer {
-        val player = mockk<ExoPlayer>(relaxed = true)
-        every { player.audioSessionId } returns state.audioSessionId
-        every { player.addListener(any()) } answers {
-            state.listener = firstArg()
+        val handler = java.lang.reflect.InvocationHandler { proxy, method, args ->
+            when (method.name) {
+                "equals" -> proxy === args?.getOrNull(0)
+                "hashCode" -> System.identityHashCode(proxy)
+                "toString" -> "FakeExoPlayer(${state.slotName})"
+                "getAudioSessionId" -> state.audioSessionId
+                "addListener" -> {
+                    val l = args?.getOrNull(0) as? Player.Listener
+                    if (l != null && !state.listeners.contains(l)) state.listeners.add(l)
+                    Unit
+                }
+                "removeListener" -> {
+                    state.listeners.remove(args?.getOrNull(0) as? Player.Listener)
+                    Unit
+                }
+                "getVolume" -> state.volume
+                "setVolume" -> {
+                    state.volume = args!![0] as Float
+                    Unit
+                }
+                "getPlayWhenReady" -> state.playWhenReady
+                "setPlayWhenReady" -> {
+                    state.playWhenReady = args!![0] as Boolean
+                    Unit
+                }
+                "getPlaybackState" -> state.playbackState
+                "isPlaying" -> state.isPlaying
+                "getCurrentPosition" -> state.positionMs
+                "getDuration" -> state.durationMs
+                "getBufferedPosition" -> state.bufferedMs
+                "getMediaItemCount" -> state.items.size
+                "getCurrentMediaItem" -> state.items.firstOrNull()
+                "getRepeatMode" -> state.repeatMode
+                "setRepeatMode" -> {
+                    state.repeatMode = args!![0] as Int
+                    Unit
+                }
+                "setAudioAttributes" -> {
+                    val handleFocus = args?.getOrNull(1) as? Boolean ?: false
+                    if (handleFocus) state.focusRequestedCount++
+                    Unit
+                }
+                "setMediaItem" -> {
+                    state.items.clear()
+                    state.items.add(args!![0] as MediaItem)
+                    val second = args.getOrNull(1)
+                    if (second is Long) {
+                        state.positionMs = second
+                    }
+                    Unit
+                }
+                "prepare" -> {
+                    state.playbackState = Player.STATE_READY
+                    state.listeners.toList().forEach { it.onPlaybackStateChanged(Player.STATE_READY) }
+                    Unit
+                }
+                "play" -> {
+                    state.playWhenReady = true
+                    state.isPlaying = true
+                    state.playbackState = Player.STATE_READY
+                    state.listeners.toList().forEach { it.onIsPlayingChanged(true) }
+                    Unit
+                }
+                "pause" -> {
+                    state.playWhenReady = false
+                    state.isPlaying = false
+                    state.listeners.toList().forEach { it.onIsPlayingChanged(false) }
+                    Unit
+                }
+                "stop" -> {
+                    state.playWhenReady = false
+                    state.isPlaying = false
+                    state.playbackState = Player.STATE_IDLE
+                    state.listeners.toList().forEach { it.onPlaybackStateChanged(Player.STATE_IDLE) }
+                    Unit
+                }
+                "clearMediaItems" -> {
+                    state.items.clear()
+                    Unit
+                }
+                "seekTo" -> {
+                    val pos = args?.lastOrNull() as? Long
+                    if (pos != null) {
+                        state.positionMs = pos
+                    }
+                    Unit
+                }
+                else -> when (method.returnType) {
+                    java.lang.Boolean.TYPE -> false
+                    java.lang.Integer.TYPE -> 0
+                    java.lang.Long.TYPE -> 0L
+                    java.lang.Float.TYPE -> 0f
+                    java.lang.Double.TYPE -> 0.0
+                    java.lang.Short.TYPE -> 0.toShort()
+                    java.lang.Byte.TYPE -> 0.toByte()
+                    else -> null
+                }
+            }
         }
-        every { player.volume } answers { state.volume }
-        every { player.volume = any() } answers {
-            val v = firstArg<Float>()
-            state.volume = v
-            state.volumeHistory.add(v)
-        }
-        every { player.playWhenReady } answers { state.playWhenReady }
-        every { player.playWhenReady = any() } answers {
-            state.playWhenReady = firstArg()
-        }
-        every { player.playbackState } answers { state.playbackState }
-        every { player.isPlaying } answers { state.isPlaying }
-        every { player.currentPosition } answers { state.positionMs }
-        every { player.duration } answers { state.durationMs }
-        every { player.bufferedPosition } answers { state.bufferedMs }
-        every { player.mediaItemCount } answers { state.items.size }
-        every { player.currentMediaItem } answers { state.items.firstOrNull() }
-        every { player.repeatMode } answers { state.repeatMode }
-        every { player.repeatMode = any() } answers { state.repeatMode = firstArg() }
-        every { player.setAudioAttributes(any(), any()) } answers {
-            val handleFocus = secondArg<Boolean>()
-            if (handleFocus) state.focusRequestedCount++
-        }
-        every { player.setMediaItem(any(), any<Boolean>()) } answers {
-            state.items.clear()
-            state.items.add(firstArg())
-        }
-        every { player.setMediaItem(any(), any<Long>()) } answers {
-            state.items.clear()
-            state.items.add(firstArg())
-            state.positionMs = secondArg()
-        }
-        every { player.prepare() } answers {
-            state.playbackState = Player.STATE_READY
-            state.listener?.onPlaybackStateChanged(Player.STATE_READY)
-        }
-        every { player.play() } answers {
-            state.playWhenReady = true
-            state.isPlaying = true
-            state.playbackState = Player.STATE_READY
-            state.listener?.onIsPlayingChanged(true)
-        }
-        every { player.pause() } answers {
-            state.playWhenReady = false
-            state.isPlaying = false
-            state.listener?.onIsPlayingChanged(false)
-        }
-        every { player.stop() } answers {
-            state.playWhenReady = false
-            state.isPlaying = false
-            state.playbackState = Player.STATE_IDLE
-            state.listener?.onPlaybackStateChanged(Player.STATE_IDLE)
-        }
-        every { player.clearMediaItems() } answers {
-            state.items.clear()
-        }
-        every { player.seekTo(any<Long>()) } answers {
-            state.positionMs = firstArg()
-        }
-        return player
+        return Proxy.newProxyInstance(
+            ExoPlayer::class.java.classLoader,
+            arrayOf(ExoPlayer::class.java),
+            handler
+        ) as ExoPlayer
     }
 
     private val testDispatcher = StandardTestDispatcher()
@@ -189,6 +226,7 @@ class PlaybackEngineGaplessCrossfadeTest {
         every { prefs.shuffleEnabled } returns shuffleFlow
         every { prefs.crossfadeDurationSec } returns crossfadeFlow
         every { prefs.audioQuality } returns qualityFlow
+        every { prefs.smartAutoplayEnabled } returns MutableStateFlow(false)
         coEvery { prefs.setShuffleEnabled(any()) } answers {
             shuffleFlow.value = firstArg()
         }
@@ -212,6 +250,12 @@ class PlaybackEngineGaplessCrossfadeTest {
             )
         }
 
+        val audioFocusManager = mockk<PlaybackAudioFocusManager>(relaxed = true).apply {
+            every { requestAudioFocus() } returns true
+            every { ensureAudioFocus() } returns true
+            every { isAudioFocusHeld } returns true
+        }
+
         engine = PlaybackEngine(
             context = context,
             playerSlotA = playerA,
@@ -228,7 +272,12 @@ class PlaybackEngineGaplessCrossfadeTest {
             preferences = prefs,
             networkQualityMonitor = netMonitor,
             lyricsRepository = null,
-            dispatchers = testDispatchers
+            dispatchers = testDispatchers,
+            audioFocusManager = audioFocusManager,
+            wakeLockManager = mockk(relaxed = true),
+            screenStateMonitor = mockk(relaxed = true),
+            diagnosticLogger = mockk(relaxed = true),
+            audioEffectsController = mockk(relaxed = true)
         )
     }
 

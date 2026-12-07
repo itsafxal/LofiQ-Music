@@ -19,6 +19,13 @@ import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.disabled
+import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.setProgress
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -79,6 +86,17 @@ fun RotaryKnob(
             modifier = Modifier
                 .size(size)
                 .clip(CircleShape)
+                .semantics {
+                    contentDescription = title
+                    stateDescription = subtitle
+                    progressBarRangeInfo = ProgressBarRangeInfo(value.coerceIn(0f, 1f), 0f..1f)
+                    if (!enabled) disabled()
+                    setProgress { target ->
+                        if (!enabled) return@setProgress false
+                        onValueChange(target.coerceIn(0f, 1f))
+                        true
+                    }
+                }
                 .pointerInput(enabled) {
                     if (!enabled) return@pointerInput
                     val widthPx = this.size.width.toFloat()

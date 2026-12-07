@@ -18,8 +18,11 @@ import com.lofiq.core.update.AppUpdateManager
 import dagger.hilt.android.HiltAndroidApp
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import okhttp3.OkHttpClient
 import javax.inject.Inject
 
 @HiltAndroidApp
@@ -33,6 +36,14 @@ class LofiQApp : Application(), ImageLoaderFactory {
 
     @Inject
     lateinit var libraryRepository: com.lofiq.data.repository.LibraryRepository
+
+    @Inject
+    lateinit var okHttpClient: dagger.Lazy<OkHttpClient>
+
+    @Inject
+    lateinit var resolutionCache: dagger.Lazy<com.lofiq.resolver.cache.ResolutionCache>
+
+    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     companion object {
         @Volatile
@@ -88,7 +99,7 @@ class LofiQApp : Application(), ImageLoaderFactory {
         })
 
         // Initialize non-critical background components asynchronously to prevent blocking Application.onCreate()
-        CoroutineScope(Dispatchers.IO).launch {
+        appScope.launch {
             // Initialize Firebase App Check with Play Integrity (Production) & Debug Provider (Development)
             runCatching {
                 FirebaseApp.initializeApp(this@LofiQApp)
@@ -128,14 +139,29 @@ class LofiQApp : Application(), ImageLoaderFactory {
                     libraryRepository = libraryRepository
                 )
             }
+
+            // Pre-initialize shared OkHttpClient, DNS resolution & ResolutionCache RAM warm-up off main thread
+            runCatching {
+                okHttpClient.get()
+                listOf("www.jiosaavn.com", "aac.saavncdn.com", "youtubei.googleapis.com").forEach { host ->
+                    runCatching { java.net.InetAddress.getByName(host) }
+                }
+            }
+            runCatching {
+                resolutionCache.get().prewarmMemoryFromDisk(limit = 40)
+            }
         }
 
         LofiQLogger.i(LofiQLogger.Category.APP, "LofiQ Application initialized")
     }
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     override fun newImageLoader(): ImageLoader {
         val isLowRam = DevicePerformanceManager.isLowRamDevice(this)
         return ImageLoader.Builder(this)
+            .okHttpClient { okHttpClient.get() }
+            .fetcherDispatcher(Dispatchers.IO.limitedParallelism(4))
+            .decoderDispatcher(Dispatchers.IO.limitedParallelism(2))
             .components {
                 add(LocalAudioArtworkFetcher.Factory(this@LofiQApp))
             }

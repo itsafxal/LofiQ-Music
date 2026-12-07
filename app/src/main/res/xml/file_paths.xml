@@ -5,6 +5,7 @@
     
     <!-- Scoped temporary app cache for sharing/exports -->
     <cache-path name="cache_files" path="cache" />
+    <cache-path name="shared_lyrics" path="shared_lyrics" />
     
     <!-- Scoped music download directories -->
     <external-files-path name="music_downloads" path="Music" />

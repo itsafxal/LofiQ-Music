@@ -4,7 +4,9 @@ import com.lofiq.auth.AuthRepository
 import com.lofiq.auth.AuthCryptoUtils
 import com.lofiq.core.common.DispatcherProvider
 import com.lofiq.core.common.LofiQLogger
+import com.lofiq.core.model.Album
 import com.lofiq.core.model.AudioQuality
+import com.lofiq.core.model.Playlist
 import com.lofiq.core.model.Song
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.*
@@ -26,6 +28,17 @@ data class ParsedPlaylist(
     val songCount: Int = 0
 )
 
+data class YtRadioPage(
+    val songs: List<Song>,
+    val continuationToken: String? = null,
+    val automixPlaylistId: String? = null
+)
+
+data class YtSearchSongPage(
+    val songs: List<Song>,
+    val continuationToken: String? = null
+)
+
 @Singleton
 class YouTubeMetadataProvider @Inject constructor(
     private val httpClient: OkHttpClient,
@@ -42,19 +55,33 @@ class YouTubeMetadataProvider @Inject constructor(
     private fun getClientCountry(): String = java.util.Locale.getDefault().country.takeIf { it.isNotBlank() } ?: "IN"
     private fun getClientLanguage(): String = java.util.Locale.getDefault().language.takeIf { it.isNotBlank() } ?: "en"
 
-    suspend fun searchSongs(query: String, limit: Int = 25): List<Song> = withContext(dispatchers.io) {
-        if (query.isBlank()) return@withContext emptyList()
-        LofiQLogger.i(LofiQLogger.Category.SEARCH, "Searching YouTube Music for: '$query'")
+    suspend fun searchSongs(query: String, limit: Int = 25): List<Song> =
+        searchSongsPaginated(query = query, limit = limit, continuationToken = null).songs
 
-        // 1. Try YouTube Music InnerTube Search API
+    suspend fun searchSongsPaginated(
+        query: String,
+        limit: Int = 25,
+        continuationToken: String? = null
+    ): YtSearchSongPage = withContext(dispatchers.io) {
+        if (continuationToken.isNullOrBlank() && query.isBlank()) return@withContext YtSearchSongPage(emptyList())
+        LofiQLogger.i(LofiQLogger.Category.SEARCH, "Searching YouTube Music for: '$query' cont=${!continuationToken.isNullOrBlank()}")
+
+        // 1. Try YouTube Music InnerTube Search API (with continuation support)
         try {
-            val innerTubeResults = searchInnerTube(query, limit).filter { isValidSong(it) }
-            if (innerTubeResults.isNotEmpty()) {
-                LofiQLogger.d(LofiQLogger.Category.SEARCH, "InnerTube returned ${innerTubeResults.size} songs")
-                return@withContext innerTubeResults
+            val page = searchInnerTubePaginated(query, limit, continuationToken)
+            val valid = page.songs.filter { isValidSong(it) }
+            if (valid.isNotEmpty() || !continuationToken.isNullOrBlank()) {
+                LofiQLogger.d(LofiQLogger.Category.SEARCH, "InnerTube returned ${valid.size} songs")
+                return@withContext YtSearchSongPage(valid, page.continuationToken)
             }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             LofiQLogger.w(LofiQLogger.Category.SEARCH, "InnerTube search failed: ${e.message}")
+        }
+
+        if (!continuationToken.isNullOrBlank()) {
+            return@withContext YtSearchSongPage(emptyList(), null)
         }
 
         // 2. Try Piped YouTube Music Search fallback (fast bounded mirrors with health tracking)
@@ -69,21 +96,24 @@ class YouTubeMetadataProvider @Inject constructor(
                     .header("User-Agent", "LofiQ/1.0")
                     .build()
 
-                val response = mirrorManager.fastMirrorClient.newCall(request).execute()
-                val latency = System.currentTimeMillis() - searchStart
-                if (response.isSuccessful) {
-                    val body = response.body?.string() ?: continue
-                    val songs = parsePipedSearchJson(body).filter { isValidSong(it) }
-                    if (songs.isNotEmpty()) {
-                        mirrorManager.recordSuccess(instance, latency, MirrorCapability.SEARCH)
-                        LofiQLogger.d(LofiQLogger.Category.SEARCH, "Piped instance $instance returned ${songs.size} songs in ${latency}ms")
-                        return@withContext songs.take(limit)
+                mirrorManager.fastMirrorClient.newCall(request).execute().use { response ->
+                    val latency = System.currentTimeMillis() - searchStart
+                    if (response.isSuccessful) {
+                        val body = response.body?.string() ?: ""
+                        val songs = parsePipedSearchJson(body).filter { isValidSong(it) }
+                        if (songs.isNotEmpty()) {
+                            mirrorManager.recordSuccess(instance, latency, MirrorCapability.SEARCH)
+                            LofiQLogger.d(LofiQLogger.Category.SEARCH, "Piped instance $instance returned ${songs.size} songs in ${latency}ms")
+                            return@withContext YtSearchSongPage(songs.take(limit), null)
+                        } else {
+                            mirrorManager.recordFailure(instance, "Empty search results", MirrorCapability.SEARCH)
+                        }
                     } else {
-                        mirrorManager.recordFailure(instance, "Empty search results", MirrorCapability.SEARCH)
+                        mirrorManager.recordFailure(instance, "HTTP ${response.code}", MirrorCapability.SEARCH)
                     }
-                } else {
-                    mirrorManager.recordFailure(instance, "HTTP ${response.code}", MirrorCapability.SEARCH)
                 }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
                 mirrorManager.recordFailure(instance, e.message, MirrorCapability.SEARCH)
                 LofiQLogger.w(LofiQLogger.Category.SEARCH, "Piped search failed on $instance: ${e.message}")
@@ -94,13 +124,43 @@ class YouTubeMetadataProvider @Inject constructor(
         try {
             val publicResults = searchPublicHtml(query, limit).filter { isValidSong(it) }
             if (publicResults.isNotEmpty()) {
-                return@withContext publicResults
+                return@withContext YtSearchSongPage(publicResults, null)
             }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             LofiQLogger.w(LofiQLogger.Category.SEARCH, "Public search fallback failed: ${e.message}")
         }
 
-        emptyList()
+        YtSearchSongPage(emptyList(), null)
+    }
+
+    suspend fun searchAlbums(query: String, limit: Int = 15): List<Album> = withContext(dispatchers.io) {
+        if (query.isBlank()) return@withContext emptyList()
+        try {
+            val root = executeInnerTubeSearch(query, params = "Eg-KAQwIABgBGAAgACgAMABqChAEEAMQCRAFEAo=")
+                ?: return@withContext emptyList()
+            parseInnerTubeAlbums(root).take(limit)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            LofiQLogger.w(LofiQLogger.Category.SEARCH, "YouTube album search failed: ${e.message}")
+            emptyList()
+        }
+    }
+
+    suspend fun searchPlaylists(query: String, limit: Int = 15): List<Playlist> = withContext(dispatchers.io) {
+        if (query.isBlank()) return@withContext emptyList()
+        try {
+            val root = executeInnerTubeSearch(query, params = "EgeKAQQoADgBagwQDhAKEAMQBRAJEAQ=")
+                ?: return@withContext emptyList()
+            parseInnerTubePlaylists(root).take(limit)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            LofiQLogger.w(LofiQLogger.Category.SEARCH, "YouTube playlist search failed: ${e.message}")
+            emptyList()
+        }
     }
 
     suspend fun getSearchSuggestions(query: String): List<String> = withContext(dispatchers.io) {
@@ -113,15 +173,18 @@ class YouTubeMetadataProvider @Inject constructor(
                 .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
                 .build()
 
-            val response = httpClient.newCall(request).execute()
-            if (response.isSuccessful) {
-                val body = response.body?.string() ?: return@withContext emptyList()
-                val rootArray = json.parseToJsonElement(body).jsonArray
-                if (rootArray.size >= 2) {
-                    val suggestions = rootArray[1].jsonArray.mapNotNull { it.jsonPrimitive.contentOrNull }
-                    return@withContext suggestions.take(10)
+            httpClient.newCall(request).execute().use { response ->
+                if (response.isSuccessful) {
+                    val body = response.body?.string() ?: return@withContext emptyList()
+                    val rootArray = json.parseToJsonElement(body).jsonArray
+                    if (rootArray.size >= 2) {
+                        val suggestions = rootArray[1].jsonArray.mapNotNull { it.jsonPrimitive.contentOrNull }
+                        return@withContext suggestions.take(10)
+                    }
                 }
             }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             LofiQLogger.w(LofiQLogger.Category.SEARCH, "Failed to get YouTube search suggestions: ${e.message}")
         }
@@ -147,12 +210,24 @@ class YouTubeMetadataProvider @Inject constructor(
     }
 
     /**
-     * Fetch radio recommendations based on seed video ID via InnerTube /next
+     * Fetch radio recommendations + InnerTube continuation token based on seed video ID or continuation token via /next.
      */
-    suspend fun fetchRadioSongs(videoId: String, limit: Int = 25): List<Song> = withContext(dispatchers.io) {
-        if (!isValidVideoId(videoId)) return@withContext emptyList()
+    suspend fun fetchRadioPage(
+        videoId: String,
+        continuationToken: String? = null,
+        playlistId: String? = null,
+        limit: Int = 25
+    ): YtRadioPage = withContext(dispatchers.io) {
+        if (!isValidVideoId(videoId)) return@withContext YtRadioPage(emptyList())
         try {
-            val url = "https://music.youtube.com/youtubei/v1/next?key=AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8&prettyPrint=false"
+            val encodedContinuation = continuationToken?.takeIf { it.isNotBlank() }?.let {
+                URLEncoder.encode(it, StandardCharsets.UTF_8.toString())
+            }
+            val url = if (encodedContinuation != null) {
+                "https://music.youtube.com/youtubei/v1/next?continuation=$encodedContinuation&key=AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8&prettyPrint=false"
+            } else {
+                "https://music.youtube.com/youtubei/v1/next?key=AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8&prettyPrint=false"
+            }
             val payload = buildJsonObject {
                 putJsonObject("context") {
                     putJsonObject("client") {
@@ -162,9 +237,13 @@ class YouTubeMetadataProvider @Inject constructor(
                         put("gl", getClientCountry())
                     }
                 }
-                put("videoId", videoId)
-                put("playlistId", "RDAMVM$videoId")
-                put("isAudioOnly", true)
+                if (!continuationToken.isNullOrBlank()) {
+                    put("continuation", continuationToken)
+                } else {
+                    put("videoId", videoId)
+                    put("playlistId", playlistId ?: "RDAMVM$videoId")
+                    put("isAudioOnly", true)
+                }
             }
 
             val reqBuilder = Request.Builder()
@@ -181,18 +260,74 @@ class YouTubeMetadataProvider @Inject constructor(
             authHeaders.forEach { (k, v) -> reqBuilder.header(k, v) }
 
             val response = httpClient.newCall(reqBuilder.build()).execute()
-            if (!response.isSuccessful) return@withContext emptyList()
+            if (!response.isSuccessful) return@withContext YtRadioPage(emptyList())
 
-            val body = response.body?.string() ?: return@withContext emptyList()
+            val body = response.body?.string() ?: return@withContext YtRadioPage(emptyList())
             val root = json.parseToJsonElement(body)
-            val songs = parseRadioPanelVideos(root)
-            if (songs.isNotEmpty()) {
-                return@withContext songs.filter { it.id != videoId }.take(limit)
+            var songs = parseRadioPanelVideos(root).filter { it.id != videoId && isValidSong(it) }
+            var nextToken = extractContinuationToken(root)
+            val automixId = extractAutomixPlaylistId(root)
+
+            // If initial panel is sparse (just seed or empty) and an automix playlistId was returned, follow automix once
+            if (songs.size <= 1 && continuationToken.isNullOrBlank() && playlistId == null && !automixId.isNullOrBlank()) {
+                val automixPage = fetchRadioPage(
+                    videoId = videoId,
+                    continuationToken = null,
+                    playlistId = automixId,
+                    limit = limit
+                )
+                if (automixPage.songs.isNotEmpty()) {
+                    songs = (songs + automixPage.songs).distinctBy { it.id }
+                    nextToken = automixPage.continuationToken ?: nextToken
+                }
             }
+
+            return@withContext YtRadioPage(
+                songs = songs.take(limit),
+                continuationToken = nextToken,
+                automixPlaylistId = automixId
+            )
         } catch (e: Exception) {
-            LofiQLogger.w(LofiQLogger.Category.PLAYBACK, "fetchRadioSongs failed for $videoId: ${e.message}")
+            LofiQLogger.w(LofiQLogger.Category.PLAYBACK, "fetchRadioPage failed for $videoId: ${e.message}")
         }
-        emptyList()
+        YtRadioPage(emptyList())
+    }
+
+    /**
+     * Fetch radio recommendations based on seed video ID via InnerTube /next
+     */
+    suspend fun fetchRadioSongs(videoId: String, limit: Int = 25): List<Song> {
+        return fetchRadioPage(videoId = videoId, limit = limit).songs
+    }
+
+    private fun extractAutomixPlaylistId(element: JsonElement): String? {
+        var playlistId: String? = null
+        fun traverse(el: JsonElement) {
+            if (playlistId != null) return
+            when (el) {
+                is JsonObject -> {
+                    val automix = el["automixPreviewVideoRenderer"]?.jsonObject
+                    if (automix != null) {
+                        val candidate = automix["content"]?.jsonObject
+                            ?.get("automixPlaylistVideoRenderer")?.jsonObject
+                            ?.get("navigationEndpoint")?.jsonObject
+                            ?.get("watchPlaylistEndpoint")?.jsonObject
+                            ?.get("playlistId")?.jsonPrimitive?.contentOrNull
+                        if (!candidate.isNullOrBlank()) {
+                            playlistId = candidate
+                            return
+                        }
+                    }
+                    for ((_, v) in el) traverse(v)
+                }
+                is JsonArray -> {
+                    for (item in el) traverse(item)
+                }
+                else -> {}
+            }
+        }
+        traverse(element)
+        return playlistId
     }
 
     /**
@@ -264,8 +399,18 @@ class YouTubeMetadataProvider @Inject constructor(
      * Fetch tracks inside a specific playlist with full continuation pagination
      */
     suspend fun fetchBrowsePlaylistSongs(playlistId: String, cookies: String? = null): List<Song> = withContext(dispatchers.io) {
-        val targetBrowseId = if (playlistId.startsWith("VL")) playlistId else "VL$playlistId"
+        val targetBrowseId = normalizePlaylistBrowseId(playlistId)
         fetchBrowseSongs(browseId = targetBrowseId, cookies = cookies, maxPages = 50)
+    }
+
+    internal fun normalizePlaylistBrowseId(rawPlaylistId: String): String {
+        val trimmed = rawPlaylistId.trim().removePrefix("yt_pl_")
+        if (trimmed.isBlank()) return trimmed
+        return when {
+            trimmed.startsWith("VL") -> trimmed
+            trimmed.startsWith("FEmusic_") -> trimmed
+            else -> "VL$trimmed"
+        }
     }
 
     /**
@@ -576,28 +721,32 @@ class YouTubeMetadataProvider @Inject constructor(
     }
 
     suspend fun fetchBrowseSongs(browseId: String, cookies: String? = null, maxPages: Int = 30): List<Song> = withContext(dispatchers.io) {
+        val normalizedBrowseId = when {
+            browseId.startsWith("RDCLAK") || browseId.startsWith("RDAT") || browseId.startsWith("PL") -> "VL$browseId"
+            else -> browseId
+        }
         val songs = mutableListOf<Song>()
         val seenTokens = mutableSetOf<String>()
         var continuationToken: String? = null
         var page = 0
 
-        val firstBody = executeBrowseRequest(browseId, cookies)
+        val firstBody = executeBrowseRequest(normalizedBrowseId, cookies)
         if (firstBody.isNotBlank()) {
             val root = json.parseToJsonElement(firstBody)
             val initialSongs = parseResponsiveListItemsToSongs(root).ifEmpty { parseRadioPanelVideos(root) }
             songs.addAll(initialSongs)
             continuationToken = extractContinuationToken(root)
-            LofiQLogger.i(LofiQLogger.Category.PLAYBACK, "[LIBRARY][YOUTUBE] Browse initial items=${initialSongs.size} browseId=$browseId continuation=${!continuationToken.isNullOrBlank()}")
+            LofiQLogger.i(LofiQLogger.Category.PLAYBACK, "[LIBRARY][YOUTUBE] Browse initial items=${initialSongs.size} browseId=$normalizedBrowseId continuation=${!continuationToken.isNullOrBlank()}")
             if (initialSongs.isEmpty() && firstBody.length < 5000) {
-                LofiQLogger.d(LofiQLogger.Category.PLAYBACK, "[LIBRARY][YOUTUBE] Browse body snippet ($browseId): ${firstBody.take(600)}")
+                LofiQLogger.d(LofiQLogger.Category.PLAYBACK, "[LIBRARY][YOUTUBE] Browse body snippet ($normalizedBrowseId): ${firstBody.take(600)}")
             }
         }
 
-        if (songs.isEmpty() && !cookies.isNullOrBlank()) {
-            val webFallback = fetchBrowseSongsViaWebClient(browseId, cookies)
+        if (songs.isEmpty()) {
+            val webFallback = fetchBrowseSongsViaWebClient(normalizedBrowseId, cookies)
             if (webFallback.isNotEmpty()) {
                 songs.addAll(webFallback)
-                LofiQLogger.i(LofiQLogger.Category.PLAYBACK, "[LIBRARY][YOUTUBE] Web client fallback items=${webFallback.size} browseId=$browseId")
+                LofiQLogger.i(LofiQLogger.Category.PLAYBACK, "[LIBRARY][YOUTUBE] Web client fallback items=${webFallback.size} browseId=$normalizedBrowseId")
             }
         }
 
@@ -1099,8 +1248,17 @@ class YouTubeMetadataProvider @Inject constructor(
         return result
     }
 
-    private fun searchInnerTube(query: String, limit: Int): List<Song> {
-        val url = "https://music.youtube.com/youtubei/v1/search?key=AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8&prettyPrint=false"
+    private fun executeInnerTubeSearch(
+        query: String,
+        params: String? = null,
+        continuationToken: String? = null
+    ): JsonElement? {
+        val base = "https://music.youtube.com/youtubei/v1/search?key=AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8&prettyPrint=false"
+        val url = if (!continuationToken.isNullOrBlank()) {
+            val encCont = URLEncoder.encode(continuationToken, StandardCharsets.UTF_8.toString())
+            "$base&continuation=$encCont"
+        } else base
+
         val payload = buildJsonObject {
             putJsonObject("context") {
                 putJsonObject("client") {
@@ -1110,8 +1268,12 @@ class YouTubeMetadataProvider @Inject constructor(
                     put("gl", getClientCountry())
                 }
             }
-            put("query", query)
-            put("params", "Eg-KAQwIARAAGAAgACgAMABqChAEEAMQCRAFEAo=") // Filter for songs/tracks
+            if (!continuationToken.isNullOrBlank()) {
+                put("continuation", continuationToken)
+            } else {
+                put("query", query)
+                if (!params.isNullOrBlank()) put("params", params)
+            }
         }
 
         val reqBuilder = Request.Builder()
@@ -1127,12 +1289,127 @@ class YouTubeMetadataProvider @Inject constructor(
         val authHeaders = authRepository?.getCachedAuthHeaders() ?: emptyMap()
         authHeaders.forEach { (k, v) -> reqBuilder.header(k, v) }
 
-        val response = httpClient.newCall(reqBuilder.build()).execute()
-        if (!response.isSuccessful) return emptyList()
+        httpClient.newCall(reqBuilder.build()).execute().use { response ->
+            if (!response.isSuccessful) return null
+            val body = response.body?.string() ?: return null
+            return json.parseToJsonElement(body)
+        }
+    }
 
-        val body = response.body?.string() ?: return emptyList()
-        val root = json.parseToJsonElement(body)
-        return parseResponsiveListItemsToSongs(root).take(limit)
+    private fun searchInnerTubePaginated(
+        query: String,
+        limit: Int,
+        continuationToken: String? = null
+    ): YtSearchSongPage {
+        val root = executeInnerTubeSearch(
+            query = query,
+            params = if (continuationToken.isNullOrBlank()) "Eg-KAQwIARAAGAAgACgAMABqChAEEAMQCRAFEAo=" else null,
+            continuationToken = continuationToken
+        ) ?: return YtSearchSongPage(emptyList(), null)
+        val songs = parseResponsiveListItemsToSongs(root).take(limit)
+        val nextToken = extractContinuationToken(root)?.takeIf { it != continuationToken }
+        return YtSearchSongPage(songs = songs, continuationToken = nextToken)
+    }
+
+    internal fun parseInnerTubeAlbums(root: JsonElement): List<Album> {
+        val items = extractResponsiveListItems(root) + extractTwoRowItems(root)
+        val albums = mutableListOf<Album>()
+        for (item in items) {
+            val navBrowseId = item["navigationEndpoint"]?.jsonObject
+                ?.get("browseEndpoint")?.jsonObject
+                ?.get("browseId")?.jsonPrimitive?.contentOrNull
+                ?: item["flexColumns"]?.jsonArray?.getOrNull(0)?.jsonObject
+                    ?.get("musicResponsiveListItemFlexColumnRenderer")?.jsonObject
+                    ?.get("text")?.jsonObject?.get("runs")?.jsonArray?.firstOrNull()?.jsonObject
+                    ?.get("navigationEndpoint")?.jsonObject?.get("browseEndpoint")?.jsonObject
+                    ?.get("browseId")?.jsonPrimitive?.contentOrNull
+                ?: item["title"]?.jsonObject?.get("runs")?.jsonArray?.firstOrNull()?.jsonObject
+                    ?.get("navigationEndpoint")?.jsonObject?.get("browseEndpoint")?.jsonObject
+                    ?.get("browseId")?.jsonPrimitive?.contentOrNull
+                ?: continue
+
+            if (!navBrowseId.startsWith("MPREb_") && !navBrowseId.startsWith("OLAK")) continue
+
+            val title = item["flexColumns"]?.jsonArray?.getOrNull(0)?.jsonObject
+                ?.get("musicResponsiveListItemFlexColumnRenderer")?.jsonObject
+                ?.get("text")?.jsonObject?.get("runs")?.jsonArray?.firstOrNull()?.jsonObject
+                ?.get("text")?.jsonPrimitive?.contentOrNull
+                ?: item["title"]?.jsonObject?.get("runs")?.jsonArray?.firstOrNull()?.jsonObject
+                    ?.get("text")?.jsonPrimitive?.contentOrNull
+                ?: continue
+
+            val runs = item["flexColumns"]?.jsonArray?.getOrNull(1)?.jsonObject
+                ?.get("musicResponsiveListItemFlexColumnRenderer")?.jsonObject
+                ?.get("text")?.jsonObject?.get("runs")?.jsonArray
+                ?: item["subtitle"]?.jsonObject?.get("runs")?.jsonArray
+            val (parsedArtist, parsedYearOrAlbum, _) = extractMetadataFromRuns(runs, 0L)
+            val yearMatch = Regex("""\b(19\d{2}|20\d{2})\b""").find(
+                runs?.joinToString(" ") { it.jsonObject["text"]?.jsonPrimitive?.contentOrNull.orEmpty() }.orEmpty()
+            )?.value ?: if (parsedYearOrAlbum.matches(Regex("""^\d{4}$"""))) parsedYearOrAlbum else ""
+
+            val thumbs = (item["thumbnail"]?.jsonObject ?: item["thumbnailRenderer"]?.jsonObject)
+                ?.get("musicThumbnailRenderer")?.jsonObject
+                ?.get("thumbnail")?.jsonObject
+                ?.get("thumbnails")?.jsonArray
+                ?: item["thumbnail"]?.jsonObject?.get("thumbnails")?.jsonArray
+            val rawArt = thumbs?.lastOrNull()?.jsonObject?.get("url")?.jsonPrimitive?.contentOrNull.orEmpty()
+            val highRes = com.lofiq.core.common.ArtworkUtils.getHighResArtworkUrl(rawArt)
+
+            albums.add(
+                Album(
+                    id = navBrowseId,
+                    title = decodeHtml(title),
+                    artist = decodeHtml(parsedArtist).takeIf { it != "YouTube Music Artist" } ?: "",
+                    artworkUrl = highRes.ifBlank { rawArt },
+                    year = yearMatch
+                )
+            )
+        }
+        return albums.distinctBy { it.id }
+    }
+
+    internal fun parseInnerTubePlaylists(root: JsonElement): List<Playlist> {
+        val fromTwoRow = parseTwoRowPlaylists(root)
+        val items = extractResponsiveListItems(root)
+        val fromList = mutableListOf<Playlist>()
+        for (item in items) {
+            val browseId = item["navigationEndpoint"]?.jsonObject
+                ?.get("browseEndpoint")?.jsonObject
+                ?.get("browseId")?.jsonPrimitive?.contentOrNull
+                ?: continue
+            if (!browseId.startsWith("VL") && !browseId.startsWith("PL") && !browseId.startsWith("RDCLAK")) continue
+            val title = item["flexColumns"]?.jsonArray?.getOrNull(0)?.jsonObject
+                ?.get("musicResponsiveListItemFlexColumnRenderer")?.jsonObject
+                ?.get("text")?.jsonObject?.get("runs")?.jsonArray?.firstOrNull()?.jsonObject
+                ?.get("text")?.jsonPrimitive?.contentOrNull ?: continue
+            val subRuns = item["flexColumns"]?.jsonArray?.getOrNull(1)?.jsonObject
+                ?.get("musicResponsiveListItemFlexColumnRenderer")?.jsonObject
+                ?.get("text")?.jsonObject?.get("runs")?.jsonArray
+            val desc = subRuns?.joinToString("") { it.jsonObject["text"]?.jsonPrimitive?.contentOrNull.orEmpty() }.orEmpty()
+            val thumbs = item["thumbnail"]?.jsonObject
+                ?.get("musicThumbnailRenderer")?.jsonObject
+                ?.get("thumbnail")?.jsonObject
+                ?.get("thumbnails")?.jsonArray
+            val rawArt = thumbs?.lastOrNull()?.jsonObject?.get("url")?.jsonPrimitive?.contentOrNull.orEmpty()
+            val highRes = com.lofiq.core.common.ArtworkUtils.getHighResArtworkUrl(rawArt)
+            fromList.add(
+                Playlist(
+                    id = browseId.removePrefix("VL"),
+                    name = decodeHtml(title),
+                    description = decodeHtml(desc),
+                    artworkUrl = highRes.ifBlank { rawArt }
+                )
+            )
+        }
+        return (fromTwoRow.map {
+            Playlist(
+                id = it.id,
+                name = it.title,
+                description = it.description,
+                artworkUrl = com.lofiq.core.common.ArtworkUtils.getHighResArtworkUrl(it.artworkUrl).ifBlank { it.artworkUrl },
+                songCount = it.songCount
+            )
+        } + fromList).distinctBy { it.id }
     }
 
     private fun parsePipedSearchJson(jsonStr: String): List<Song> {
@@ -1184,37 +1461,38 @@ class YouTubeMetadataProvider @Inject constructor(
             .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
             .build()
 
-        val response = httpClient.newCall(request).execute()
-        if (!response.isSuccessful) return emptyList()
+        httpClient.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) return emptyList()
 
-        val html = response.body?.string() ?: return emptyList()
-        val songs = mutableListOf<Song>()
+            val html = response.body?.string() ?: return emptyList()
+            val songs = mutableListOf<Song>()
 
-        val pattern = Pattern.compile(""""videoId":"([a-zA-Z0-9_-]{11})".*?"title":\{"runs":\[\{"text":"([^"]+)"\}].*?"ownerText":\{"runs":\[\{"text":"([^"]+)"\}]""")
-        val matcher = pattern.matcher(html)
-        var count = 0
-        while (matcher.find() && count < limit) {
-            val videoId = matcher.group(1) ?: continue
-            val title = matcher.group(2) ?: "Unknown Title"
-            val artist = matcher.group(3) ?: "Unknown Artist"
+            val pattern = Pattern.compile(""""videoId":"([a-zA-Z0-9_-]{11})".*?"title":\{"runs":\[\{"text":"([^"]+)"\}].*?"ownerText":\{"runs":\[\{"text":"([^"]+)"\}]""")
+            val matcher = pattern.matcher(html)
+            var count = 0
+            while (matcher.find() && count < limit) {
+                val videoId = matcher.group(1) ?: continue
+                val title = matcher.group(2) ?: "Unknown Title"
+                val artist = matcher.group(3) ?: "Unknown Artist"
 
-            val highResUrl = com.lofiq.core.common.ArtworkUtils.getHighResArtworkUrl("https://i.ytimg.com/vi/$videoId/sddefault.jpg", videoId)
-            songs.add(
-                Song(
-                    id = videoId,
-                    title = decodeHtml(title),
-                    artist = decodeHtml(artist),
-                    album = "",
-                    durationSeconds = 0L,
-                    artworkUrl = highResUrl,
-                    highResArtworkUrl = highResUrl,
-                    providerId = "youtube",
-                    quality = AudioQuality.HIGH
+                val highResUrl = com.lofiq.core.common.ArtworkUtils.getHighResArtworkUrl("https://i.ytimg.com/vi/$videoId/sddefault.jpg", videoId)
+                songs.add(
+                    Song(
+                        id = videoId,
+                        title = decodeHtml(title),
+                        artist = decodeHtml(artist),
+                        album = "",
+                        durationSeconds = 0L,
+                        artworkUrl = highResUrl,
+                        highResArtworkUrl = highResUrl,
+                        providerId = "youtube",
+                        quality = AudioQuality.HIGH
+                    )
                 )
-            )
-            count++
+                count++
+            }
+            return songs
         }
-        return songs
     }
 
     private fun parseDurationStringToSeconds(durationStr: String): Long {

@@ -55,28 +55,34 @@ class YouTubeResolver private constructor(
         return request.providerHint == null || request.providerHint == providerId || request.providerHint == "spotify" || request.songTitle.isNotBlank()
     }
 
+    private data class CandidateRef(
+        val videoId: String,
+        val title: String,
+        val artist: String
+    )
+
     override suspend fun resolve(request: ResolveRequest): ResolutionResult {
         LofiQLogger.i(LofiQLogger.Category.RESOLVER, "YouTubeResolver: resolving request for '${request.songTitle}' [id: ${request.songId}]")
 
-        val candidateIds = mutableListOf<String>()
+        val candidates = mutableListOf<CandidateRef>()
 
-        // Check if songId is already a valid 11-char YouTube video ID
-        val isDirectVideoId = request.songId.length == 11 && !request.songId.contains(" ")
-        if (isDirectVideoId) {
-            candidateIds.add(request.songId)
+        // Check if songId is a direct 11-char YouTube video ID (raw or yt_-prefixed)
+        val directVideoId = TrackIdentityMatcher.extractYouTubeVideoId(request.songId)
+        if (directVideoId != null) {
+            candidates.add(CandidateRef(directVideoId, request.songTitle, request.artistName))
         }
 
         // Search candidates by title and artist if needed
         val query = "${request.songTitle} ${request.artistName}".trim()
-        if (candidateIds.isEmpty() && query.isNotBlank()) {
-            searchAndAddCandidates(query, request, candidateIds)
+        if (candidates.isEmpty() && query.isNotBlank()) {
+            searchAndAddCandidates(query, request, candidates)
         }
-        if (candidateIds.isEmpty() && query.isNotBlank()) {
+        if (candidates.isEmpty() && query.isNotBlank()) {
             val fallbackQuery = "$query official audio".trim()
-            searchAndAddCandidates(fallbackQuery, request, candidateIds)
+            searchAndAddCandidates(fallbackQuery, request, candidates)
         }
 
-        if (candidateIds.isEmpty()) {
+        if (candidates.isEmpty()) {
             throw ResolverException.SourceUnavailable(
                 request.songId,
                 "No YouTube audio match found matching identity for: '${request.songTitle}' by '${request.artistName}'"
@@ -85,13 +91,14 @@ class YouTubeResolver private constructor(
 
         var lastException: Exception? = null
         var index = 0
-        while (index < candidateIds.size && index < 3) {
-            val candidateId = candidateIds[index]
+        while (index < candidates.size && index < 3) {
+            val candidateRef = candidates[index]
+            val candidateId = candidateRef.videoId
             try {
                 val updatedRequest = request.copy(songId = candidateId)
-                val result = kotlinx.coroutines.withTimeoutOrNull(7500L) {
+                val result = kotlinx.coroutines.withTimeoutOrNull(6_000L) {
                     streamExtractor.extractAudioStream(updatedRequest)
-                } ?: throw ResolverException.Timeout(7500L)
+                } ?: throw ResolverException.Timeout(6_000L)
 
                 // Verify candidate stream reaches valid playable audio before returning
                 if (streamValidator != null) {
@@ -105,16 +112,19 @@ class YouTubeResolver private constructor(
                 }
 
                 LofiQLogger.i(LofiQLogger.Category.RESOLVER, "YouTubeResolver successfully resolved candidate $candidateId for '${request.songTitle}'")
-                return result
+                return result.copy(
+                    resolvedTitle = result.resolvedTitle.ifBlank { candidateRef.title },
+                    resolvedArtist = result.resolvedArtist.ifBlank { candidateRef.artist }
+                )
             } catch (e: Exception) {
                 lastException = e
                 LofiQLogger.w(LofiQLogger.Category.RESOLVER, "Candidate $candidateId failed: ${e.message}, trying next candidate...")
 
-                // If direct video ID candidate failed and no fallback candidates were fetched yet, search now
-                if (candidateIds.size <= 1 && query.isNotBlank()) {
-                    searchAndAddCandidates(query, request, candidateIds)
-                    if (candidateIds.size <= 1) {
-                        searchAndAddCandidates("$query official audio", request, candidateIds)
+                // If direct video ID candidate failed and fallback search is allowed, search strictly via identity verification
+                if (candidates.size <= 1 && request.allowFallback && query.isNotBlank()) {
+                    searchAndAddCandidates(query, request, candidates)
+                    if (candidates.size <= 1) {
+                        searchAndAddCandidates("$query official audio", request, candidates)
                     }
                 }
             }
@@ -130,7 +140,7 @@ class YouTubeResolver private constructor(
     private suspend fun searchAndAddCandidates(
         query: String,
         request: ResolveRequest,
-        candidateIds: MutableList<String>
+        candidates: MutableList<CandidateRef>
     ) {
         if (query.isBlank()) return
         val searchResults = try {
@@ -139,12 +149,11 @@ class YouTubeResolver private constructor(
             emptyList()
         }
 
-        val userWantsKaraoke = request.songTitle.contains("karaoke", ignoreCase = true) ||
-                request.songTitle.contains("instrumental", ignoreCase = true)
+        val userWantsSpecialVersion = TrackIdentityMatcher.userRequestsSpecialVersion(request.songTitle)
 
         // Strictly validate candidate identity against the requested track
         val validCandidates = searchResults.filter { candidate ->
-            userWantsKaraoke || !TrackIdentityMatcher.isKaraokeOrIncompatibleTrack(candidate.title, candidate.artist)
+            userWantsSpecialVersion || !TrackIdentityMatcher.isKaraokeOrIncompatibleTrack(candidate.title, candidate.artist)
         }.mapNotNull { candidate ->
             val eval = com.lofiq.resolver.core.TrackIdentityMatcher.evaluate(
                 requestedTitle = request.songTitle,
@@ -157,12 +166,15 @@ class YouTubeResolver private constructor(
                     artist = candidate.artist,
                     album = candidate.album,
                     durationSeconds = candidate.durationSeconds,
-                    channelName = candidate.artist
+                    channelName = candidate.artist,
+                    language = candidate.language
                 ),
+                requestedLanguage = request.language,
                 requestedAlbum = request.albumName
             )
             if (eval.isAccepted) {
-                Pair(candidate.id, eval.matchScore)
+                val canonicalVideoId = TrackIdentityMatcher.extractYouTubeVideoId(candidate.id) ?: candidate.id
+                CandidateRef(canonicalVideoId, candidate.title, candidate.artist) to eval.matchScore
             } else {
                 LofiQLogger.d(
                     LofiQLogger.Category.RESOLVER,
@@ -172,9 +184,9 @@ class YouTubeResolver private constructor(
             }
         }.sortedByDescending { it.second }
 
-        validCandidates.forEach { (candId, _) ->
-            if (!candidateIds.contains(candId)) {
-                candidateIds.add(candId)
+        validCandidates.forEach { (candRef, _) ->
+            if (candidates.none { it.videoId == candRef.videoId }) {
+                candidates.add(candRef)
             }
         }
     }

@@ -19,6 +19,7 @@ import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import com.lofiq.ui.components.glass.ApplyDialogWindowBackdropBlur
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -185,8 +186,8 @@ fun ProfileScreen(
 
             MonoMenuItem(
                 icon = Icons.Rounded.Palette,
-                title = "Appearance & Themes",
-                subtitle = "App icon & branding, player poster & Liquid Glass UI",
+                title = "App Icon & Color",
+                subtitle = "Launcher icon and accent color",
                 onClick = {
                     haptics.play(Haptic.Tap)
                     onNavigateToAppearance()
@@ -340,6 +341,7 @@ fun ProfileScreen(
                     }
                 },
                 title = {
+                    ApplyDialogWindowBackdropBlur()
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(
                             imageVector = Icons.Rounded.RocketLaunch,
@@ -516,7 +518,10 @@ fun ProfileScreen(
         if (showQualityDialog) {
             AlertDialog(
                 onDismissRequest = { showQualityDialog = false },
-                title = { Text("Select Streaming Quality", color = AccentWhite, fontWeight = FontWeight.Bold) },
+                title = {
+                    ApplyDialogWindowBackdropBlur()
+                    Text("Select Streaming Quality", color = AccentWhite, fontWeight = FontWeight.Bold)
+                },
                 text = {
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         AudioQuality.entries.forEach { quality ->
@@ -604,6 +609,7 @@ fun ProfileScreen(
             AlertDialog(
                 onDismissRequest = { showYouTubeMusicDialog = false },
                 title = {
+                    ApplyDialogWindowBackdropBlur()
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
@@ -866,6 +872,7 @@ fun ProfileScreen(
             AlertDialog(
                 onDismissRequest = { showSignOutConfirm = false },
                 title = {
+                    ApplyDialogWindowBackdropBlur()
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(
                             imageVector = Icons.AutoMirrored.Rounded.Logout,
