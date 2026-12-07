@@ -23,8 +23,8 @@
 ## 2. Final Artifact & Cryptographic Verification (`VERIFIED`)
 
 - **Canonical APK**: [`web/downloads/LofiQ.apk`](file:///c:/Users/Afsal%20Hashim/Desktop/LofiQ-Music/web/downloads/LofiQ.apk)
-- **File Size**: `9,012,700` bytes (`8.60 MB`)
-- **APK SHA-256**: `269377e7b89549089e92ef56c9469151291cf2adf844cf27ea33b8ce8a274252`
+- **File Size**: `9,012,697` bytes (`8.60 MB`)
+- **APK SHA-256**: `8bcc50680c943272184b72dec6eac15e0672312b143386c3fe128cd72149834c`
 - **APK Metadata**: `com.sargamify.app` · `versionCode = 76` · `versionName = "2.0.1"`
 - **Signature Schemes**: `V1 = true`, `V2 = true`, `V3 = true` (`CN=LofiQ Music, OU=Mobile Engineering, O=Sargamify, L=Kerala, ST=KL, C=IN`, Cert SHA-256 `9b327e56f77912c15438c7087de424052098fe90142d01484056e446e2a941a8`)
 

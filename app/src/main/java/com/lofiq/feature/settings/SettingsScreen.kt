@@ -167,8 +167,6 @@ fun SettingsScreen(
     onNavigateBack: (() -> Unit)? = null,
     onNavigateToEqualizer: () -> Unit = {},
     onNavigateToLocalMusic: () -> Unit = {},
-    @Suppress("UNUSED_PARAMETER")
-    onNavigateToDiagnostics: () -> Unit = {},
     onNavigateToAppearance: () -> Unit = {},
     onNavigateToSeekbarStyle: () -> Unit = {},
     onNavigateToMusicPreferences: () -> Unit = {},

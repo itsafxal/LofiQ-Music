@@ -102,7 +102,7 @@ class AuthWebViewPolicyAndLoggingTest {
 
         val devScreen = File(root, "app/src/main/java/com/lofiq/feature/developer/DeveloperScreen.kt").readText()
         assertFalse("Hardcoded passcode dialog must be removed", devScreen.contains("6-digit PIN"))
-        assertTrue("Diagnostics tap must check BuildConfig.DEBUG", devScreen.contains("BuildConfig.DEBUG"))
+        assertFalse("Admin diagnostics tap trigger must be removed", devScreen.contains("onNavigateToDiagnostics"))
 
         val manifest = File(root, "app/src/main/AndroidManifest.xml").readText()
         assertTrue(manifest.contains("FileProvider") && manifest.contains("android:exported=\"false\""))

@@ -60,7 +60,6 @@ private val GrayscaleFilter = ColorFilter.colorMatrix(ColorMatrix().apply { setT
 fun ProfileScreen(
     onNavigateBack: () -> Unit = {},
     onNavigateToEqualizer: () -> Unit = {},
-    onNavigateToDiagnostics: () -> Unit = {},
     onNavigateToLocalMusic: () -> Unit = {},
     onNavigateToAppearance: () -> Unit = {},
     onNavigateToDeveloper: () -> Unit = {},
@@ -266,7 +265,7 @@ fun ProfileScreen(
             // ==========================================
             MonoSectionHeader("ABOUT LOFIQ")
 
-            // App Card with Monochrome Logo (Tapping 7 times unlocks Admin Resolver Diagnostics)
+            // App Card with Monochrome Logo
             val isLiquidGlass = LocalLiquidGlassEnabled.current
             Surface(
                 modifier = Modifier

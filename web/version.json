@@ -5,7 +5,7 @@
   "releaseDate": "2026-12-07",
   "apkUrl": "/downloads/LofiQ.apk",
   "apkSize": "8.6 MB",
-  "checksum": "269377e7b89549089e92ef56c9469151291cf2adf844cf27ea33b8ce8a274252",
+  "checksum": "8bcc50680c943272184b72dec6eac15e0672312b143386c3fe128cd72149834c",
   "releaseNotes": [
     "🚀 Official Production Release (V2.0.1 - Build 76)",
     "🎵 Recently Played Carousel Fix: Resolved Material 3 Multi-Browse Carousel freezing at 1–2 cards on live track additions and expanded Home shelf capacity to 16 distinct songs.",
@@ -20,7 +20,7 @@
     "releaseDate": "2026-12-07",
     "apkUrl": "/downloads/LofiQ.apk",
     "apkSize": "8.6 MB",
-    "checksum": "269377e7b89549089e92ef56c9469151291cf2adf844cf27ea33b8ce8a274252",
+    "checksum": "8bcc50680c943272184b72dec6eac15e0672312b143386c3fe128cd72149834c",
     "releaseNotes": [
       "🚀 Official Production Release (V2.0.1 - Build 76)",
       "🎵 Recently Played Carousel Fix: Resolved Material 3 Multi-Browse Carousel freezing at 1–2 cards on live track additions and expanded Home shelf capacity to 16 distinct songs.",
@@ -28,7 +28,7 @@
       "🎞️ Material 3 Variable-Width Recently Played Carousel & 120Hz Adaptive Liquid Glass UI.",
       "🔒 Strict Song Identity, Language-Locked Autoplay & Authentic V1/V2/V3 Signing."
     ],
-    "apkSizeBytes": 9012700
+    "apkSizeBytes": 9012697
   },
   "windows": {
     "versionName": "1.0.5",
@@ -63,5 +63,5 @@
       "⌨️ Windows System Media Transport Controls (SMTC), Hardware Media Keys & LRCLIB Lyrics"
     ]
   },
-  "apkSizeBytes": 9012700
+  "apkSizeBytes": 9012697
 }

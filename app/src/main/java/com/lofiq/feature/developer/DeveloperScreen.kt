@@ -37,7 +37,6 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.lofiq.BuildConfig
 import com.lofiq.R
 import com.lofiq.ui.haptics.Haptic
 import com.lofiq.ui.haptics.rememberHaptics
@@ -51,7 +50,6 @@ private val MonochromeBorder = Color.White.copy(alpha = 0.08f)
 @Composable
 fun DeveloperScreen(
     onNavigateBack: () -> Unit,
-    onNavigateToDiagnostics: (() -> Unit)? = null,
     hasActiveSong: Boolean = false,
     modifier: Modifier = Modifier
 ) {
@@ -59,9 +57,6 @@ fun DeveloperScreen(
     val haptics = rememberHaptics()
     val isLiquidGlass = LocalLiquidGlassEnabled.current
     val brandColor = LocalBrandColor.current
-
-    var adminTapCount by remember { mutableIntStateOf(0) }
-    var lastTapTime by remember { mutableLongStateOf(0L) }
 
     BackHandler {
         onNavigateBack()
@@ -405,28 +400,11 @@ fun DeveloperScreen(
 
             // ==========================================
             // ABOUT LOFIQ ARCHITECTURE CARD
-            // Privileged engine diagnostics remain strictly confined to DEBUG builds (no hardcoded PIN).
             // ==========================================
             Surface(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(18.dp))
-                    .let { baseModifier ->
-                        if (BuildConfig.DEBUG && onNavigateToDiagnostics != null) {
-                            baseModifier.clickable {
-                                val now = System.currentTimeMillis()
-                                adminTapCount = if (now - lastTapTime > 3000) 1 else adminTapCount + 1
-                                lastTapTime = now
-                                if (adminTapCount >= 7) {
-                                    haptics.play(Haptic.ToggleOn)
-                                    adminTapCount = 0
-                                    onNavigateToDiagnostics.invoke()
-                                }
-                            }
-                        } else {
-                            baseModifier
-                        }
-                    },
+                    .clip(RoundedCornerShape(18.dp)),
                 shape = RoundedCornerShape(18.dp),
                 color = if (isLiquidGlass) LiquidGlassTokens.CardGlassFill else MonochromeCard,
                 border = if (isLiquidGlass) LiquidGlassTokens.specularBorderStroke() else BorderStroke(1.dp, MonochromeBorder)

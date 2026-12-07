@@ -89,7 +89,6 @@ class AdaptiveNavigationControllerTest {
             "app_icon_theme",
             "equalizer",
             "local_music",
-            "resolver_diagnostics",
             "explore"
         ).forEach { route ->
             controller.updateEnvironment(route = route, fullPlayerVisible = false, imeVisible = false)

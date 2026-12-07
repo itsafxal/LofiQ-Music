@@ -438,8 +438,8 @@ To protect against edge CDN outages or regional network restrictions, LofiQ feat
 | **Android `versionName`** | `2.0.1` |
 | **Android `versionCode`** | `76` |
 | **Package ID (`applicationId`)** | `com.sargamify.app` |
-| **SHA-256 Checksum** | `269377e7b89549089e92ef56c9469151291cf2adf844cf27ea33b8ce8a274252` |
-| **APK File Size** | `8.6 MB` (`9,012,700 bytes`) |
+| **SHA-256 Checksum** | `8bcc50680c943272184b72dec6eac15e0672312b143386c3fe128cd72149834c` |
+| **APK File Size** | `8.6 MB` (`9,012,697 bytes`) |
 | **Release Date** | December 2026 |
 
 ### 🚀 What's New in V2.0.0

@@ -667,7 +667,6 @@ fun MainScreen(
                         }
                     },
                     onNavigateToEqualizer = { navController.navigate("equalizer") },
-                    onNavigateToDiagnostics = { navController.navigate("resolver_diagnostics") },
                     onNavigateToLocalMusic = { navController.navigate("local_music") },
                     onNavigateToAppearance = { navController.navigate("app_icon_theme") },
                     onNavigateToDeveloper = { navController.navigate("developer") },
@@ -696,7 +695,6 @@ fun MainScreen(
                     onNavigateBack = { navController.popBackStack() },
                     onNavigateToEqualizer = { navController.navigate("equalizer") },
                     onNavigateToLocalMusic = { navController.navigate("local_music") },
-                    onNavigateToDiagnostics = { navController.navigate("resolver_diagnostics") },
                     onNavigateToAppearance = { navController.navigate("app_icon_theme") },
                     onNavigateToSeekbarStyle = { navController.navigate("seekbar_style") },
                     onNavigateToMusicPreferences = { navController.navigate("music_preferences") },
@@ -717,9 +715,6 @@ fun MainScreen(
             composable("developer") {
                 DeveloperScreen(
                     onNavigateBack = { navController.popBackStack() },
-                    onNavigateToDiagnostics = if (com.lofiq.BuildConfig.DEBUG) {
-                        { navController.navigate("resolver_diagnostics") }
-                    } else null,
                     hasActiveSong = currentSong != null
                 )
             }
@@ -747,19 +742,6 @@ fun MainScreen(
                     playbackEngine = playbackEngine,
                     onNavigateBack = { navController.popBackStack() }
                 )
-            }
-            composable("resolver_diagnostics") {
-                if (com.lofiq.BuildConfig.DEBUG) {
-                    androidx.media3.common.util.UnstableApi::class.java.let {
-                        com.lofiq.feature.debug.ResolverDiagnosticsScreen(
-                            onNavigateBack = { navController.popBackStack() }
-                        )
-                    }
-                } else {
-                    LaunchedEffect(Unit) {
-                        navController.popBackStack()
-                    }
-                }
             }
         }
         } // End Shared Level A Backdrop Source
