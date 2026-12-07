@@ -255,7 +255,7 @@ jobs:
             - **Windows Integration:** Windows System Media Transport Controls (SMTC) & Hardware Media Key listeners.
 
             ### 🌐 Official Distribution Portals
-            - Primary Portal: https://lofiq-web.vercel.app/
+            - Primary Portal: https://www.lofiq.in/
             - Backup Mirror: https://mybackuplofiq.netlify.app/
           files: |
             desktop/build/installer/LofiQ-*-Windows-Setup.exe

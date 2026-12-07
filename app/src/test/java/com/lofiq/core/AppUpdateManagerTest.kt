@@ -56,7 +56,7 @@ class AppUpdateManagerTest {
             "versionCode": 65,
             "versionName": "1.0.2",
             "releaseDate": "2026-11-03",
-            "apkUrl": "https://lofiq-web.vercel.app/downloads/LofiQ.apk",
+            "apkUrl": "https://www.lofiq.in/downloads/LofiQ.apk",
             "apkSize": "25 MB",
             "checksum": "$sampleChecksum",
             "releaseNotes": ["Test release notes primary"]
@@ -189,7 +189,7 @@ class AppUpdateManagerTest {
 
         val client = createMockClient { req ->
             val url = req.url.toString()
-            if (url.contains("lofiq-web.vercel.app")) {
+            if (url.contains("www.lofiq.in")) {
                 primaryHit = true
                 jsonResponse(req, validPrimaryJson)
             } else if (url.contains("mybackuplofiq.netlify.app")) {
@@ -220,7 +220,7 @@ class AppUpdateManagerTest {
 
         val client = createMockClient { req ->
             val url = req.url.toString()
-            if (url.contains("lofiq-web.vercel.app")) {
+            if (url.contains("www.lofiq.in")) {
                 primaryHit = true
                 throw SocketTimeoutException("Primary connection timed out")
             } else if (url.contains("mybackuplofiq.netlify.app")) {
@@ -250,9 +250,9 @@ class AppUpdateManagerTest {
 
         val client = createMockClient { req ->
             val url = req.url.toString()
-            if (url.contains("lofiq-web.vercel.app")) {
+            if (url.contains("www.lofiq.in")) {
                 primaryHit = true
-                throw UnknownHostException("Unable to resolve host: lofiq-web.vercel.app")
+                throw UnknownHostException("Unable to resolve host: www.lofiq.in")
             } else if (url.contains("mybackuplofiq.netlify.app")) {
                 secondaryHit = true
                 jsonResponse(req, validSecondaryJson)
@@ -279,7 +279,7 @@ class AppUpdateManagerTest {
 
         val client = createMockClient { req ->
             val url = req.url.toString()
-            if (url.contains("lofiq-web.vercel.app")) {
+            if (url.contains("www.lofiq.in")) {
                 primaryHit = true
                 jsonResponse(req, "Service Unavailable", 503, "Service Unavailable")
             } else if (url.contains("mybackuplofiq.netlify.app")) {
@@ -316,7 +316,7 @@ class AppUpdateManagerTest {
 
         val client = createMockClient { req ->
             val url = req.url.toString()
-            if (url.contains("lofiq-web.vercel.app")) {
+            if (url.contains("www.lofiq.in")) {
                 throw SocketTimeoutException("Primary timed out")
             } else if (url.contains("mybackuplofiq.netlify.app")) {
                 jsonResponse(req, staleSecondaryJson)
@@ -359,7 +359,7 @@ class AppUpdateManagerTest {
 
         val client = createMockClient { req ->
             val url = req.url.toString()
-            if (url.contains("lofiq-web.vercel.app")) {
+            if (url.contains("www.lofiq.in")) {
                 throw SocketTimeoutException("Primary timed out")
             } else if (url.contains("mybackuplofiq.netlify.app")) {
                 jsonResponse(req, newerSecondaryJson)
@@ -386,7 +386,7 @@ class AppUpdateManagerTest {
 
         val client = createMockClient { req ->
             val url = req.url.toString()
-            if (url.contains("lofiq-web.vercel.app")) {
+            if (url.contains("www.lofiq.in")) {
                 primaryHit = true
                 jsonResponse(req, "Not Found", 404, "Not Found")
             } else if (url.contains("mybackuplofiq.netlify.app")) {
@@ -412,7 +412,7 @@ class AppUpdateManagerTest {
 
         val client = createMockClient { req ->
             val url = req.url.toString()
-            if (url.contains("lofiq-web.vercel.app")) {
+            if (url.contains("www.lofiq.in")) {
                 primaryHit = true
                 jsonResponse(req, "Forbidden", 403, "Forbidden")
             } else if (url.contains("mybackuplofiq.netlify.app")) {
@@ -438,7 +438,7 @@ class AppUpdateManagerTest {
 
         val client = createMockClient { req ->
             val url = req.url.toString()
-            if (url.contains("lofiq-web.vercel.app")) {
+            if (url.contains("www.lofiq.in")) {
                 primaryHit = true
                 jsonResponse(req, "{ malformed json }")
             } else if (url.contains("mybackuplofiq.netlify.app")) {
@@ -469,7 +469,7 @@ class AppUpdateManagerTest {
 
         val client = createMockClient { req ->
             val url = req.url.toString()
-            if (url.contains("lofiq-web.vercel.app")) {
+            if (url.contains("www.lofiq.in")) {
                 jsonResponse(req, badJson)
             } else if (url.contains("mybackuplofiq.netlify.app")) {
                 secondaryHit = true
@@ -564,7 +564,7 @@ class AppUpdateManagerTest {
 
         val client = createMockClient { req ->
             val url = req.url.toString()
-            if (url.contains("lofiq-web.vercel.app")) {
+            if (url.contains("www.lofiq.in")) {
                 byteResponse(req, dummyBytes)
             } else if (url.contains("mybackuplofiq.netlify.app")) {
                 secondaryHit = true
@@ -578,7 +578,7 @@ class AppUpdateManagerTest {
         // Pass a checksum that definitely does not match dummyBytes
         val result = manager.downloadApk(
             context = mockContext,
-            apkUrl = "https://lofiq-web.vercel.app/downloads/LofiQ.apk",
+            apkUrl = "https://www.lofiq.in/downloads/LofiQ.apk",
             expectedChecksum = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
             endpointType = EndpointType.PRIMARY
         ) {}
@@ -629,7 +629,7 @@ class AppUpdateManagerTest {
         val manager = AppUpdateManager(client)
         val result = manager.downloadApk(
             context = mockContext,
-            apkUrl = "https://lofiq-web.vercel.app/downloads/LofiQ.apk",
+            apkUrl = "https://www.lofiq.in/downloads/LofiQ.apk",
             expectedChecksum = null,
             endpointType = EndpointType.PRIMARY
         ) {}
@@ -680,7 +680,7 @@ class AppUpdateManagerTest {
 
         val client = createMockClient { req ->
             val url = req.url.toString()
-            if (url.contains("lofiq-web.vercel.app")) {
+            if (url.contains("www.lofiq.in")) {
                 primaryHit = true
                 throw SocketTimeoutException("Primary download timed out")
             } else if (url.contains("mybackuplofiq.netlify.app")) {
@@ -696,7 +696,7 @@ class AppUpdateManagerTest {
         }
         val result = manager.downloadApk(
             context = mockContext,
-            apkUrl = "https://lofiq-web.vercel.app/downloads/LofiQ.apk",
+            apkUrl = "https://www.lofiq.in/downloads/LofiQ.apk",
             expectedChecksum = validHash,
             endpointType = EndpointType.PRIMARY
         ) {}

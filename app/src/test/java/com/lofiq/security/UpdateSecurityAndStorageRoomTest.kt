@@ -147,7 +147,7 @@ class UpdateSecurityAndStorageRoomTest {
         val manager = AppUpdateManager(OkHttpClient())
         val missingSha = manager.downloadApk(
             context = mockContext,
-            apkUrl = "https://lofiq-web.vercel.app/downloads/LofiQ.apk",
+            apkUrl = "https://www.lofiq.in/downloads/LofiQ.apk",
             expectedChecksum = null,
             endpointType = EndpointType.PRIMARY
         ) {}
@@ -155,7 +155,7 @@ class UpdateSecurityAndStorageRoomTest {
 
         val badHost = manager.downloadApk(
             context = mockContext,
-            apkUrl = "http://lofiq-web.vercel.app/downloads/LofiQ.apk",
+            apkUrl = "http://www.lofiq.in/downloads/LofiQ.apk",
             expectedChecksum = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
             endpointType = EndpointType.PRIMARY
         ) {}

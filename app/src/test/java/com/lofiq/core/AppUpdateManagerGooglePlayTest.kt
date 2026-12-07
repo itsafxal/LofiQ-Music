@@ -90,7 +90,7 @@ class AppUpdateManagerGooglePlayTest {
             versionCode = 70,
             versionName = "1.0.7",
             releaseDate = "2026-11-19",
-            apkUrl = "https://lofiq-web.vercel.app/downloads/LofiQ.apk",
+            apkUrl = "https://www.lofiq.in/downloads/LofiQ.apk",
             apkSize = "28 MB",
             releaseNotes = listOf("Fresh updates"),
             hasUpdate = true
@@ -120,7 +120,7 @@ class AppUpdateManagerGooglePlayTest {
             versionCode = 71,
             versionName = "1.0.7",
             releaseDate = "2026-11-19",
-            apkUrl = "https://lofiq-web.vercel.app/downloads/LofiQ.apk",
+            apkUrl = "https://www.lofiq.in/downloads/LofiQ.apk",
             apkSize = "28 MB",
             releaseNotes = listOf("New version available"),
             hasUpdate = true

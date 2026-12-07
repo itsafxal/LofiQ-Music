@@ -602,12 +602,10 @@ class HomeViewModel @Inject constructor(
             ) { history, favorites, downloads, _, searches ->
                 SignalSnapshot(history, favorites, downloads, searches)
             }.distinctUntilChanged { old, new ->
-                old.history.size == new.history.size &&
-                    old.favorites.size == new.favorites.size &&
+                old.history.map { it.id } == new.history.map { it.id } &&
+                    old.favorites.map { it.id } == new.favorites.map { it.id } &&
                     old.downloads.size == new.downloads.size &&
-                    old.searches.size == new.searches.size &&
-                    old.history.firstOrNull()?.id == new.history.firstOrNull()?.id &&
-                    old.favorites.firstOrNull()?.id == new.favorites.firstOrNull()?.id
+                    old.searches.size == new.searches.size
             }.collect { snapshot ->
                 historySongs = snapshot.history
                 favoriteSongs = snapshot.favorites
@@ -1842,7 +1840,7 @@ class HomeViewModel @Inject constructor(
             .asSequence()
             .filterNot { dislikedSongIds.contains(it.id) }
             .distinctBy { ArtistIdentityNormalizer.canonicalTrackIdentity(it) }
-            .take(8)
+            .take(MAX_RECENTLY_PLAYED_HOME)
             .toList()
         if (recentlyPlayedTracks.isNotEmpty()) {
             addSongShelf(

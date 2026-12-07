@@ -4167,46 +4167,8 @@ class PlaybackEngine @Inject constructor(
             if (staleOrPaused) {
                 return
             }
-            // Start lyrics fetch & upcoming track prefetch ONLY after Track 1 is handed to ExoPlayer
-            // so cold-start stream resolution & first audio frame preparation suffer zero contention.
-            fetchLyricsForSong(song)
-            if (!isLocalDeviceTrack && isOnlineNow()) {
-                triggerUpcomingPrefetch()
-            }
-
-            val artworkUrl = song.highResArtworkUrl.ifEmpty { song.artworkUrl }
-            if (artworkUrl.isNotEmpty()) {
-                artworkJob?.cancel()
-                artworkJob = engineScope.launch(dispatchers.io) {
-                    runCatching {
-                        val loader = coil.Coil.imageLoader(context)
-                        val req = coil.request.ImageRequest.Builder(context)
-                            .data(artworkUrl)
-                            .allowHardware(false)
-                            .build()
-                        val result = loader.execute(req)
-                        val bitmap = (result.drawable as? android.graphics.drawable.BitmapDrawable)?.bitmap
-                        if (bitmap != null && activePlaybackId == reqId) {
-                            val stream = java.io.ByteArrayOutputStream()
-                            bitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 85, stream)
-                            val bytes = stream.toByteArray()
-                            withContext(dispatchers.main) {
-                                runCatching {
-                                    val active = activePlayer
-                                    if (activePlaybackId == reqId && active.mediaItemCount > 0 && active.currentMediaItem?.mediaId == song.id) {
-                                        val updatedMetadata = mediaItem.mediaMetadata.buildUpon()
-                                            .setArtworkData(bytes, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
-                                            .build()
-                                        active.playlistMetadata = updatedMetadata
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            withContext(dispatchers.io) {
+            // Persist history on engineScope once playback commits so rapid skips do not cancel recording.
+            engineScope.launch(dispatchers.io) {
                 runCatching {
                     val lofiqDir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC), "LofiQ")
                     val cleanTitle = song.title.replace(Regex("""[\\/:*?"<>|]"""), "_").replace(Regex("""\s+"""), " ").trim()
@@ -4260,6 +4222,44 @@ class PlaybackEngine @Inject constructor(
                     if (error is CancellationException) throw error
                     // Keep active audio streaming uninterrupted if local database persistence fails
                     databaseHealthTracker?.reportFailure(error)
+                }
+            }
+            // Start lyrics fetch & upcoming track prefetch ONLY after Track 1 is handed to ExoPlayer
+            // so cold-start stream resolution & first audio frame preparation suffer zero contention.
+            fetchLyricsForSong(song)
+            if (!isLocalDeviceTrack && isOnlineNow()) {
+                triggerUpcomingPrefetch()
+            }
+
+            val artworkUrl = song.highResArtworkUrl.ifEmpty { song.artworkUrl }
+            if (artworkUrl.isNotEmpty()) {
+                artworkJob?.cancel()
+                artworkJob = engineScope.launch(dispatchers.io) {
+                    runCatching {
+                        val loader = coil.Coil.imageLoader(context)
+                        val req = coil.request.ImageRequest.Builder(context)
+                            .data(artworkUrl)
+                            .allowHardware(false)
+                            .build()
+                        val result = loader.execute(req)
+                        val bitmap = (result.drawable as? android.graphics.drawable.BitmapDrawable)?.bitmap
+                        if (bitmap != null && activePlaybackId == reqId) {
+                            val stream = java.io.ByteArrayOutputStream()
+                            bitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 85, stream)
+                            val bytes = stream.toByteArray()
+                            withContext(dispatchers.main) {
+                                runCatching {
+                                    val active = activePlayer
+                                    if (activePlaybackId == reqId && active.mediaItemCount > 0 && active.currentMediaItem?.mediaId == song.id) {
+                                        val updatedMetadata = mediaItem.mediaMetadata.buildUpon()
+                                            .setArtworkData(bytes, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
+                                            .build()
+                                        active.playlistMetadata = updatedMetadata
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
 

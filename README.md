@@ -4,7 +4,7 @@
 
 <br/><br/>
 
-[![Version](https://img.shields.io/badge/Release-LofiQ%20V2.0.0%20%28Code%2075%29-38bdf8?style=for-the-badge&logo=android&logoColor=white)](https://github.com/itsafxal/LofiQ-Music/releases)
+[![Version](https://img.shields.io/badge/Release-LofiQ%20V2.0.1%20%28Code%2076%29-38bdf8?style=for-the-badge&logo=android&logoColor=white)](https://github.com/itsafxal/LofiQ-Music/releases)
 [![Build Status](https://img.shields.io/badge/Unit%20Tests-184%2F184%20Passing-22c55e?style=for-the-badge&logo=checkmarx&logoColor=white)](https://github.com/itsafxal/LofiQ-Music/actions)
 [![Firestore Rules](https://img.shields.io/badge/Firestore%20Rules-60%2F60%20Verified-a855f7?style=for-the-badge&logo=firebase&logoColor=white)](firestore.rules)
 [![Kotlin](https://img.shields.io/badge/Kotlin-2.1.0-7f52ff?style=for-the-badge&logo=kotlin&logoColor=white)](https://kotlinlang.org)
@@ -17,7 +17,7 @@
 
 <br/>
 
-[**🌐 Official Website**](https://lofiq-web.vercel.app/) &nbsp;•&nbsp; [**📦 Download APK (v2.0.0)**](https://lofiq-web.vercel.app/downloads/LofiQ.apk) &nbsp;•&nbsp; [**🚀 Releases**](https://github.com/itsafxal/LofiQ-Music/releases)
+[**🌐 Official Website**](https://www.lofiq.in/) &nbsp;•&nbsp; [**📦 Download APK (v2.0.1)**](https://www.lofiq.in/downloads/LofiQ.apk) &nbsp;•&nbsp; [**🚀 Releases**](https://github.com/itsafxal/LofiQ-Music/releases)
 
 </div>
 
@@ -41,7 +41,7 @@
 - [14. Release Signing Configuration](#14-release-signing-configuration)
 - [15. Website & APK Distribution](#15-website--apk-distribution)
 - [16. Automated In-App Failover Architecture](#16-automated-in-app-failover-architecture)
-- [17. Version Information — V2.0.0](#17-version-information--v200)
+- [17. Version Information — V2.0.1](#17-version-information--v201)
 - [18. Contribution Guidelines](#18-contribution-guidelines)
 - [19. License Information](#19-license-information)
 - [20. Credits & Acknowledgements](#20-credits--acknowledgements)
@@ -415,8 +415,8 @@ flowchart LR
     D -->|1-Tap Install| E[PackageInstaller]
 ```
 
-- **Official Website:** [`https://lofiq-web.vercel.app`](https://lofiq-web.vercel.app)
-- **Direct APK Download:** [`https://lofiq-web.vercel.app/downloads/LofiQ.apk`](https://lofiq-web.vercel.app/downloads/LofiQ.apk)
+- **Official Website:** [`https://www.lofiq.in`](https://www.lofiq.in)
+- **Direct APK Download:** [`https://www.lofiq.in/downloads/LofiQ.apk`](https://www.lofiq.in/downloads/LofiQ.apk)
 
 ---
 
@@ -430,16 +430,16 @@ To protect against edge CDN outages or regional network restrictions, LofiQ feat
 
 ---
 
-## 17. Version Information — V2.0.0
+## 17. Version Information — V2.0.1
 
 | Specification | Value |
 |:---|:---|
-| **Release Name** | **LofiQ V2.0.0** |
-| **Android `versionName`** | `2.0.0` |
-| **Android `versionCode`** | `75` |
+| **Release Name** | **LofiQ V2.0.1** |
+| **Android `versionName`** | `2.0.1` |
+| **Android `versionCode`** | `76` |
 | **Package ID (`applicationId`)** | `com.sargamify.app` |
-| **SHA-256 Checksum** | `0dee1caf592abcdd07ac74deec8e4363d1dc3fb1fdde54061b445ae77a906654` |
-| **APK File Size** | `8.6 MB` (`9,012,675 bytes`) |
+| **SHA-256 Checksum** | `269377e7b89549089e92ef56c9469151291cf2adf844cf27ea33b8ce8a274252` |
+| **APK File Size** | `8.6 MB` (`9,012,700 bytes`) |
 | **Release Date** | December 2026 |
 
 ### 🚀 What's New in V2.0.0

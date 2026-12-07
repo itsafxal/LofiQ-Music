@@ -1381,25 +1381,14 @@ private fun HomeRecentlyPlayedCarouselShelf(
     val bufferingInteractionReporter = LocalBufferingInteractionReporter.current
     val screenWidthDp = LocalConfiguration.current.screenWidthDp.toFloat()
     val spec = remember(screenWidthDp) { computeRecentlyPlayedCarouselSpec(screenWidthDp) }
-    val currentSongCount by rememberUpdatedState(carouselSongs.size)
-
-    val carouselState = rememberCarouselState { currentSongCount }
-
-    LaunchedEffect(carouselState) {
-        var hasScrolledAtLeastOnce = false
-        snapshotFlow { carouselState.isScrollInProgress }
-            .distinctUntilChanged()
-            .collect { scrolling ->
-                if (scrolling) {
-                    hasScrolledAtLeastOnce = true
-                    bufferingInteractionReporter("recently_played_carousel_scroll")
-                } else if (hasScrolledAtLeastOnce) {
-                    bufferingInteractionReporter("recently_played_carousel_idle")
-                }
-            }
+    val carouselContentKey = remember(carouselSongs) {
+        buildString {
+            append(carouselSongs.size)
+            carouselSongs.forEach { append('|').append(it.id) }
+        }
     }
 
-    val cardShape = RoundedCornerShape(24.dp)
+    val cardShape = remember { RoundedCornerShape(24.dp) }
     val carouselHeight = spec.itemHeightDp.dp
     val density = androidx.compose.ui.platform.LocalDensity.current
     val carouselTargetPx = remember(spec.preferredItemWidthDp, density) {
@@ -1429,18 +1418,36 @@ private fun HomeRecentlyPlayedCarouselShelf(
 
         Spacer(modifier = Modifier.height(10.dp))
 
-        HorizontalMultiBrowseCarousel(
-            state = carouselState,
-            preferredItemWidth = spec.preferredItemWidthDp.dp,
-            itemSpacing = spec.itemSpacingDp.dp,
-            flingBehavior = CarouselDefaults.multiBrowseFlingBehavior(state = carouselState),
-            minSmallItemWidth = spec.minSmallItemWidthDp.dp,
-            maxSmallItemWidth = spec.maxSmallItemWidthDp.dp,
-            contentPadding = PaddingValues(horizontal = 20.dp),
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(carouselHeight)
-        ) { index ->
+        // Re-key CarouselState when items are added/reordered so Material 3 recalculates keylines & resets to index 0 cleanly.
+        androidx.compose.runtime.key(carouselContentKey) {
+            val carouselState = rememberCarouselState { carouselSongs.size }
+
+            LaunchedEffect(carouselState) {
+                var hasScrolledAtLeastOnce = false
+                snapshotFlow { carouselState.isScrollInProgress }
+                    .distinctUntilChanged()
+                    .collect { scrolling ->
+                        if (scrolling) {
+                            hasScrolledAtLeastOnce = true
+                            bufferingInteractionReporter("recently_played_carousel_scroll")
+                        } else if (hasScrolledAtLeastOnce) {
+                            bufferingInteractionReporter("recently_played_carousel_idle")
+                        }
+                    }
+            }
+
+            HorizontalMultiBrowseCarousel(
+                state = carouselState,
+                preferredItemWidth = spec.preferredItemWidthDp.dp,
+                itemSpacing = spec.itemSpacingDp.dp,
+                flingBehavior = CarouselDefaults.multiBrowseFlingBehavior(state = carouselState),
+                minSmallItemWidth = spec.minSmallItemWidthDp.dp,
+                maxSmallItemWidth = spec.maxSmallItemWidthDp.dp,
+                contentPadding = PaddingValues(horizontal = 20.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(carouselHeight)
+            ) { index ->
             val song = carouselSongs.getOrNull(index) ?: return@HorizontalMultiBrowseCarousel
             val isCurrent = currentSongId == song.id
             val artworkUrl = remember(song.id, song.highResArtworkUrl, song.artworkUrl) {
@@ -1601,6 +1608,7 @@ private fun HomeRecentlyPlayedCarouselShelf(
                         }
                     }
                 }
+            }
             }
         }
     }

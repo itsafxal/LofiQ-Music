@@ -6,21 +6,21 @@
   <title>LofiQ Changelog — Release Notes & Version History</title>
   <meta name="description" content="View the full release notes and changelog history for LofiQ Music across Android, Windows Desktop, and Smart TV." />
   
-  <link rel="canonical" href="https://lofiq-web.vercel.app/changelog" />
+  <link rel="canonical" href="https://www.lofiq.in/changelog" />
   <link rel="icon" type="image/png" href="assets/favicon.png" />
   
   <!-- Open Graph -->
   <meta property="og:type" content="website" />
-  <meta property="og:url" content="https://lofiq-web.vercel.app/changelog" />
+  <meta property="og:url" content="https://www.lofiq.in/changelog" />
   <meta property="og:title" content="LofiQ Changelog — Full Version History" />
   <meta property="og:description" content="Explore release notes and updates for LofiQ on Android and Windows Desktop." />
-  <meta property="og:image" content="https://lofiq-web.vercel.app/assets/logo.png" />
+  <meta property="og:image" content="https://www.lofiq.in/assets/logo.png" />
 
   <!-- Twitter -->
   <meta name="twitter:card" content="summary_large_image" />
   <meta name="twitter:title" content="LofiQ Changelog — Full Version History" />
   <meta name="twitter:description" content="Explore release notes and updates for LofiQ on Android and Windows Desktop." />
-  <meta name="twitter:image" content="https://lofiq-web.vercel.app/assets/logo.png" />
+  <meta name="twitter:image" content="https://www.lofiq.in/assets/logo.png" />
 
   <!-- Typography -->
   <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -129,7 +129,35 @@
     <!-- CHANGELOG FEED -->
     <section style="max-width: 900px; margin: 0 auto; padding: 0 24px 80px 24px;">
       
-      <!-- RELEASE 1: Android v2.0.0 (Latest Stable) -->
+      <!-- RELEASE 1: Android v2.0.1 (Latest Stable) -->
+      <article class="changelog-card liquid-glass-card" style="margin-bottom: 32px;">
+        <div class="changelog-header">
+          <div>
+            <div class="changelog-tag" style="background: rgba(255, 255, 255, 0.12); color: #fff;">Android &amp; TV Release</div>
+            <h2 class="changelog-title" style="font-size: 1.4rem;">v2.0.1 (Build 76) — Recently Played Carousel &amp; History Persistence Fix</h2>
+            <p class="changelog-date">December 8, 2026</p>
+          </div>
+          <div class="changelog-version-wrap">
+            <span class="version-chip dynamic-version">v2.0.1</span>
+            <span class="version-stable">Latest Stable</span>
+          </div>
+        </div>
+
+        <ul class="changelog-list">
+          <li><span class="bullet">&#10022;</span> 🚀 <strong>Official Production Release (V2.0.1 - Build 76):</strong> Immediate follow-up fix ensuring Recently Played updates live across all played tracks.</li>
+          <li><span class="bullet">&#10022;</span> 🎵 <strong>Material 3 Carousel Live Update Fix:</strong> Re-keys <code>CarouselState</code> on live history additions/reordering so new songs never freeze at 1–2 cards and expands Home capacity to 16 distinct songs.</li>
+          <li><span class="bullet">&#10022;</span> 💾 <strong>Non-Cancellable Playback History &amp; Distinct SQL Query:</strong> Records playback history on commit even across rapid skips and deduplicates by distinct <code>songId</code> in Room SQL.</li>
+        </ul>
+
+        <div style="margin-top: 20px; display: flex; gap: 12px; align-items: center; flex-wrap: wrap;">
+          <a href="/downloads/LofiQ.apk" download="LofiQ.apk" class="liquid-btn-primary dynamic-download-btn" style="text-decoration: none; padding: 8px 18px; font-size: 0.85rem;">
+            <span>Download APK (<span class="dynamic-size">8.6 MB</span>)</span>
+          </a>
+          <a href="/android-download" style="color: var(--text-silver); text-decoration: none; font-size: 0.85rem;">View Android Page &rarr;</a>
+        </div>
+      </article>
+
+      <!-- RELEASE 2: Android v2.0.0 -->
       <article class="changelog-card liquid-glass-card" style="margin-bottom: 32px;">
         <div class="changelog-header">
           <div>
@@ -138,8 +166,7 @@
             <p class="changelog-date">December 8, 2026</p>
           </div>
           <div class="changelog-version-wrap">
-            <span class="version-chip dynamic-version">v2.0.0</span>
-            <span class="version-stable">Latest Stable</span>
+            <span class="version-chip">v2.0.0</span>
           </div>
         </div>
 

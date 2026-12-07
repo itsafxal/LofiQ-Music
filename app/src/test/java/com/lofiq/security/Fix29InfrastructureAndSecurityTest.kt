@@ -155,7 +155,7 @@ class Fix29InfrastructureAndSecurityTest {
 
         val mgr = AppUpdateManager(OkHttpClient())
         assertEquals(
-            "https://lofiq-web.vercel.app/downloads/LofiQ.apk",
+            "https://www.lofiq.in/downloads/LofiQ.apk",
             mgr.resolveMetadataApkUrl("/downloads/LofiQ.apk", AppUpdateManager.PRIMARY_ENDPOINT)
         )
         assertEquals(
@@ -177,7 +177,7 @@ class Fix29InfrastructureAndSecurityTest {
 
         assertThrows(MetadataValidationException::class.java) {
             mgr.parseAndValidateMetadata(
-                """{"versionCode":99,"versionName":"1.2.2","apkUrl":"http://lofiq-web.vercel.app/downloads/LofiQ.apk","checksum":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}""",
+                """{"versionCode":99,"versionName":"1.2.2","apkUrl":"http://www.lofiq.in/downloads/LofiQ.apk","checksum":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}""",
                 AppUpdateManager.PRIMARY_ENDPOINT
             )
         }

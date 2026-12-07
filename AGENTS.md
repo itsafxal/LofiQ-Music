@@ -138,9 +138,9 @@ This protocol is a permanent operational standard for LofiQ Music across all fut
 - **Release Checksums**: `web/downloads/SHA256SUMS.txt`
 
 ### 2. Dual-Distribution Hosting Architecture
-- **Primary Public Distribution**: `https://lofiq-web.vercel.app`
-  - Manifest: `https://lofiq-web.vercel.app/version.json`
-  - Canonical APK: `https://lofiq-web.vercel.app/downloads/LofiQ.apk`
+- **Primary Public Distribution**: `https://www.lofiq.in`
+  - Manifest: `https://www.lofiq.in/version.json`
+  - Canonical APK: `https://www.lofiq.in/downloads/LofiQ.apk`
 - **Secondary Operational Backup**: `https://mybackuplofiq.netlify.app`
   - Manifest: `https://mybackuplofiq.netlify.app/version.json`
   - Canonical APK: `https://mybackuplofiq.netlify.app/downloads/LofiQ.apk`
@@ -406,4 +406,4 @@ All changes touching Firebase integration, Gradle release packaging, CI/CD pipel
    - Validate all OTA relative `apkUrl` resolution (`URI.resolve`) and redirect destinations against official trusted HTTPS origins (`AppUpdateManager`).
    - Do not enable mandatory Firestore/Auth App Check enforcement until sideloaded APK metrics validate Play Integrity behavior without locking out non-Play users. Keep `Fix29InfrastructureAndSecurityTest`, `test/release_infra_test.mjs`, and `test/firestore_rules_test.js` passing cleanly.
 4. **Unified Official Release Synchronization Rule**:
-   - Future explicitly authorized official releases must follow a strict build-once pipeline (`docs/UNIFIED_RELEASE_SYNCHRONIZATION_ARCHITECTURE.md`): one approved GitHub revision -> one verified production-signed APK -> generated metadata (`scripts/sync_release_metadata.mjs`) -> identical byte-for-byte distribution across GitHub Releases, Vercel (`https://lofiq-web.vercel.app`), and Netlify (`https://mybackuplofiq.netlify.app`), verified end-to-end by `scripts/validate_release_artifacts.mjs` and `scripts/verify_dual_deployments.mjs`. Never independently compile or publish divergent APK binaries per CDN.
+   - Future explicitly authorized official releases must follow a strict build-once pipeline (`docs/UNIFIED_RELEASE_SYNCHRONIZATION_ARCHITECTURE.md`): one approved GitHub revision -> one verified production-signed APK -> generated metadata (`scripts/sync_release_metadata.mjs`) -> identical byte-for-byte distribution across GitHub Releases, Vercel (`https://www.lofiq.in`), and Netlify (`https://mybackuplofiq.netlify.app`), verified end-to-end by `scripts/validate_release_artifacts.mjs` and `scripts/verify_dual_deployments.mjs`. Never independently compile or publish divergent APK binaries per CDN.

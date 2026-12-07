@@ -184,9 +184,14 @@ interface PlaybackHistoryDao {
 
     @Query("""
         SELECT songs.* FROM songs
-        INNER JOIN playback_history ON songs.id = playback_history.songId
-        ORDER BY playback_history.playedAt DESC
-        LIMIT :limit
+        INNER JOIN (
+            SELECT songId, MAX(playedAt) AS latestPlayedAt
+            FROM playback_history
+            GROUP BY songId
+            ORDER BY latestPlayedAt DESC
+            LIMIT :limit
+        ) recent ON songs.id = recent.songId
+        ORDER BY recent.latestPlayedAt DESC
     """)
     fun observeRecentlyPlayed(limit: Int = 50): Flow<List<SongEntity>>
 

@@ -124,8 +124,8 @@ class AppUpdateManager @Inject constructor(
         private const val REQUEST_CODE_UPDATE = 4001
         private const val REQUEST_CODE_DOWNLOAD = 4002
 
-        // Primary: Vercel (The ONLY publicly advertised release portal)
-        const val PRIMARY_BASE_URL = "https://lofiq-web.vercel.app"
+        // Primary: Official custom domain hosted on Vercel (The ONLY publicly advertised release portal)
+        const val PRIMARY_BASE_URL = "https://www.lofiq.in"
         const val PRIMARY_UPDATE_ENDPOINT = "$PRIMARY_BASE_URL/version.json"
         const val PRIMARY_DEFAULT_APK_URL = "$PRIMARY_BASE_URL/downloads/LofiQ.apk"
 
@@ -151,7 +151,8 @@ class AppUpdateManager @Inject constructor(
             "9b327e56f77912c15438c7087de424052098fe90142d01484056e446e2a941a8"
 
         private val TRUSTED_UPDATE_HOSTS = setOf(
-            "lofiq-web.vercel.app",
+            "www.lofiq.in",
+            "lofiq.in",
             "mybackuplofiq.netlify.app"
         )
 
@@ -324,8 +325,10 @@ class AppUpdateManager @Inject constructor(
         }
 
         val initialUrl = apkUrl
-        val fallbackUrl = if (endpointType == EndpointType.PRIMARY && initialUrl.contains("lofiq-web.vercel.app")) {
-            initialUrl.replace("lofiq-web.vercel.app", "mybackuplofiq.netlify.app")
+        val fallbackUrl = if (endpointType == EndpointType.PRIMARY && initialUrl.contains("www.lofiq.in")) {
+            initialUrl.replace("www.lofiq.in", "mybackuplofiq.netlify.app")
+        } else if (endpointType == EndpointType.PRIMARY && initialUrl.contains("lofiq.in")) {
+            initialUrl.replace("lofiq.in", "mybackuplofiq.netlify.app")
         } else if (endpointType == EndpointType.PRIMARY && !initialUrl.contains("mybackuplofiq.netlify.app")) {
             SECONDARY_DEFAULT_APK_URL
         } else {

@@ -9,14 +9,15 @@ const ROOT_DIR = process.cwd();
 const MANIFEST_PATH = path.join(ROOT_DIR, 'web', 'version.json');
 const APK_PATH = path.join(ROOT_DIR, 'web', 'downloads', 'LofiQ.apk');
 
-const PRIMARY_URL = 'https://lofiq-web.vercel.app';
+const PRIMARY_URL = 'https://www.lofiq.in';
 const SECONDARY_URL = 'https://mybackuplofiq.netlify.app';
 const GITHUB_RELEASE_REPO = process.env.GITHUB_REPOSITORY || 'itsafxal/LofiQ-Music';
 const CHECK_GITHUB_RELEASE = process.env.CHECK_GITHUB_RELEASE === 'true';
 const EXPECT_PRODUCTION_KEY = process.env.EXPECT_PRODUCTION_KEY === 'true';
 const EXPECTED_CERT_SHA256 = '9b327e56f77912c15438c7087de424052098fe90142d01484056e446e2a941a8';
 const TRUSTED_REDIRECT_HOSTS = new Set([
-  'lofiq-web.vercel.app',
+  'www.lofiq.in',
+  'lofiq.in',
   'mybackuplofiq.netlify.app',
   'github.com',
   'objects.githubusercontent.com',
