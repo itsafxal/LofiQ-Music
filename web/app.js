@@ -8,6 +8,7 @@ document.addEventListener('DOMContentLoaded', async () => {
      1. Unified Dynamic Version & Metadata Loading (from /version.json)
      ========================================================================= */
   let versionManifest = null;
+  let activeAndroidVersionCode = 0;
 
   try {
     const res = await fetch('/version.json');
@@ -18,6 +19,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       // Extract Android Metadata
       const androidVersion = data.android?.versionName || data.versionName || '1.1.9';
       const androidCode = data.android?.versionCode || data.versionCode || 73;
+      activeAndroidVersionCode = parseInt(androidCode, 10) || 0;
       const androidSize = data.android?.apkSize || data.apkSize || '21.9 MB';
       const androidDate = data.android?.releaseDate || data.releaseDate || '2026-11-25';
       const androidApkUrl = data.android?.apkUrl || data.apkUrl || '/downloads/LofiQ.apk';
@@ -492,6 +494,260 @@ document.addEventListener('DOMContentLoaded', async () => {
       card.addEventListener('mouseleave', () => {
         card.style.transform = '';
       });
+    });
+  }
+
+  /* =========================================================================
+     10. Privacy-Safe Visitor & Verified APK Download Telemetry
+     ========================================================================= */
+  const OFFICIAL_HOSTS = new Set(['www.lofiq.in', 'lofiq.in', 'mybackuplofiq.netlify.app']);
+  const TELEMETRY_ENDPOINT = 'https://www.lofiq.in/api/track';
+  const FIRESTORE_COMMIT_ENDPOINT =
+    'https://firestore.googleapis.com/v1/projects/sargamify-4e87c/databases/(default)/documents:commit';
+
+  const currentHost = (window.location.hostname || '').toLowerCase();
+  const currentPath = (window.location.pathname || '').toLowerCase();
+  const isTelemetryEligible =
+    OFFICIAL_HOSTS.has(currentHost) &&
+    !currentPath.startsWith('/analytics') &&
+    document.visibilityState !== 'prerender' &&
+    navigator.webdriver !== true &&
+    !/(bot|crawler|spider|slurp|headlesschrome|lighthouse|pagespeed|curl|wget|node-fetch|undici)/i.test(
+      navigator.userAgent || ''
+    );
+
+  function getTodayUtcKey() {
+    return new Date().toISOString().slice(0, 10);
+  }
+
+  function getOrCreateAnonToken() {
+    const storageKey = 'lofiq_anon_visitor_token_v1';
+    try {
+      const existing = localStorage.getItem(storageKey);
+      if (existing && /^[a-f0-9-]{16,64}$/i.test(existing)) return existing;
+      const bytes = new Uint8Array(16);
+      crypto.getRandomValues(bytes);
+      const token = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+      localStorage.setItem(storageKey, token);
+      return token;
+    } catch {
+      return '';
+    }
+  }
+
+  async function sha256Hex(input) {
+    if (window.crypto?.subtle?.digest) {
+      const encoded = new TextEncoder().encode(input);
+      const digest = await crypto.subtle.digest('SHA-256', encoded);
+      return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0'))
+        .join('')
+        .slice(0, 40);
+    }
+    let h = 2166136261;
+    for (let i = 0; i < input.length; i++) {
+      h ^= input.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return ('00000000' + (h >>> 0).toString(16)).repeat(4).slice(0, 32);
+  }
+
+  async function commitDirectFirestoreBackup({ type, host, dateKey, clientToken, versionCode, verifiedRequest }) {
+    const dedupKey = await sha256Hex(`${dateKey}|${clientToken || host}|${navigator.userAgent || ''}`);
+    const receiptId = `${dateKey}_${type === 'download' ? 'dl_' : 'vis_'}${dedupKey}`;
+    const dbBase = 'projects/sargamify-4e87c/databases/(default)/documents';
+    const timestampMs = Date.now();
+    const visitorDelta = type === 'visitor' ? '1' : '0';
+    const downloadDelta = type === 'download' ? '1' : '0';
+
+    const receiptFields = {
+      type: { stringValue: type },
+      dateKey: { stringValue: dateKey },
+      dedupKey: { stringValue: dedupKey },
+      host: { stringValue: host },
+      timestampMs: { integerValue: String(timestampMs) },
+      verifiedRequest: { booleanValue: Boolean(verifiedRequest) }
+    };
+    if (versionCode > 0) {
+      receiptFields.versionCode = { integerValue: String(versionCode) };
+    }
+
+    await fetch(FIRESTORE_COMMIT_ENDPOINT, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      keepalive: true,
+      body: JSON.stringify({
+        writes: [
+          {
+            currentDocument: { exists: false },
+            update: {
+              name: `${dbBase}/site_analytics_receipts/${receiptId}`,
+              fields: receiptFields
+            }
+          },
+          {
+            update: {
+              name: `${dbBase}/site_analytics_daily/${dateKey}`,
+              fields: {
+                dateKey: { stringValue: dateKey },
+                lastReceiptId: { stringValue: receiptId },
+                updatedAtMs: { integerValue: String(timestampMs) }
+              }
+            },
+            updateMask: { fieldPaths: ['dateKey', 'lastReceiptId', 'updatedAtMs'] },
+            updateTransforms: [
+              { fieldPath: 'visitors', increment: { integerValue: visitorDelta } },
+              { fieldPath: 'downloads', increment: { integerValue: downloadDelta } }
+            ]
+          },
+          {
+            update: {
+              name: `${dbBase}/site_analytics_summary/global`,
+              fields: {
+                lastReceiptId: { stringValue: receiptId },
+                updatedAtMs: { integerValue: String(timestampMs) }
+              }
+            },
+            updateMask: { fieldPaths: ['lastReceiptId', 'updatedAtMs'] },
+            updateTransforms: [
+              { fieldPath: 'totalVisitors', increment: { integerValue: visitorDelta } },
+              { fieldPath: 'totalDownloads', increment: { integerValue: downloadDelta } }
+            ]
+          }
+        ]
+      })
+    });
+  }
+
+  async function sendAnalyticsEvent(payload) {
+    if (!isTelemetryEligible) return;
+    const dateKey = getTodayUtcKey();
+    const clientToken = getOrCreateAnonToken();
+    const eventBody = {
+      type: payload.type,
+      host: currentHost,
+      clientToken,
+      versionCode: payload.versionCode || activeAndroidVersionCode || 0,
+      verifiedRequest: Boolean(payload.verifiedRequest),
+      clickOnly: false
+    };
+
+    const endpoint = currentHost === 'www.lofiq.in' ? '/api/track' : TELEMETRY_ENDPOINT;
+    try {
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        keepalive: true,
+        body: JSON.stringify(eventBody)
+      });
+      if (res.ok) return;
+    } catch {
+      // Primary collector unreachable; fall back cleanly to direct idempotent Firestore write
+    }
+
+    try {
+      await commitDirectFirestoreBackup({
+        ...eventBody,
+        dateKey
+      });
+    } catch {
+      // Telemetry failures must never disrupt user browsing or downloads
+    }
+  }
+
+  async function verifyActualApkHttpRequest(resolvedUrl) {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timeoutId = controller ? setTimeout(() => controller.abort(), 8000) : null;
+    try {
+      const res = await fetch(resolvedUrl.toString(), {
+        method: 'GET',
+        headers: { Range: 'bytes=0-3' },
+        cache: 'no-store',
+        signal: controller ? controller.signal : undefined
+      });
+      if (!(res.status === 200 || res.status === 206) || !res.body) {
+        return false;
+      }
+      const reader = res.body.getReader();
+      const { value } = await reader.read();
+      if (controller) {
+        try {
+          controller.abort();
+        } catch {
+          // Ignore expected abort error after inspecting magic bytes
+        }
+      }
+      return Boolean(
+        value &&
+        value.length >= 4 &&
+        value[0] === 0x50 &&
+        value[1] === 0x4b &&
+        value[2] === 0x03 &&
+        value[3] === 0x04
+      );
+    } catch {
+      return false;
+    } finally {
+      if (timeoutId) clearTimeout(timeoutId);
+    }
+  }
+
+  if (isTelemetryEligible) {
+    const dateKey = getTodayUtcKey();
+    const visitMarkerKey = `lofiq_vis_${dateKey}`;
+    try {
+      if (!localStorage.getItem(visitMarkerKey)) {
+        localStorage.setItem(visitMarkerKey, '1');
+        sendAnalyticsEvent({ type: 'visitor', verifiedRequest: true });
+      }
+    } catch {
+      sendAnalyticsEvent({ type: 'visitor', verifiedRequest: true });
+    }
+
+    let downloadVerificationInFlight = false;
+    document.addEventListener('click', async (event) => {
+      const anchor = event.target?.closest?.('a[href]');
+      if (!anchor) return;
+
+      let resolvedUrl;
+      try {
+        resolvedUrl = new URL(anchor.getAttribute('href'), window.location.origin);
+      } catch {
+        return;
+      }
+
+      const targetHost = resolvedUrl.hostname.toLowerCase();
+      const isOfficialApkTarget =
+        (targetHost === currentHost || OFFICIAL_HOSTS.has(targetHost)) &&
+        resolvedUrl.pathname.toLowerCase().endsWith('/lofiq.apk');
+      if (!isOfficialApkTarget) return;
+
+      const todayKey = getTodayUtcKey();
+      const dlMarkerKey = `lofiq_dl_${todayKey}`;
+      try {
+        if (localStorage.getItem(dlMarkerKey)) return;
+      } catch {
+        // Proceed cleanly to server-side deduplication
+      }
+      if (downloadVerificationInFlight) return;
+
+      downloadVerificationInFlight = true;
+      try {
+        // Confirm an actual HTTP 200/206 APK response before counting a download
+        const verified = await verifyActualApkHttpRequest(resolvedUrl);
+        if (!verified) return;
+        try {
+          localStorage.setItem(dlMarkerKey, '1');
+        } catch {
+          // Ignore storage quota errors
+        }
+        await sendAnalyticsEvent({
+          type: 'download',
+          verifiedRequest: true,
+          versionCode: activeAndroidVersionCode
+        });
+      } finally {
+        downloadVerificationInFlight = false;
+      }
     });
   }
 });

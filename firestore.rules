@@ -301,7 +301,140 @@ service cloud.firestore {
     }
 
     // =========================================================================
-    // 4. Default Deny Rule
+    // 4. Private Website Analytics & Verified Download Telemetry
+    //    - Read access restricted strictly to verified owner account.
+    //    - Writes require an atomic brand-new deduplicated receipt created
+    //      for the current UTC date, enforcing +1 step bounds and verified
+    //      APK download requests (rejecting unverified click-only writes).
+    // =========================================================================
+    function isAnalyticsOwner() {
+      return isAuthenticated() &&
+        request.auth.token.email_verified == true &&
+        request.auth.token.email == 'itsafxal07@gmail.com';
+    }
+
+    function isTodayUtc(dateKey) {
+      let y = string(request.time.year());
+      let m = request.time.month() < 10 ? ('0' + string(request.time.month())) : string(request.time.month());
+      let d = request.time.day() < 10 ? ('0' + string(request.time.day())) : string(request.time.day());
+      return dateKey == (y + '-' + m + '-' + d);
+    }
+
+    function isValidDateKeyFormat(dateKey) {
+      return dateKey is string &&
+        dateKey.matches('^20[2-9][0-9]-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$');
+    }
+
+    function isValidAnalyticsReceiptCreate(receiptId) {
+      return request.resource.data.keys().hasAll([
+          'type', 'dateKey', 'dedupKey', 'host', 'timestampMs', 'verifiedRequest'
+        ]) &&
+        request.resource.data.keys().hasOnly([
+          'type', 'dateKey', 'dedupKey', 'host', 'timestampMs', 'versionCode', 'verifiedRequest'
+        ]) &&
+        request.resource.data.type in ['visitor', 'download'] &&
+        isValidDateKeyFormat(request.resource.data.dateKey) &&
+        isTodayUtc(request.resource.data.dateKey) &&
+        request.resource.data.dedupKey is string &&
+        request.resource.data.dedupKey.matches('^[a-f0-9]{16,64}$') &&
+        receiptId == (request.resource.data.dateKey + '_' + (request.resource.data.type == 'download' ? 'dl_' : 'vis_') + request.resource.data.dedupKey) &&
+        request.resource.data.host in ['www.lofiq.in', 'lofiq.in', 'mybackuplofiq.netlify.app'] &&
+        request.resource.data.timestampMs is int &&
+        request.resource.data.timestampMs <= request.time.toMillis() + 60000 &&
+        request.resource.data.timestampMs >= request.time.toMillis() - 600000 &&
+        (!('versionCode' in request.resource.data) || (request.resource.data.versionCode is int && request.resource.data.versionCode >= 0 && request.resource.data.versionCode <= 1000000)) &&
+        request.resource.data.verifiedRequest is bool &&
+        (request.resource.data.type != 'download' || request.resource.data.verifiedRequest == true);
+    }
+
+    match /site_analytics_receipts/{receiptId} {
+      allow get, list: if isAnalyticsOwner();
+      allow create: if isValidAnalyticsReceiptCreate(receiptId);
+      allow update, delete: if false;
+    }
+
+    match /site_analytics_daily/{dateKey} {
+      allow get, list: if isAnalyticsOwner();
+      allow create: if isValidDateKeyFormat(dateKey) &&
+        isTodayUtc(dateKey) &&
+        request.resource.data.keys().hasAll(['dateKey', 'visitors', 'downloads', 'lastReceiptId', 'updatedAtMs']) &&
+        request.resource.data.keys().hasOnly(['dateKey', 'visitors', 'downloads', 'lastReceiptId', 'updatedAtMs']) &&
+        request.resource.data.dateKey == dateKey &&
+        request.resource.data.updatedAtMs is int &&
+        request.resource.data.lastReceiptId is string &&
+        !exists(/databases/$(database)/documents/site_analytics_receipts/$(request.resource.data.lastReceiptId)) &&
+        existsAfter(/databases/$(database)/documents/site_analytics_receipts/$(request.resource.data.lastReceiptId)) &&
+        getAfter(/databases/$(database)/documents/site_analytics_receipts/$(request.resource.data.lastReceiptId)).data.dateKey == dateKey &&
+        (
+          (getAfter(/databases/$(database)/documents/site_analytics_receipts/$(request.resource.data.lastReceiptId)).data.type == 'visitor' &&
+           request.resource.data.visitors == 1 &&
+           request.resource.data.downloads == 0) ||
+          (getAfter(/databases/$(database)/documents/site_analytics_receipts/$(request.resource.data.lastReceiptId)).data.type == 'download' &&
+           getAfter(/databases/$(database)/documents/site_analytics_receipts/$(request.resource.data.lastReceiptId)).data.verifiedRequest == true &&
+           request.resource.data.visitors == 0 &&
+           request.resource.data.downloads == 1)
+        );
+      allow update: if isValidDateKeyFormat(dateKey) &&
+        isTodayUtc(dateKey) &&
+        request.resource.data.keys().hasAll(['dateKey', 'visitors', 'downloads', 'lastReceiptId', 'updatedAtMs']) &&
+        request.resource.data.keys().hasOnly(['dateKey', 'visitors', 'downloads', 'lastReceiptId', 'updatedAtMs']) &&
+        request.resource.data.dateKey == resource.data.dateKey &&
+        request.resource.data.updatedAtMs is int &&
+        request.resource.data.lastReceiptId is string &&
+        !exists(/databases/$(database)/documents/site_analytics_receipts/$(request.resource.data.lastReceiptId)) &&
+        existsAfter(/databases/$(database)/documents/site_analytics_receipts/$(request.resource.data.lastReceiptId)) &&
+        getAfter(/databases/$(database)/documents/site_analytics_receipts/$(request.resource.data.lastReceiptId)).data.dateKey == dateKey &&
+        (
+          (getAfter(/databases/$(database)/documents/site_analytics_receipts/$(request.resource.data.lastReceiptId)).data.type == 'visitor' &&
+           request.resource.data.visitors == resource.data.visitors + 1 &&
+           request.resource.data.downloads == resource.data.downloads) ||
+          (getAfter(/databases/$(database)/documents/site_analytics_receipts/$(request.resource.data.lastReceiptId)).data.type == 'download' &&
+           getAfter(/databases/$(database)/documents/site_analytics_receipts/$(request.resource.data.lastReceiptId)).data.verifiedRequest == true &&
+           request.resource.data.downloads == resource.data.downloads + 1 &&
+           request.resource.data.visitors == resource.data.visitors)
+        );
+      allow delete: if false;
+    }
+
+    match /site_analytics_summary/{docId} {
+      allow get, list: if isAnalyticsOwner();
+      allow create: if docId == 'global' &&
+        request.resource.data.keys().hasAll(['totalVisitors', 'totalDownloads', 'lastReceiptId', 'updatedAtMs']) &&
+        request.resource.data.keys().hasOnly(['totalVisitors', 'totalDownloads', 'lastReceiptId', 'updatedAtMs']) &&
+        request.resource.data.updatedAtMs is int &&
+        request.resource.data.lastReceiptId is string &&
+        !exists(/databases/$(database)/documents/site_analytics_receipts/$(request.resource.data.lastReceiptId)) &&
+        existsAfter(/databases/$(database)/documents/site_analytics_receipts/$(request.resource.data.lastReceiptId)) &&
+        (
+          (getAfter(/databases/$(database)/documents/site_analytics_receipts/$(request.resource.data.lastReceiptId)).data.type == 'visitor' &&
+           request.resource.data.totalVisitors == 1 &&
+           request.resource.data.totalDownloads == 0) ||
+          (getAfter(/databases/$(database)/documents/site_analytics_receipts/$(request.resource.data.lastReceiptId)).data.type == 'download' &&
+           getAfter(/databases/$(database)/documents/site_analytics_receipts/$(request.resource.data.lastReceiptId)).data.verifiedRequest == true &&
+           request.resource.data.totalVisitors == 0 &&
+           request.resource.data.totalDownloads == 1)
+        );
+      allow update: if docId == 'global' &&
+        request.resource.data.keys().hasAll(['totalVisitors', 'totalDownloads', 'lastReceiptId', 'updatedAtMs']) &&
+        request.resource.data.keys().hasOnly(['totalVisitors', 'totalDownloads', 'lastReceiptId', 'updatedAtMs']) &&
+        request.resource.data.updatedAtMs is int &&
+        request.resource.data.lastReceiptId is string &&
+        !exists(/databases/$(database)/documents/site_analytics_receipts/$(request.resource.data.lastReceiptId)) &&
+        existsAfter(/databases/$(database)/documents/site_analytics_receipts/$(request.resource.data.lastReceiptId)) &&
+        (
+          (getAfter(/databases/$(database)/documents/site_analytics_receipts/$(request.resource.data.lastReceiptId)).data.type == 'visitor' &&
+           request.resource.data.totalVisitors == resource.data.totalVisitors + 1 &&
+           request.resource.data.totalDownloads == resource.data.totalDownloads) ||
+          (getAfter(/databases/$(database)/documents/site_analytics_receipts/$(request.resource.data.lastReceiptId)).data.type == 'download' &&
+           getAfter(/databases/$(database)/documents/site_analytics_receipts/$(request.resource.data.lastReceiptId)).data.verifiedRequest == true &&
+           request.resource.data.totalDownloads == resource.data.totalDownloads + 1 &&
+           request.resource.data.totalVisitors == resource.data.totalVisitors)
+        );
+      allow delete: if false;
+    }
+
+    // =========================================================================
+    // 5. Default Deny Rule
     // Explicitly reject all other database paths and collections
     // =========================================================================
     match /{document=**} {

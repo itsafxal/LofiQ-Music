@@ -27,6 +27,17 @@
   to = "/changelog.html"
   status = 200
 
+[[redirects]]
+  from = "/analytics"
+  to = "/analytics.html"
+  status = 200
+
+[[redirects]]
+  from = "/api/*"
+  to = "/"
+  status = 404
+  force = true
+
 [[headers]]
   for = "/*"
   [headers.values]
@@ -37,6 +48,12 @@
   [headers.values]
     Content-Disposition = "attachment"
     Cache-Control = "public, max-age=0, must-revalidate"
+
+[[headers]]
+  for = "/analytics*"
+  [headers.values]
+    X-Robots-Tag = "noindex, nofollow"
+    Cache-Control = "no-cache, no-store, must-revalidate"
 
 [[headers]]
   for = "/version.json"

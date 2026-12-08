@@ -211,7 +211,79 @@ function evaluateRule({ path: reqPath, method, auth, resourceData, requestResour
     }
   }
 
-  // 4. Default Deny for all other collections
+  // 4. Analytics security rules evaluator
+  if (['site_analytics_receipts', 'site_analytics_daily', 'site_analytics_summary'].includes(segments[0]) && segments.length === 2) {
+    const isAnalyticsOwner =
+      isAuthenticated &&
+      auth.token &&
+      auth.token.email_verified === true &&
+      auth.token.email === 'itsafxal07@gmail.com';
+    const todayUtc = new Date().toISOString().slice(0, 10);
+
+    if (method === 'get' || method === 'list' || method === 'read') {
+      return isAnalyticsOwner;
+    }
+    if (method === 'delete') return false;
+
+    if (segments[0] === 'site_analytics_receipts') {
+      if (method !== 'create' || !requestResourceData) return false;
+      const d = requestResourceData;
+      const prefix = d.type === 'download' ? 'dl_' : 'vis_';
+      return (
+        ['visitor', 'download'].includes(d.type) &&
+        d.dateKey === todayUtc &&
+        typeof d.dedupKey === 'string' &&
+        /^[a-f0-9]{16,64}$/.test(d.dedupKey) &&
+        segments[1] === `${d.dateKey}_${prefix}${d.dedupKey}` &&
+        ['www.lofiq.in', 'lofiq.in', 'mybackuplofiq.netlify.app'].includes(d.host) &&
+        typeof d.timestampMs === 'number' &&
+        (d.type !== 'download' || d.verifiedRequest === true)
+      );
+    }
+
+    if (segments[0] === 'site_analytics_daily') {
+      if (!requestResourceData) return false;
+      const dateKey = segments[1];
+      if (dateKey !== todayUtc) return false;
+      if (method === 'create') {
+        return (
+          requestResourceData.dateKey === dateKey &&
+          ((requestResourceData.visitors === 1 && requestResourceData.downloads === 0) ||
+            (requestResourceData.visitors === 0 && requestResourceData.downloads === 1))
+        );
+      }
+      if (method === 'update' && resourceData) {
+        return (
+          (requestResourceData.visitors === resourceData.visitors + 1 &&
+            requestResourceData.downloads === resourceData.downloads) ||
+          (requestResourceData.downloads === resourceData.downloads + 1 &&
+            requestResourceData.visitors === resourceData.visitors)
+        );
+      }
+      return false;
+    }
+
+    if (segments[0] === 'site_analytics_summary') {
+      if (segments[1] !== 'global' || !requestResourceData) return false;
+      if (method === 'create') {
+        return (
+          (requestResourceData.totalVisitors === 1 && requestResourceData.totalDownloads === 0) ||
+          (requestResourceData.totalVisitors === 0 && requestResourceData.totalDownloads === 1)
+        );
+      }
+      if (method === 'update' && resourceData) {
+        return (
+          (requestResourceData.totalVisitors === resourceData.totalVisitors + 1 &&
+            requestResourceData.totalDownloads === resourceData.totalDownloads) ||
+          (requestResourceData.totalDownloads === resourceData.totalDownloads + 1 &&
+            requestResourceData.totalVisitors === resourceData.totalVisitors)
+        );
+      }
+      return false;
+    }
+  }
+
+  // 5. Default Deny for all other collections
   return false;
 }
 
@@ -578,6 +650,76 @@ const tests = [
       participants: { ...baseRoom.participants, guest1: { id: "guest1", role: "host" } }
     }
   , expected: false },
+
+  // Analytics Privacy & Integrity rules
+  { name: "Unauthenticated user CANNOT read analytics summary", path: "site_analytics_summary/global", method: "read", auth: null, expected: false },
+  { name: "Non-owner authenticated user CANNOT read daily analytics", path: `site_analytics_daily/${new Date().toISOString().slice(0, 10)}`, method: "read", auth: { uid: "bob", token: { email: "bob@example.com", email_verified: true } }, expected: false },
+  { name: "Unverified owner email CANNOT read analytics receipts", path: "site_analytics_receipts/r1", method: "read", auth: { uid: "owner", token: { email: "itsafxal07@gmail.com", email_verified: false } }, expected: false },
+  { name: "Verified owner CAN read daily analytics", path: `site_analytics_daily/${new Date().toISOString().slice(0, 10)}`, method: "read", auth: { uid: "owner", token: { email: "itsafxal07@gmail.com", email_verified: true } }, expected: true },
+  { name: "Verified owner CAN read global analytics summary", path: "site_analytics_summary/global", method: "read", auth: { uid: "owner", token: { email: "itsafxal07@gmail.com", email_verified: true } }, expected: true },
+  {
+    name: "Public telemetry CAN create today verified visitor receipt",
+    path: `site_analytics_receipts/${new Date().toISOString().slice(0, 10)}_vis_${'a'.repeat(32)}`,
+    method: "create",
+    auth: null,
+    requestResourceData: {
+      type: "visitor",
+      dateKey: new Date().toISOString().slice(0, 10),
+      dedupKey: 'a'.repeat(32),
+      host: "www.lofiq.in",
+      timestampMs: Date.now(),
+      verifiedRequest: true
+    },
+    expected: true
+  },
+  {
+    name: "Unverified download click CANNOT create download receipt",
+    path: `site_analytics_receipts/${new Date().toISOString().slice(0, 10)}_dl_${'b'.repeat(32)}`,
+    method: "create",
+    auth: null,
+    requestResourceData: {
+      type: "download",
+      dateKey: new Date().toISOString().slice(0, 10),
+      dedupKey: 'b'.repeat(32),
+      host: "www.lofiq.in",
+      timestampMs: Date.now(),
+      verifiedRequest: false
+    },
+    expected: false
+  },
+  {
+    name: "Historical backdated receipt CANNOT be created",
+    path: `site_analytics_receipts/2020-01-01_vis_${'c'.repeat(32)}`,
+    method: "create",
+    auth: null,
+    requestResourceData: {
+      type: "visitor",
+      dateKey: "2020-01-01",
+      dedupKey: 'c'.repeat(32),
+      host: "www.lofiq.in",
+      timestampMs: Date.now(),
+      verifiedRequest: true
+    },
+    expected: false
+  },
+  {
+    name: "Attacker CANNOT inflate daily download counter by +50",
+    path: `site_analytics_daily/${new Date().toISOString().slice(0, 10)}`,
+    method: "update",
+    auth: null,
+    resourceData: { dateKey: new Date().toISOString().slice(0, 10), visitors: 10, downloads: 4 },
+    requestResourceData: { dateKey: new Date().toISOString().slice(0, 10), visitors: 10, downloads: 54 },
+    expected: false
+  },
+  {
+    name: "Daily download counter CAN increment by exactly +1",
+    path: `site_analytics_daily/${new Date().toISOString().slice(0, 10)}`,
+    method: "update",
+    auth: null,
+    resourceData: { dateKey: new Date().toISOString().slice(0, 10), visitors: 10, downloads: 4 },
+    requestResourceData: { dateKey: new Date().toISOString().slice(0, 10), visitors: 10, downloads: 5 },
+    expected: true
+  },
 
   // Default deny rule
   { name: "Unauthenticated user CANNOT access arbitrary system collection", path: "admin_secrets/keys", method: "read", auth: null, expected: false },

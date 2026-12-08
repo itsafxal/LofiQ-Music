@@ -1,0 +1,236 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="robots" content="noindex, nofollow" />
+  <meta name="theme-color" content="#000000" />
+  <title>LofiQ Analytics — Private Dashboard</title>
+
+  <link rel="icon" type="image/png" href="assets/logo.png" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&family=Outfit:wght@300;400;500;600;700;800&display=swap" rel="stylesheet" />
+
+  <link rel="stylesheet" href="styles.css?v=20261114_multiplatform_v3" />
+  <link rel="stylesheet" href="analytics.css?v=20261208_v1" />
+</head>
+<body class="analytics-body">
+  <!-- Ambient Black Liquid Glass Backdrop -->
+  <div class="liquid-mesh" aria-hidden="true">
+    <div class="liquid-orb orb-1"></div>
+    <div class="liquid-orb orb-2"></div>
+    <div class="liquid-orb orb-3"></div>
+    <div class="liquid-grid"></div>
+  </div>
+
+  <main class="analytics-shell">
+    <!-- =================================================================
+         Private Owner Authentication Gate
+         ================================================================= -->
+    <section id="auth-gate" class="auth-gate-wrap" aria-label="Owner sign in">
+      <div class="liquid-glass-card auth-card">
+        <div class="auth-brand-header">
+          <div class="auth-logo-ring">
+            <img src="assets/logo.png" alt="LofiQ Logo" />
+          </div>
+          <h1 class="auth-title">LofiQ Analytics</h1>
+          <p class="auth-subtitle">Private Owner Console</p>
+        </div>
+
+        <button type="button" id="google-signin-btn" class="glass-btn-google">
+          <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
+            <path fill="#4285F4" d="M23.745 12.27c0-.79-.07-1.54-.19-2.27H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-8.97z"/>
+            <path fill="#34A853" d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24z"/>
+            <path fill="#FBBC05" d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14z"/>
+            <path fill="#EA4335" d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96z"/>
+          </svg>
+          <span>Continue with Google</span>
+        </button>
+
+        <div class="auth-divider">or email</div>
+
+        <form id="email-signin-form" class="auth-form">
+          <input
+            type="email"
+            id="auth-email"
+            class="glass-input"
+            placeholder="Owner email"
+            autocomplete="email"
+            required
+          />
+          <input
+            type="password"
+            id="auth-password"
+            class="glass-input"
+            placeholder="Password"
+            autocomplete="current-password"
+            required
+          />
+          <button type="submit" id="email-signin-btn" class="glass-btn-secondary">
+            Sign In
+          </button>
+        </form>
+
+        <div id="auth-status" class="auth-status-banner is-hidden" role="status"></div>
+
+        <button type="button" id="restricted-signout-btn" class="glass-btn-secondary is-hidden" style="margin-top: 12px;">
+          Sign Out
+        </button>
+
+        <details id="firebase-config-drawer" class="config-drawer is-hidden">
+          <summary>
+            <span>Firebase Web App Setup</span>
+            <span>Configure</span>
+          </summary>
+          <div class="config-drawer-body">
+            <input
+              type="text"
+              id="cfg-api-key"
+              class="glass-input"
+              placeholder="Firebase Web API Key (AIza...)"
+            />
+            <input
+              type="text"
+              id="cfg-app-id"
+              class="glass-input"
+              placeholder="Firebase Web App ID (optional)"
+            />
+            <button type="button" id="save-cfg-btn" class="glass-btn-secondary">
+              Save Web Config
+            </button>
+          </div>
+        </details>
+      </div>
+    </section>
+
+    <!-- =================================================================
+         Authenticated Owner Dashboard
+         ================================================================= -->
+    <section id="dashboard-view" class="is-hidden" aria-label="LofiQ Analytics Dashboard">
+      <!-- Top Liquid Glass Header -->
+      <header class="liquid-glass-card dashboard-header">
+        <div class="brand-cluster">
+          <div class="brand-logo-chip">
+            <img src="assets/logo.png" alt="LofiQ Logo" />
+          </div>
+          <div class="brand-text-col">
+            <div class="brand-heading-row">
+              <span class="brand-name">LofiQ</span>
+              <span class="brand-pill">Analytics</span>
+            </div>
+            <span class="brand-subline" id="owner-identity">Private Owner Dashboard</span>
+          </div>
+        </div>
+
+        <div class="header-actions">
+          <button type="button" id="refresh-btn" class="icon-glass-btn" title="Refresh data">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="23 4 23 10 17 10"></polyline>
+              <polyline points="1 20 1 14 7 14"></polyline>
+              <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path>
+            </svg>
+            <span>Refresh</span>
+          </button>
+          <button type="button" id="signout-btn" class="icon-glass-btn" title="Sign out">
+            <span>Sign Out</span>
+          </button>
+        </div>
+      </header>
+
+      <!-- Date Filters -->
+      <div class="toolbar-row">
+        <div class="range-pill-group" role="tablist" aria-label="Date range filter">
+          <button type="button" class="glass-pill-tab" data-range="today" role="tab" aria-selected="false">Today</button>
+          <button type="button" class="glass-pill-tab is-active" data-range="7d" role="tab" aria-selected="true">7 Days</button>
+          <button type="button" class="glass-pill-tab" data-range="30d" role="tab" aria-selected="false">30 Days</button>
+          <button type="button" class="glass-pill-tab" data-range="all" role="tab" aria-selected="false">All Time</button>
+        </div>
+        <span class="sync-timestamp" id="last-synced-text">Syncing…</span>
+      </div>
+
+      <!-- Strictly TWO Statistic Cards -->
+      <div class="stats-grid">
+        <article id="card-visitors" class="liquid-glass-card stat-card is-selected" tabindex="0" role="button" aria-label="Show Visitors trend">
+          <div class="stat-card-top">
+            <span class="stat-label">Total Visitors</span>
+            <div class="stat-icon-box" aria-hidden="true">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"></path>
+                <circle cx="9" cy="7" r="4"></circle>
+                <path d="M23 21v-2a4 4 0 0 0-3-3.87"></path>
+                <path d="M16 3.13a4 4 0 0 1 0 7.75"></path>
+              </svg>
+            </div>
+          </div>
+          <div class="stat-value" id="stat-visitors-value">0</div>
+          <div class="stat-caption" id="stat-visitors-caption">Last 7 Days</div>
+        </article>
+
+        <article id="card-downloads" class="liquid-glass-card stat-card" tabindex="0" role="button" aria-label="Show Downloads trend">
+          <div class="stat-card-top">
+            <span class="stat-label">Total Downloads</span>
+            <div class="stat-icon-box" aria-hidden="true">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                <polyline points="7 10 12 15 17 10"></polyline>
+                <line x1="12" y1="15" x2="12" y2="3"></line>
+              </svg>
+            </div>
+          </div>
+          <div class="stat-value" id="stat-downloads-value">0</div>
+          <div class="stat-caption" id="stat-downloads-caption">Verified APK Requests • Last 7 Days</div>
+        </article>
+      </div>
+
+      <!-- Smooth Curved Area Line Chart -->
+      <section class="liquid-glass-card chart-card" aria-label="Trend visualization">
+        <div class="chart-header">
+          <div class="chart-title-group">
+            <h2 class="chart-title" id="chart-heading">Visitors Over Time</h2>
+            <p class="chart-subtitle" id="chart-subheading">Deduplicated daily website visitors • Last 7 Days</p>
+          </div>
+
+          <div class="metric-toggle-group" role="tablist" aria-label="Chart metric toggle">
+            <button type="button" class="glass-pill-tab is-active" data-metric="visitors" role="tab" aria-selected="true">Visitors</button>
+            <button type="button" class="glass-pill-tab" data-metric="downloads" role="tab" aria-selected="false">Downloads</button>
+          </div>
+        </div>
+
+        <div class="chart-stage" id="chart-stage">
+          <svg id="trend-chart-svg" class="chart-svg" viewBox="0 0 900 300" preserveAspectRatio="none" aria-label="Smooth trend chart">
+            <defs>
+              <linearGradient id="lofiqAreaGradient" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stop-color="#ffffff" stop-opacity="0.22"></stop>
+                <stop offset="65%" stop-color="#ffffff" stop-opacity="0.06"></stop>
+                <stop offset="100%" stop-color="#ffffff" stop-opacity="0"></stop>
+              </linearGradient>
+            </defs>
+            <g id="chart-grid-layer"></g>
+            <path id="chart-area-path" class="chart-area-path" d=""></path>
+            <path id="chart-line-path" class="chart-line-path" d=""></path>
+            <g id="chart-hover-layer" class="is-hidden">
+              <line id="hover-crosshair" class="chart-crosshair" x1="0" y1="0" x2="0" y2="0"></line>
+              <circle id="hover-dot-halo" class="chart-active-dot-halo" cx="0" cy="0" r="11"></circle>
+              <circle id="hover-dot" class="chart-active-dot" cx="0" cy="0" r="4.5"></circle>
+            </g>
+            <g id="chart-labels-layer"></g>
+          </svg>
+
+          <div id="chart-tooltip" class="chart-tooltip" role="status">
+            <div class="chart-tooltip-date" id="tooltip-date"></div>
+            <div class="chart-tooltip-value" id="tooltip-value"></div>
+          </div>
+
+          <div id="chart-empty-pill" class="chart-empty-pill is-hidden">
+            No recorded activity for this range yet
+          </div>
+        </div>
+      </section>
+    </section>
+  </main>
+
+  <script src="firebase-config.js?v=20261208_v1"></script>
+  <script type="module" src="analytics.js?v=20261208_v1"></script>
+</body>
+</html>

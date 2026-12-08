@@ -1,5 +1,7 @@
 User-agent: *
 Allow: /
 Disallow: /downloads/
+Disallow: /analytics
+Disallow: /api/
 
 Sitemap: https://www.lofiq.in/sitemap.xml
