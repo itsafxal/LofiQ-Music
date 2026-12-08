@@ -1,6 +1,6 @@
 {
   "version": 2,
-  "cleanUrls": true,
+  "cleanUrls": false,
   "rewrites": [
     { "source": "/android-download", "destination": "/android-download.html" },
     { "source": "/desktop-download", "destination": "/desktop-download.html" },
