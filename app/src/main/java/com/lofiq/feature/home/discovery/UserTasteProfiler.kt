@@ -72,6 +72,7 @@ object UserTasteProfiler {
         val artistScores = mutableMapOf<String, Double>()
         val artistDisplay = mutableMapOf<String, String>()
         val artistSamples = mutableMapOf<String, MutableList<Song>>()
+        val artistSampleIds = mutableMapOf<String, HashSet<String>>()
         val languageScores = mutableMapOf<MusicLanguage, Double>()
         val moodScores = mutableMapOf<String, Double>()
         val songScoreMap = mutableMapOf<String, Double>()
@@ -100,9 +101,12 @@ object UserTasteProfiler {
                 if (key.isBlank()) continue
                 artistDisplay.putIfAbsent(key, artistName)
                 artistScores[key] = (artistScores[key] ?: 0.0) + weighted
-                val sampleList = artistSamples.getOrPut(key) { mutableListOf() }
-                if (sampleList.none { it.id == song.id }) {
-                    sampleList.add(song)
+                val sampleIds = artistSampleIds.getOrPut(key) { HashSet() }
+                if (sampleIds.add(song.id)) {
+                    val sampleList = artistSamples.getOrPut(key) { mutableListOf() }
+                    if (sampleList.size < 25) {
+                        sampleList.add(song)
+                    }
                 }
             }
         }

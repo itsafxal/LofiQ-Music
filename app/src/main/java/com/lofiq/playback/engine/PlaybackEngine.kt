@@ -2087,7 +2087,7 @@ class PlaybackEngine @Inject constructor(
                 if (currentSong?.id == targetSong.id &&
                     !isTransitioning &&
                     currentQueue.size == songs.size &&
-                    currentQueue.map { it.song.id } == songs.map { it.id } &&
+                    currentQueue.indices.all { idx -> currentQueue[idx].song.id == songs[idx].id } &&
                     activePlayer.playbackState != Player.STATE_IDLE &&
                     activePlayer.playbackState != Player.STATE_ENDED
                 ) {
@@ -3479,7 +3479,6 @@ class PlaybackEngine @Inject constructor(
                                 })
                                 updateState()
                                 triggerUpcomingPrefetch()
-                                maybePreloadAfterQueueChange()
                                 persistQueue()
                                 queuePersistedInRefill = true
                                 LofiQLogger.d(
@@ -3493,6 +3492,13 @@ class PlaybackEngine @Inject constructor(
                     // Persist newly resolved lockedSessionLanguage / lockedSessionMood even when refill yields 0 eligible tracks
                     if (sessionLockChanged && !queuePersistedInRefill) {
                         persistQueue()
+                    }
+                }
+                if (expectedGen == _playbackSessionGeneration.value && _isSmartAutoplay.value) {
+                    withContext(dispatchers.main) {
+                        if (expectedGen == _playbackSessionGeneration.value) {
+                            maybePreloadAfterQueueChange()
+                        }
                     }
                 }
             } catch (e: CancellationException) {

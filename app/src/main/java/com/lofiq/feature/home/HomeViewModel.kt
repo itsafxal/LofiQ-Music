@@ -238,17 +238,26 @@ class HomeViewModel @Inject constructor(
     @Volatile private var lastDoubleTapRefreshTime = 0L
     @Volatile private var pendingFeedRecovery = false
     @Volatile private var lastResolvedArtistSignature: String = ""
+    @Volatile private var hasHydratedDiskOrLiveFeed = false
+    @Volatile private var hasReceivedLocalData = false
+    @Volatile private var isShowingWarmSnapshot = false
+    @Volatile private var warmSnapshotAccountScope: String = ""
+    @Volatile private var lastSavedSnapshotHash: Int = 0
 
     private var foregroundTimerJob: Job? = null
     private var prefetchShelfArtworksJob: Job? = null
+    private var spotifyPersonalizationJob: Job? = null
+    private var youtubePersonalizationJob: Job? = null
     private var lastPrefetchSignature: Int = 0
     private var rebuildJob: Job? = null
     private var signalPersistJob: Job? = null
+    private var snapshotSaveJob: Job? = null
     private var refreshJob: Job? = null
     private var liveRefreshJob: Job? = null
     private var loadMoreJob: Job? = null
 
     init {
+        restoreWarmSnapshotIfAvailable()
         loadPersistedSignals()
         observeExplicitMusicPreferences()
         observeLocalData()
@@ -259,8 +268,99 @@ class HomeViewModel @Inject constructor(
         loadInitialFeed()
     }
 
+    private fun restoreWarmSnapshotIfAvailable() {
+        val snap = runCatching { homeFeedCacheManager.getMemoryLastHomeSnapshot() }.getOrNull() ?: return
+        if (snap.shelves.isEmpty()) return
+        applyWarmHomeSnapshot(snap)
+    }
+
+    private fun applyWarmHomeSnapshot(snapshot: HomeFeedCacheManager.LastHomeScreenSnapshot) {
+        val restoredShelves = snapshot.shelves.map { persisted ->
+            val layout = runCatching { ShelfLayout.valueOf(persisted.layoutName) }
+                .getOrDefault(ShelfLayout.CAROUSEL)
+            HomeShelf(
+                id = persisted.id,
+                title = persisted.title,
+                subtitle = persisted.subtitle,
+                layout = layout,
+                songs = persisted.songs,
+                artists = persisted.artists,
+                hasMoreSongs = persisted.hasMoreSongs
+            )
+        }
+        if (restoredShelves.isEmpty()) return
+
+        val restoredArtists = restoredShelves
+            .firstOrNull { it.layout == ShelfLayout.ARTIST_CIRCLE && it.artists.isNotEmpty() }
+            ?.artists
+        if (!restoredArtists.isNullOrEmpty() && artistCache.isEmpty()) {
+            artistCache.addAll(restoredArtists)
+        }
+
+        isShowingWarmSnapshot = true
+        warmSnapshotAccountScope = snapshot.accountScope
+        _uiState.update { state ->
+            state.copy(
+                shelves = restoredShelves,
+                availableCategories = if (snapshot.availableCategories.isNotEmpty()) {
+                    snapshot.availableCategories
+                } else {
+                    state.availableCategories
+                },
+                isInitialLoading = false
+            )
+        }
+        prefetchShelfArtworks(restoredShelves)
+    }
+
+    private fun schedulePersistLastHomeSnapshot(
+        shelves: List<HomeShelf>,
+        categories: List<String>
+    ) {
+        val snapshotShelves = shelves
+            .asSequence()
+            .filter { !it.isDehydrated && (it.songs.isNotEmpty() || it.artists.isNotEmpty()) }
+            .take(HomeFeedCacheManager.MAX_SNAPSHOT_SHELVES)
+            .map { shelf ->
+                HomeFeedCacheManager.PersistedHomeShelf(
+                    id = shelf.id,
+                    title = shelf.title,
+                    subtitle = shelf.subtitle,
+                    layoutName = shelf.layout.name,
+                    songs = shelf.songs.take(HomeFeedCacheManager.MAX_SNAPSHOT_SONGS_PER_SHELF),
+                    artists = shelf.artists.take(HomeFeedCacheManager.MAX_SNAPSHOT_ARTISTS),
+                    hasMoreSongs = shelf.hasMoreSongs
+                )
+            }
+            .toList()
+        if (snapshotShelves.isEmpty()) return
+
+        val scope = resolveActiveAccountScope()
+        val sig = 31 * scope.hashCode() + snapshotShelves.fold(1) { acc, s ->
+            val trackSig = s.songs.fold(1) { a, song -> 31 * a + song.id.hashCode() }
+            val artistSig = s.artists.fold(1) { a, art -> 31 * a + art.id.hashCode() + art.artworkUrl.hashCode() }
+            31 * acc + s.id.hashCode() + trackSig + artistSig
+        }
+        if (sig == lastSavedSnapshotHash) return
+
+        snapshotSaveJob?.cancel()
+        snapshotSaveJob = viewModelScope.launch(Dispatchers.IO) {
+            delay(350L)
+            lastSavedSnapshotHash = sig
+            homeFeedCacheManager.saveLastHomeSnapshot(
+                HomeFeedCacheManager.LastHomeScreenSnapshot(
+                    schemaVersion = 1,
+                    accountScope = scope,
+                    availableCategories = categories,
+                    shelves = snapshotShelves,
+                    savedAtMs = System.currentTimeMillis()
+                )
+            )
+        }
+    }
+
     private fun observeExplicitMusicPreferences() {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.Default) {
             val langFlow = runCatching { preferences.preferredMusicLanguages }.getOrNull() ?: emptyFlow<List<String>>()
             val artistFlow = runCatching { preferences.preferredMusicArtists }.getOrNull() ?: emptyFlow<List<String>>()
             combine(
@@ -329,6 +429,8 @@ class HomeViewModel @Inject constructor(
                 )
             }
 
+            isShowingWarmSnapshot = false
+            lastSavedSnapshotHash = 0
             homeFeedCacheManager.invalidatePersonalizedRecommendations()
             shelfCache.clear()
             verifiedShelfKeys.clear()
@@ -516,23 +618,52 @@ class HomeViewModel @Inject constructor(
     }
 
     private fun observeAccountChanges() {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.Default) {
             combine(spotifyAccount, userAccount) { sp, yt -> sp to yt }
-                .distinctUntilChanged()
+                .distinctUntilChanged { old, new ->
+                    old.first.isLoggedIn == new.first.isLoggedIn &&
+                        old.second.isLoggedIn == new.second.isLoggedIn &&
+                        old.first.name == new.first.name &&
+                        old.second.email == new.second.email
+                }
                 .collect { (sp, yt) ->
                     val newScope = resolveActiveAccountScope()
                     runCatching { preferences.setPreferenceAccountScope(newScope) }
-                    if (sp.isLoggedIn) refreshSpotifyPersonalization()
-                    if (yt.isLoggedIn) refreshYouTubePersonalization()
+                    val accountLoggedIn = sp.isLoggedIn || yt.isLoggedIn
+                    if (isShowingWarmSnapshot &&
+                        warmSnapshotAccountScope.isNotBlank() &&
+                        accountLoggedIn &&
+                        newScope != warmSnapshotAccountScope
+                    ) {
+                        isShowingWarmSnapshot = false
+                        warmSnapshotAccountScope = ""
+                        lastSavedSnapshotHash = 0
+                        homeFeedCacheManager.invalidateLastHomeSnapshot()
+                        shelfCache.clear()
+                        verifiedShelfKeys.clear()
+                        artistCache.clear()
+                    }
+                    if (sp.isLoggedIn) refreshSpotifyPersonalization(force = false)
+                    if (yt.isLoggedIn) refreshYouTubePersonalization(force = false)
                     rebuildShelves()
                 }
         }
     }
 
-    private fun refreshSpotifyPersonalization() {
-        viewModelScope.launch {
+    private fun refreshSpotifyPersonalization(force: Boolean = false) {
+        if (!force && homeFeedCacheManager.isShelfFresh("spotify_recommendations") &&
+            shelfCache.containsKey("spotify_recommendations")
+        ) {
+            return
+        }
+        if (spotifyPersonalizationJob?.isActive == true && !force) return
+        spotifyPersonalizationJob?.cancel()
+        spotifyPersonalizationJob = viewModelScope.launch(Dispatchers.IO) {
             try {
-                val spotifyFavorites = favoriteSongs.filter { it.providerId == "spotify" || it.id.startsWith("sp_") }
+                val spotifyFavorites = favoriteSongs.asSequence()
+                    .filter { it.providerId == "spotify" || it.id.startsWith("sp_") }
+                    .take(100)
+                    .toList()
                 val topArtist = spotifyFavorites
                     .flatMap { ArtistIdentityNormalizer.extractArtists(it.artist) }
                     .groupingBy { ArtistIdentityNormalizer.canonicalKey(it) }
@@ -564,13 +695,20 @@ class HomeViewModel @Inject constructor(
         }
     }
 
-    private fun refreshYouTubePersonalization() {
-        viewModelScope.launch {
+    private fun refreshYouTubePersonalization(force: Boolean = false) {
+        if (!force && homeFeedCacheManager.isShelfFresh("youtube_mix") &&
+            shelfCache.containsKey("youtube_mix")
+        ) {
+            return
+        }
+        if (youtubePersonalizationJob?.isActive == true && !force) return
+        youtubePersonalizationJob?.cancel()
+        youtubePersonalizationJob = viewModelScope.launch(Dispatchers.IO) {
             try {
-                val ytFavorites = favoriteSongs.filter {
+                val ytFavorites = favoriteSongs.asSequence().filter {
                     !it.id.startsWith("sp_") && !it.id.startsWith("local_") &&
                         it.providerId != "local_download" && it.providerId != "spotify" && it.providerId != "local"
-                }
+                }.take(50).toList()
                 val seed = ytFavorites.firstOrNull() ?: historySongs.firstOrNull()
                 if (seed != null) {
                     val recommended = musicRepository.getRelatedSongs(seed, limit = 18)
@@ -591,7 +729,7 @@ class HomeViewModel @Inject constructor(
     }
 
     private fun observeLocalData() {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.Default) {
             val playlistFlow = libraryRepository.observePlaylists()
             combine(
                 libraryRepository.observeHistory(),
@@ -643,13 +781,21 @@ class HomeViewModel @Inject constructor(
 
                 updateDynamicCategories(profile)
 
+                val isFirstLocalSnapshot = !hasReceivedLocalData
+                hasReceivedLocalData = true
+
                 if ((prevTopKey != newTopKey || prevLang != newLang || artistCache.isEmpty()) &&
                     playbackEngine.isOnlineNow()
                 ) {
                     updateDynamicArtists(profile)
                 }
 
-                rebuildShelves()
+                if (isFirstLocalSnapshot && hasHydratedDiskOrLiveFeed && isShowingWarmSnapshot) {
+                    isShowingWarmSnapshot = false
+                    rebuildShelves(forceImmediateReplace = true)
+                } else {
+                    rebuildShelves()
+                }
             }
         }
     }
@@ -672,10 +818,10 @@ class HomeViewModel @Inject constructor(
     private fun recomputeTasteProfile(): PersonalizedTasteProfile {
         val profile = UserTasteProfiler.buildProfile(
             TasteSignalInput(
-                history = historySongs,
-                favorites = favoriteSongs,
-                playlistSongs = playlistSongs,
-                downloads = downloadedSongs,
+                history = historySongs.take(120),
+                favorites = favoriteSongs.take(200),
+                playlistSongs = playlistSongs.take(200),
+                downloads = downloadedSongs.take(100),
                 recentSearches = recentSearchItems,
                 interactions = interactionSignals.toList(),
                 explicitPreferredLanguages = explicitPreferredLanguages,
@@ -785,7 +931,8 @@ class HomeViewModel @Inject constructor(
     }
 
     fun loadInitialFeed() {
-        // 1. Instant in-memory cache (<1ms)
+        // 1. Instant in-memory snapshot or memory shelf cache (<1ms)
+        restoreWarmSnapshotIfAvailable()
         val memShelves = homeFeedCacheManager.getMemoryCachedShelves()
         val memArtists = homeFeedCacheManager.getMemoryCachedArtists()
         if (memShelves.isNotEmpty()) {
@@ -804,12 +951,23 @@ class HomeViewModel @Inject constructor(
                 )
             }
             hydratePlannedSpecsForOfflineOrWarmStart("All")
-            rebuildShelves()
+            hasHydratedDiskOrLiveFeed = true
+            if (hasReceivedLocalData || !isShowingWarmSnapshot) {
+                isShowingWarmSnapshot = false
+                rebuildShelves(forceImmediateReplace = true)
+            }
             _uiState.update { it.copy(isInitialLoading = false) }
         }
 
-        // 2. Async single-batch Room restore (<50ms) + stale-while-revalidate
-        viewModelScope.launch {
+        // 2. Fast single-file last-Home snapshot (<5ms) + Room batch restore + silent background refresh
+        viewModelScope.launch(Dispatchers.Default) {
+            if (_uiState.value.shelves.isEmpty()) {
+                val diskSnap = runCatching { homeFeedCacheManager.prewarmLastHomeSnapshot() }.getOrNull()
+                if (diskSnap != null && diskSnap.shelves.isNotEmpty()) {
+                    applyWarmHomeSnapshot(diskSnap)
+                }
+            }
+
             if (shelfCache.isEmpty()) {
                 val (diskShelves, diskArtists) = homeFeedCacheManager.loadFromDisk()
                 if (diskShelves.isNotEmpty()) {
@@ -828,18 +986,27 @@ class HomeViewModel @Inject constructor(
                         )
                     }
                     hydratePlannedSpecsForOfflineOrWarmStart("All")
-                    rebuildShelves()
+                    hasHydratedDiskOrLiveFeed = true
+                    if (hasReceivedLocalData || _uiState.value.shelves.isEmpty()) {
+                        isShowingWarmSnapshot = false
+                        rebuildShelves(forceImmediateReplace = true)
+                    }
                     _uiState.update { it.copy(isInitialLoading = false) }
                 }
             }
 
+            hasHydratedDiskOrLiveFeed = true
+
             if (!playbackEngine.isOnlineNow()) {
                 pendingFeedRecovery = true
+                if (hasReceivedLocalData) {
+                    isShowingWarmSnapshot = false
+                }
                 _uiState.update {
                     it.copy(
                         isInitialLoading = false,
                         isOfflineMode = true,
-                        errorMessage = if (shelfCache.isEmpty() && historySongs.isEmpty() && downloadedSongs.isEmpty()) {
+                        errorMessage = if (shelfCache.isEmpty() && _uiState.value.shelves.isEmpty() && historySongs.isEmpty() && downloadedSongs.isEmpty()) {
                             "You're offline. Connect to Wi-Fi or mobile data to browse online music."
                         } else null
                     )
@@ -847,8 +1014,9 @@ class HomeViewModel @Inject constructor(
                 return@launch
             }
 
-            if (shelfCache.isEmpty()) {
+            if (shelfCache.isEmpty() && _uiState.value.shelves.isEmpty()) {
                 _uiState.update { it.copy(isInitialLoading = true, isOfflineMode = false, errorMessage = null) }
+                isShowingWarmSnapshot = false
                 fetchFeedBatch(0, forceRefresh = false)
                 _uiState.update { it.copy(isInitialLoading = false) }
             } else {
@@ -930,6 +1098,7 @@ class HomeViewModel @Inject constructor(
 
     fun selectCategory(category: String) {
         if (_uiState.value.selectedCategory == category) return
+        isShowingWarmSnapshot = false
         _uiState.update {
             it.copy(
                 selectedCategory = category,
@@ -943,7 +1112,7 @@ class HomeViewModel @Inject constructor(
         viewportLastShelfIndex = 8
         lastWindowAnchorIndex = 0
         hydratePlannedSpecsForOfflineOrWarmStart(category)
-        rebuildShelves()
+        rebuildShelves(forceImmediateReplace = true)
         if (playbackEngine.isOnlineNow()) {
             viewModelScope.launch {
                 fetchCategoryBatch(category, batch = 0, forceRefresh = false)
@@ -1073,7 +1242,7 @@ class HomeViewModel @Inject constructor(
         val novelShelfCount: Int
     )
 
-    private suspend fun silentLiveRefresh(forceRefresh: Boolean = false) {
+    private suspend fun silentLiveRefresh(forceRefresh: Boolean = false) = withContext(Dispatchers.Default) {
         try {
             val profile = recomputeTasteProfile()
             val currentYear = Calendar.getInstance().get(Calendar.YEAR)
@@ -1089,15 +1258,17 @@ class HomeViewModel @Inject constructor(
             )
             executePlannedSpecs(category = "All", specs = specs, forceRefresh = forceRefresh)
             updateDynamicArtists(profile)
-            if (spotifyAccount.value.isLoggedIn) refreshSpotifyPersonalization()
-            if (userAccount.value.isLoggedIn) refreshYouTubePersonalization()
-            rebuildShelves()
+            if (spotifyAccount.value.isLoggedIn) refreshSpotifyPersonalization(force = forceRefresh)
+            if (userAccount.value.isLoggedIn) refreshYouTubePersonalization(force = forceRefresh)
+            hasHydratedDiskOrLiveFeed = true
+            isShowingWarmSnapshot = false
+            rebuildShelves(forceImmediateReplace = true)
         } catch (e: Exception) {
             LofiQLogger.w(LofiQLogger.Category.UI, "Silent live refresh error: ${e.message}")
         }
     }
 
-    private suspend fun fetchFeedBatch(batch: Int, forceRefresh: Boolean): BatchExecutionResult {
+    private suspend fun fetchFeedBatch(batch: Int, forceRefresh: Boolean): BatchExecutionResult = withContext(Dispatchers.Default) {
         val profile = recomputeTasteProfile()
         val currentYear = Calendar.getInstance().get(Calendar.YEAR)
         val existingSpecs = plannedSpecsByCategory.getOrPut("All") { CopyOnWriteArrayList() }
@@ -1118,29 +1289,31 @@ class HomeViewModel @Inject constructor(
         }
         val novelAdded = executePlannedSpecs(category = "All", specs = specs, forceRefresh = forceRefresh)
         rebuildShelves()
-        return BatchExecutionResult(plannedCount = specs.size, novelShelfCount = novelAdded)
+        return@withContext BatchExecutionResult(plannedCount = specs.size, novelShelfCount = novelAdded)
     }
 
     private suspend fun fetchCategoryBatch(category: String, batch: Int, forceRefresh: Boolean): BatchExecutionResult {
         if (category == "All") return fetchFeedBatch(batch, forceRefresh)
-        val profile = recomputeTasteProfile()
-        val currentYear = Calendar.getInstance().get(Calendar.YEAR)
-        val existingSpecs = plannedSpecsByCategory.getOrPut(category) { CopyOnWriteArrayList() }
-        val alreadyKeys = existingSpecs.map { it.cacheKey }.toSet()
+        return withContext(Dispatchers.Default) {
+            val profile = recomputeTasteProfile()
+            val currentYear = Calendar.getInstance().get(Calendar.YEAR)
+            val existingSpecs = plannedSpecsByCategory.getOrPut(category) { CopyOnWriteArrayList() }
+            val alreadyKeys = existingSpecs.map { it.cacheKey }.toSet()
 
-        val specs = DynamicShelfPlanner.planBatch(
-            profile = profile,
-            selectedCategory = category,
-            batch = batch,
-            currentYear = currentYear,
-            alreadyPlannedKeys = alreadyKeys,
-            sessionSeed = sessionSeed,
-            sessionDiscoveredArtists = sessionDiscoveredArtists.toList(),
-            sessionDiscoveredSeeds = sessionDiscoveredSeeds.toList()
-        )
-        val novelAdded = executePlannedSpecs(category = category, specs = specs, forceRefresh = forceRefresh)
-        rebuildShelves()
-        return BatchExecutionResult(plannedCount = specs.size, novelShelfCount = novelAdded)
+            val specs = DynamicShelfPlanner.planBatch(
+                profile = profile,
+                selectedCategory = category,
+                batch = batch,
+                currentYear = currentYear,
+                alreadyPlannedKeys = alreadyKeys,
+                sessionSeed = sessionSeed,
+                sessionDiscoveredArtists = sessionDiscoveredArtists.toList(),
+                sessionDiscoveredSeeds = sessionDiscoveredSeeds.toList()
+            )
+            val novelAdded = executePlannedSpecs(category = category, specs = specs, forceRefresh = forceRefresh)
+            rebuildShelves()
+            BatchExecutionResult(plannedCount = specs.size, novelShelfCount = novelAdded)
+        }
     }
 
     private suspend fun executePlannedSpecs(
@@ -1600,17 +1773,31 @@ class HomeViewModel @Inject constructor(
         rebuildShelves()
     }
 
-    private fun rebuildShelves() {
+    private fun rebuildShelves(forceImmediateReplace: Boolean = false) {
+        if (!forceImmediateReplace &&
+            isShowingWarmSnapshot &&
+            (!hasHydratedDiskOrLiveFeed || !hasReceivedLocalData) &&
+            _uiState.value.shelves.isNotEmpty()
+        ) {
+            return
+        }
         val hasExistingShelves = _uiState.value.shelves.isNotEmpty()
         rebuildJob?.cancel()
         rebuildJob = viewModelScope.launch(Dispatchers.Default) {
             // Coalesce rapid observer cascades once initial cached shelves are already on screen
-            if (hasExistingShelves) {
+            if (hasExistingShelves && !forceImmediateReplace) {
                 delay(48)
             }
+            val categoryAtBuild = _uiState.value.selectedCategory
             val built = buildShelvesSnapshot()
             _uiState.update { state ->
                 if (state.shelves == built) state else state.copy(shelves = built)
+            }
+            if (categoryAtBuild == "All" &&
+                !isShowingWarmSnapshot &&
+                built.any { !it.isDehydrated && (it.songs.isNotEmpty() || it.artists.isNotEmpty()) }
+            ) {
+                schedulePersistLastHomeSnapshot(built, _uiState.value.availableCategories)
             }
             prefetchShelfArtworks(built)
         }
@@ -1858,9 +2045,9 @@ class HomeViewModel @Inject constructor(
 
         // 3. DISTINCT HIGH-RELEVANCE QUICK PICKS (5-song vertical layout, distinct from Recently Played)
         val quickPicksRaw = buildList {
-            addAll(profile.heavyRotationSongs)
-            addAll(favoriteSongs)
-            addAll(playlistSongs)
+            addAll(profile.heavyRotationSongs.take(18))
+            addAll(favoriteSongs.take(100))
+            addAll(playlistSongs.take(80))
             (profile.topArtists.map { it.displayName } + profile.explicitArtists)
                 .distinctBy { ArtistIdentityNormalizer.canonicalKey(it) }
                 .take(3)
@@ -2343,6 +2530,9 @@ class HomeViewModel @Inject constructor(
 
     fun signOutAuth() {
         viewModelScope.launch {
+            isShowingWarmSnapshot = false
+            lastSavedSnapshotHash = 0
+            homeFeedCacheManager.invalidateLastHomeSnapshot()
             authRepository.signOut()
             refreshFeed()
         }
@@ -2350,8 +2540,11 @@ class HomeViewModel @Inject constructor(
 
     fun signOutSpotify() {
         viewModelScope.launch {
+            isShowingWarmSnapshot = false
+            lastSavedSnapshotHash = 0
+            homeFeedCacheManager.invalidateLastHomeSnapshot()
             spotifyAuthRepository.signOut()
-            rebuildShelves()
+            rebuildShelves(forceImmediateReplace = true)
         }
     }
 
@@ -2365,6 +2558,7 @@ class HomeViewModel @Inject constructor(
         super.onCleared()
         stopForegroundPeriodicTimer()
         rebuildJob?.cancel()
+        snapshotSaveJob?.cancel()
         prefetchShelfArtworksJob?.cancel()
     }
 }

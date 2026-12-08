@@ -442,7 +442,19 @@ object QueueAdmissionGate {
 
     private fun containsWholePhrase(text: String, phrase: String): Boolean {
         if (text.isBlank() || phrase.isBlank()) return false
-        return Regex("""(?<![\p{L}\p{Nd}])${Regex.escape(phrase.lowercase(Locale.ROOT))}(?![\p{L}\p{Nd}])""")
-            .containsMatchIn(text)
+        val needle = phrase.lowercase(Locale.ROOT)
+        if (needle.length > text.length) return false
+        var searchFrom = 0
+        val maxStart = text.length - needle.length
+        while (searchFrom <= maxStart) {
+            val idx = text.indexOf(needle, startIndex = searchFrom)
+            if (idx < 0) return false
+            val end = idx + needle.length
+            val leftOk = idx == 0 || !Character.isLetterOrDigit(Character.codePointBefore(text, idx))
+            val rightOk = end == text.length || !Character.isLetterOrDigit(Character.codePointAt(text, end))
+            if (leftOk && rightOk) return true
+            searchFrom = idx + 1
+        }
+        return false
     }
 }

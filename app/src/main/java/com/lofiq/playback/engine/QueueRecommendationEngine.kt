@@ -429,7 +429,7 @@ class QueueRecommendationEngine @Inject constructor(
         val rawId = song.id.removePrefix("yt_").trim()
         if ((song.providerId == "youtube" || song.id.startsWith("yt_")) &&
             rawId.length == 11 &&
-            rawId.matches(Regex("^[a-zA-Z0-9_-]{11}$"))
+            YOUTUBE_VIDEO_ID_REGEX.matches(rawId)
         ) {
             return rawId
         }
@@ -491,6 +491,8 @@ class QueueRecommendationEngine @Inject constructor(
     }
 
     companion object {
+        private val YOUTUBE_VIDEO_ID_REGEX = Regex("^[a-zA-Z0-9_-]{11}$")
+
         fun toVibeClassification(
             language: DiscoveryLanguage?,
             mood: QueueMood
@@ -524,6 +526,11 @@ class QueueRecommendationEngine @Inject constructor(
  * and diversity sequencing engine.
  */
 object QueueRecommendationPlanner {
+
+    private val NON_ALNUM_INDIC_SPACE_REGEX = Regex("""[^a-z0-9\u0900-\u0DFF ]""")
+    private val NON_ALNUM_INDIC_SPLIT_REGEX = Regex("""[^a-z0-9\u0900-\u0DFF]+""")
+    private val NON_ASCII_ALNUM_SPACE_REGEX = Regex("""[^a-z0-9 ]""")
+    private val COLLAPSE_WHITESPACE_REGEX = Regex("""\s+""")
 
     private val FROM_MOVIE_REGEX = Regex(
         """(?i)(?:\(\s*from\s*["'“]?([^"'”\)]+)["'”]?[^)]*\)|\[\s*from\s*["'“]?([^"'”\]]+)["'”]?[^\]]*\]|\bfrom\s+["'“]([^"'”]+)["'”])"""
@@ -593,8 +600,8 @@ object QueueRecommendationPlanner {
         val cleaned = source
             .replace(ALBUM_NOISE_REGEX, " ")
             .lowercase()
-            .replace(Regex("""[^a-z0-9\u0900-\u0DFF ]"""), " ")
-            .replace(Regex("""\s+"""), " ")
+            .replace(NON_ALNUM_INDIC_SPACE_REGEX, " ")
+            .replace(COLLAPSE_WHITESPACE_REGEX, " ")
             .trim()
         if (cleaned.length < 3 || cleaned == "single" || cleaned == "unknown") return ""
         return cleaned.replace(" ", "_")
@@ -622,7 +629,7 @@ object QueueRecommendationPlanner {
 
     fun detectMood(song: Song): QueueMood {
         val text = "${song.title} ${song.album} ${song.artist}".lowercase()
-        val words = text.split(Regex("""[^a-z0-9\u0900-\u0DFF]+""")).toSet()
+        val words = text.split(NON_ALNUM_INDIC_SPLIT_REGEX).toSet()
 
         if (DEVOTIONAL_SIGNALS.any { text.contains(it) }) return QueueMood.DEVOTIONAL
         if (RAP_SIGNALS.any { text.contains(it) } || "rap" in words) return QueueMood.RAP_HIPHOP
@@ -748,8 +755,8 @@ object QueueRecommendationPlanner {
             val cleanedTitleAlbum = fromTitle
                 .replace(ALBUM_NOISE_REGEX, " ")
                 .lowercase()
-                .replace(Regex("""[^a-z0-9\u0900-\u0DFF ]"""), " ")
-                .replace(Regex("""\s+"""), " ")
+                .replace(NON_ALNUM_INDIC_SPACE_REGEX, " ")
+                .replace(COLLAPSE_WHITESPACE_REGEX, " ")
                 .trim()
                 .replace(" ", "_")
             if (cleanedTitleAlbum.length >= 3 && cleanedTitleAlbum != "single" && cleanedTitleAlbum != "unknown") {
@@ -765,10 +772,14 @@ object QueueRecommendationPlanner {
         "female", "male", "dj"
     )
 
+    private val VARIANT_TOKEN_REGEXES = DISTINCT_VARIANT_TOKENS.map { token ->
+        token to Regex("""(?i)\b${Regex.escape(token)}\b""")
+    }
+
     private fun recordingVariantSignature(title: String): String {
         val lower = title.lowercase()
-        val matched = DISTINCT_VARIANT_TOKENS.filter { token ->
-            Regex("""(?i)\b${Regex.escape(token)}\b""").containsMatchIn(lower)
+        val matched = VARIANT_TOKEN_REGEXES.mapNotNull { (token, regex) ->
+            if (regex.containsMatchIn(lower)) token else null
         }
         return matched.sorted().joinToString("+")
     }
@@ -903,7 +914,7 @@ object QueueRecommendationPlanner {
                 val matchesBlockedMovieOrAlbum = knownAlbumsForTitle != null &&
                     candidateAlbumKeys.any { it in knownAlbumsForTitle }
 
-                val normalizedAlbumText = candidate.album.lowercase().replace(Regex("""[^a-z0-9 ]"""), " ").replace(Regex("""\s+"""), "_")
+                val normalizedAlbumText = candidate.album.lowercase().replace(NON_ASCII_ALNUM_SPACE_REGEX, " ").replace(COLLAPSE_WHITESPACE_REGEX, "_")
                 val albumCreditsBlockedArtist = knownArtistsForTitle != null &&
                     knownArtistsForTitle.any { artistKey -> artistKey.length >= 5 && normalizedAlbumText.contains(artistKey) }
 

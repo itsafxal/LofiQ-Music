@@ -129,7 +129,36 @@
     <!-- CHANGELOG FEED -->
     <section style="max-width: 900px; margin: 0 auto; padding: 0 24px 80px 24px;">
       
-      <!-- RELEASE 1: Android v2.0.1 (Latest Stable) -->
+      <!-- RELEASE 1: Android v2.0.2 (Latest Stable) -->
+      <article class="changelog-card liquid-glass-card" style="margin-bottom: 32px;">
+        <div class="changelog-header">
+          <div>
+            <div class="changelog-tag" style="background: rgba(255, 255, 255, 0.12); color: #fff;">Android &amp; TV Release</div>
+            <h2 class="changelog-title" style="font-size: 1.4rem;">v2.0.2 (Build 77) — Instant Home Launch, Authenticated Stability &amp; Playlist Speed Fix</h2>
+            <p class="changelog-date">December 8, 2026</p>
+          </div>
+          <div class="changelog-version-wrap">
+            <span class="version-chip dynamic-version">v2.0.2</span>
+            <span class="version-stable">Latest Stable</span>
+          </div>
+        </div>
+
+        <ul class="changelog-list">
+          <li><span class="bullet">&#10022;</span> 🚀 <strong>Official Production Release (V2.0.2 - Build 77):</strong> Critical performance, stability, and cold-start speed upgrade for authenticated YouTube Music &amp; Spotify sessions.</li>
+          <li><span class="bullet">&#10022;</span> ⚡ <strong>Instant Last-Home Snapshot &amp; Silent Refresh:</strong> Pre-warms your last-used Home feed snapshot at process launch so Home opens instantaneously without loading skeletons, then refreshes silently in the background.</li>
+          <li><span class="bullet">&#10022;</span> 🎧 <strong>Eliminated Spotify Playlist &amp; Liked Songs Hangs:</strong> Replaced per-song Regex compilation inside <code>QueueAdmissionGate</code> &amp; recommendation hot paths, cutting multi-second main-thread freezes down to sub-frame latency.</li>
+          <li><span class="bullet">&#10022;</span> 🛡️ <strong>Spotify Token Cache &amp; Sync Cooldowns:</strong> Persists Spotify access tokens securely, prevents cold-boot offscreen Chromium WebView spawns, batches Firestore sync writes, and stabilizes background threads.</li>
+        </ul>
+
+        <div style="margin-top: 20px; display: flex; gap: 12px; align-items: center; flex-wrap: wrap;">
+          <a href="/downloads/LofiQ.apk" download="LofiQ.apk" class="liquid-btn-primary dynamic-download-btn" style="text-decoration: none; padding: 8px 18px; font-size: 0.85rem;">
+            <span>Download APK (<span class="dynamic-size">8.6 MB</span>)</span>
+          </a>
+          <a href="/android-download" style="color: var(--text-silver); text-decoration: none; font-size: 0.85rem;">View Android Page &rarr;</a>
+        </div>
+      </article>
+
+      <!-- RELEASE 2: Android v2.0.1 -->
       <article class="changelog-card liquid-glass-card" style="margin-bottom: 32px;">
         <div class="changelog-header">
           <div>
@@ -138,8 +167,7 @@
             <p class="changelog-date">December 8, 2026</p>
           </div>
           <div class="changelog-version-wrap">
-            <span class="version-chip dynamic-version">v2.0.1</span>
-            <span class="version-stable">Latest Stable</span>
+            <span class="version-chip">v2.0.1</span>
           </div>
         </div>
 

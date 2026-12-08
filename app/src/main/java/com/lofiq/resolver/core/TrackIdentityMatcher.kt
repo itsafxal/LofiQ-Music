@@ -119,11 +119,14 @@ object TrackIdentityMatcher {
             "jiosaavn", "saavn"
         )
 
+        private val TRUSTED_NORM_STRIP_REGEX = Regex("[^a-z0-9\\s&]")
+        private val TRUSTED_WHITESPACE_REGEX = Regex("\\s+")
+
         fun isTrustedChannel(channelName: String): Boolean {
             if (channelName.isBlank()) return false
             val norm = channelName.lowercase(Locale.ROOT).trim()
-                .replace(Regex("[^a-z0-9\\s&]"), " ")
-                .replace(Regex("\\s+"), " ")
+                .replace(TRUSTED_NORM_STRIP_REGEX, " ")
+                .replace(TRUSTED_WHITESPACE_REGEX, " ")
                 .trim()
             if (norm.isBlank()) return false
             if (norm in TRUSTED_CHANNELS) return true
@@ -273,11 +276,21 @@ object TrackIdentityMatcher {
         RegexOption.IGNORE_CASE
     )
 
+    private val KEYWORD_WORD_REGEX_CACHE = java.util.concurrent.ConcurrentHashMap<String, Regex>()
+    private val FROM_SUFFIX_REGEX = Regex("(?i)\\s*[-–—|]\\s*from\\s+[\"'].*?[\"']\\s*$")
+    private val NON_LETTER_DIGIT_SPACE_REGEX = Regex("[^\\p{L}\\p{Nd}\\s]")
+    private val COLLAPSE_WHITESPACE_REGEX = Regex("\\s+")
+    private val DOUBLE_CHAR_REGEX = Regex("(.)\\1+")
+    private val ARTIST_SPLIT_REGEX = Regex("(?i)\\s*[,/&;+|x•~]\\s*|\\s+(feat\\.?|ft\\.?|featuring|with|and)\\s+")
+
     private fun containsKeywordPhrase(text: String, keyword: String): Boolean {
         return if (keyword.contains(" ") || keyword.contains("+") || keyword.contains("-") || keyword.contains(".")) {
             text.contains(keyword)
         } else {
-            Regex("\\b${Regex.escape(keyword)}\\b", RegexOption.IGNORE_CASE).containsMatchIn(text)
+            val regex = KEYWORD_WORD_REGEX_CACHE.getOrPut(keyword) {
+                Regex("\\b${Regex.escape(keyword)}\\b", RegexOption.IGNORE_CASE)
+            }
+            regex.containsMatchIn(text)
         }
     }
 
@@ -334,13 +347,13 @@ object TrackIdentityMatcher {
             text = text.replace(entity, replacement)
         }
         text = text.replace(NOISE_SUFFIX_REGEX, "")
-            .replace(Regex("(?i)\\s*[-–—|]\\s*from\\s+[\"'].*?[\"']\\s*$"), "")
+            .replace(FROM_SUFFIX_REGEX, "")
             .replace(FEAT_SUFFIX_REGEX, "")
             .replace(UNBRACKETED_NOISE_REGEX, "")
             .trim()
         return text.lowercase(Locale.ROOT)
-            .replace(Regex("[^\\p{L}\\p{Nd}\\s]"), " ")
-            .replace(Regex("\\s+"), " ")
+            .replace(NON_LETTER_DIGIT_SPACE_REGEX, " ")
+            .replace(COLLAPSE_WHITESPACE_REGEX, " ")
             .trim()
     }
 
@@ -370,7 +383,7 @@ object TrackIdentityMatcher {
             .replace("zh", "l")
             .replace("sh", "s")
             .replace("ch", "c")
-            .replace(Regex("(.)\\1+"), "$1")
+            .replace(DOUBLE_CHAR_REGEX, "$1")
     }
 
     fun isGenericArtist(artist: String): Boolean {
@@ -401,7 +414,9 @@ object TrackIdentityMatcher {
             for (kw in keywords) {
                 val bracketed1 = "($kw)"
                 val bracketed2 = "[$kw]"
-                val surrounded = Regex("\\b$kw\\b")
+                val surrounded = KEYWORD_WORD_REGEX_CACHE.getOrPut("lang_$kw") {
+                    Regex("\\b$kw\\b")
+                }
                 if (lower.contains(bracketed1) || lower.contains(bracketed2) || surrounded.containsMatchIn(lower)) {
                     return lang
                 }
@@ -851,7 +866,7 @@ object TrackIdentityMatcher {
             text = text.replace(entity, replacement)
         }
         return text
-            .split(Regex("(?i)\\s*[,/&;+|x•~]\\s*|\\s+(feat\\.?|ft\\.?|featuring|with|and)\\s+"))
+            .split(ARTIST_SPLIT_REGEX)
             .map { normalize(it) }
             .filter { it.isNotBlank() && it !in ARTIST_STOP_WORDS && !isGenericArtist(it) }
     }

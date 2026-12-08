@@ -1,5 +1,6 @@
 package com.lofiq.data.repository
 
+import android.content.Context
 import com.lofiq.core.common.DispatcherProvider
 import com.lofiq.core.common.LofiQLogger
 import com.lofiq.core.database.dao.MetadataCacheDao
@@ -9,6 +10,7 @@ import com.lofiq.data.model.ArtistCardData
 import com.lofiq.feature.home.discovery.ArtistIdentityNormalizer
 import com.lofiq.feature.home.discovery.MusicContentClassifier
 import com.lofiq.feature.home.discovery.TrackInteractionSignal
+import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -16,6 +18,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import java.io.File
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
@@ -27,14 +30,18 @@ class HomeFeedCacheManager @Inject constructor(
     private val json: Json,
     private val dispatchers: DispatcherProvider,
     private val diagnosticsTracker: com.lofiq.data.sync.SyncDiagnosticsTracker? = null,
-    private val databaseHealthTracker: com.lofiq.core.database.safety.DatabaseHealthTracker? = null
+    private val databaseHealthTracker: com.lofiq.core.database.safety.DatabaseHealthTracker? = null,
+    @ApplicationContext private val context: Context? = null
 ) {
     private val inMemoryShelves = ConcurrentHashMap<String, List<Song>>()
     private val inMemoryShelfTimestamps = ConcurrentHashMap<String, Long>()
     private val inMemoryShelfExpiries = ConcurrentHashMap<String, Long>()
     private val inMemoryArtists = Collections.synchronizedList(mutableListOf<ArtistCardData>())
+    @Volatile private var inMemoryLastHomeSnapshot: LastHomeScreenSnapshot? = null
+    @Volatile private var isSnapshotLoadedFromDisk = false
     @Volatile private var isLoadedFromDisk = false
     private val loadMutex = Mutex()
+    private val snapshotMutex = Mutex()
     private val _isFeedDataReadyFlow = kotlinx.coroutines.flow.MutableStateFlow(false)
     val isFeedDataReadyFlow: kotlinx.coroutines.flow.StateFlow<Boolean> = _isFeedDataReadyFlow.asStateFlow()
 
@@ -42,9 +49,14 @@ class HomeFeedCacheManager @Inject constructor(
         private const val PREFIX_SHELF = "home_feed_shelf_v2_"
         private const val KEY_ARTISTS = "home_feed_artists_v2"
         private const val KEY_SIGNALS = "home_discovery_signals_v1"
+        private const val KEY_LAST_HOME_SCREEN = "home_last_screen_snapshot_v1"
+        private const val SNAPSHOT_FILE_NAME = "home_last_screen_snapshot_v1.json"
         const val DEFAULT_SHELF_TTL_MS = 8L * 60L * 60L * 1000L
         const val MAX_CACHED_SHELVES = 44
         const val MAX_INTERACTION_SIGNALS = 150
+        const val MAX_SNAPSHOT_SHELVES = 14
+        const val MAX_SNAPSHOT_SONGS_PER_SHELF = 20
+        const val MAX_SNAPSHOT_ARTISTS = 12
 
         val PRIMARY_SHELF_KEYS = listOf(
             "dynamic_artist_0",
@@ -351,6 +363,26 @@ class HomeFeedCacheManager @Inject constructor(
     }
 
     @Serializable
+    data class PersistedHomeShelf(
+        val id: String,
+        val title: String,
+        val subtitle: String? = null,
+        val layoutName: String = "CAROUSEL",
+        val songs: List<Song> = emptyList(),
+        val artists: List<ArtistCardData> = emptyList(),
+        val hasMoreSongs: Boolean = false
+    )
+
+    @Serializable
+    data class LastHomeScreenSnapshot(
+        val schemaVersion: Int = 1,
+        val accountScope: String = "",
+        val availableCategories: List<String> = emptyList(),
+        val shelves: List<PersistedHomeShelf> = emptyList(),
+        val savedAtMs: Long = 0L
+    )
+
+    @Serializable
     data class DiscoverySignalsBundle(
         val interactions: List<TrackInteractionSignal> = emptyList(),
         val dislikedSongIds: Set<String> = emptySet(),
@@ -414,7 +446,129 @@ class HomeFeedCacheManager @Inject constructor(
 
     fun getMemoryCachedArtists(): List<ArtistCardData> = synchronized(inMemoryArtists) { ArrayList(inMemoryArtists) }
 
-    fun hasMemoryCache(): Boolean = inMemoryShelves.isNotEmpty()
+    fun getMemoryLastHomeSnapshot(): LastHomeScreenSnapshot? = inMemoryLastHomeSnapshot
+
+    private fun snapshotFile(): File? = context?.filesDir?.let { File(it, SNAPSHOT_FILE_NAME) }
+
+    private fun sanitizeSnapshot(snapshot: LastHomeScreenSnapshot): LastHomeScreenSnapshot {
+        val cleanedShelves = snapshot.shelves
+            .take(MAX_SNAPSHOT_SHELVES)
+            .mapNotNull { shelf ->
+                val cleanSongs = if (shelf.songs.isNotEmpty()) {
+                    shelf.songs
+                        .asSequence()
+                        .filter { MusicContentClassifier.classify(it).isMusicTrack }
+                        .take(MAX_SNAPSHOT_SONGS_PER_SHELF)
+                        .toList()
+                } else emptyList()
+                val cleanArtists = if (shelf.artists.isNotEmpty()) {
+                    shelf.artists
+                        .take(MAX_SNAPSHOT_ARTISTS)
+                        .map { card ->
+                            val cleanUrl = if (card.artworkUrl.isNotBlank() && ArtistIdentityNormalizer.isLikelyTrackThumbnailUrl(card.artworkUrl)) {
+                                ""
+                            } else {
+                                card.artworkUrl
+                            }
+                            card.copy(artworkUrl = cleanUrl)
+                        }
+                } else emptyList()
+                if (cleanSongs.isEmpty() && cleanArtists.isEmpty()) {
+                    null
+                } else {
+                    shelf.copy(songs = cleanSongs, artists = cleanArtists)
+                }
+            }
+        return snapshot.copy(shelves = cleanedShelves)
+    }
+
+    /**
+     * Reads only the single compact last-rendered Home snapshot JSON (~20-50 KB)
+     * before SQLite shelf deserialization, enabling instant (<50ms) first-frame Home UI.
+     */
+    suspend fun prewarmLastHomeSnapshot(): LastHomeScreenSnapshot? = withContext(dispatchers.io) {
+        if (isSnapshotLoadedFromDisk && inMemoryLastHomeSnapshot != null) {
+            return@withContext inMemoryLastHomeSnapshot
+        }
+        snapshotMutex.withLock {
+            if (isSnapshotLoadedFromDisk && inMemoryLastHomeSnapshot != null) {
+                return@withContext inMemoryLastHomeSnapshot
+            }
+            val rawJson = runCatching {
+                val file = snapshotFile()
+                if (file != null && file.exists() && file.isFile) {
+                    file.readText()
+                } else {
+                    metadataCacheDao.get(KEY_LAST_HOME_SCREEN)?.jsonContent
+                }
+            }.getOrNull()
+
+            var decodedSnapshot: LastHomeScreenSnapshot? = null
+            if (!rawJson.isNullOrBlank()) {
+                decodedSnapshot = runCatching {
+                    val decoded = json.decodeFromString<LastHomeScreenSnapshot>(rawJson)
+                    val clean = sanitizeSnapshot(decoded)
+                    clean.takeIf { it.shelves.isNotEmpty() }
+                }.getOrNull()
+            }
+            inMemoryLastHomeSnapshot = decodedSnapshot
+            isSnapshotLoadedFromDisk = true
+            if (decodedSnapshot != null) {
+                _isFeedDataReadyFlow.value = true
+                LofiQLogger.i(
+                    LofiQLogger.Category.CACHE,
+                    "HomeFeedCacheManager: Pre-warmed last-used Home snapshot (${decodedSnapshot.shelves.size} shelves)"
+                )
+            }
+            decodedSnapshot
+        }
+    }
+
+    suspend fun saveLastHomeSnapshot(snapshot: LastHomeScreenSnapshot) = withContext(dispatchers.io) {
+        val clean = sanitizeSnapshot(snapshot)
+        if (clean.shelves.isEmpty()) return@withContext
+        snapshotMutex.withLock {
+            inMemoryLastHomeSnapshot = clean
+            isSnapshotLoadedFromDisk = true
+            _isFeedDataReadyFlow.value = true
+            runCatching {
+                val encoded = json.encodeToString(clean)
+                val targetFile = snapshotFile()
+                if (targetFile != null) {
+                    val tempFile = File(targetFile.parentFile, "$SNAPSHOT_FILE_NAME.tmp")
+                    tempFile.writeText(encoded)
+                    if (!tempFile.renameTo(targetFile)) {
+                        targetFile.writeText(encoded)
+                        tempFile.delete()
+                    }
+                } else {
+                    metadataCacheDao.put(
+                        CachedMetadataEntity(
+                            key = KEY_LAST_HOME_SCREEN,
+                            jsonContent = encoded,
+                            cachedAt = clean.savedAtMs.takeIf { it > 0L } ?: System.currentTimeMillis()
+                        )
+                    )
+                }
+            }.onFailure { e ->
+                LofiQLogger.w(LofiQLogger.Category.CACHE, "Failed to persist last-Home snapshot: ${e.message}")
+            }
+        }
+    }
+
+    suspend fun invalidateLastHomeSnapshot() = withContext(dispatchers.io) {
+        snapshotMutex.withLock {
+            inMemoryLastHomeSnapshot = null
+            isSnapshotLoadedFromDisk = false
+            runCatching {
+                snapshotFile()?.delete()
+                context?.filesDir?.let { File(it, "$SNAPSHOT_FILE_NAME.tmp").delete() }
+                metadataCacheDao.delete(KEY_LAST_HOME_SCREEN)
+            }
+        }
+    }
+
+    fun hasMemoryCache(): Boolean = inMemoryShelves.isNotEmpty() || inMemoryLastHomeSnapshot != null
 
     suspend fun invalidateShelf(key: String) = withContext(dispatchers.io) {
         inMemoryShelves.remove(key)
@@ -434,9 +588,14 @@ class HomeFeedCacheManager @Inject constructor(
         synchronized(inMemoryArtists) {
             inMemoryArtists.clear()
         }
+        inMemoryLastHomeSnapshot = null
+        isSnapshotLoadedFromDisk = false
         try {
+            snapshotFile()?.delete()
+            context?.filesDir?.let { File(it, "$SNAPSHOT_FILE_NAME.tmp").delete() }
             metadataCacheDao.deleteByPrefix(PREFIX_SHELF)
             metadataCacheDao.delete(KEY_ARTISTS)
+            metadataCacheDao.delete(KEY_LAST_HOME_SCREEN)
         } catch (e: Exception) {
             LofiQLogger.w(LofiQLogger.Category.CACHE, "Failed to clear feed caches: ${e.message}")
         }

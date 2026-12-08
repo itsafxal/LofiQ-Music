@@ -58,6 +58,17 @@ object ArtistIdentityNormalizer {
         "s thaman" to "Thaman S"
     )
 
+    private val TOPIC_SUFFIX_REGEX = Regex("""(?i)\s*-\s*topic$""")
+    private val BRACKETED_CONTENT_REGEX = Regex("""(?i)\(.*?\)|\[.*?\]""")
+    private val FEAT_KEYWORD_REGEX = Regex("""(?i)\b(feat\.?|ft\.?|featuring|with)\b""")
+    private val ARTIST_SPLIT_REGEX = Regex("""(?i),\s*|\s+&\s+|\s*/\s*|;\s*|\s+\+\s+|\s+x\s+""")
+    private val WHITESPACE_REGEX = Regex("""\s+""")
+    private val NON_ALNUM_INDIC_REGEX = Regex("""[^a-z0-9\u0900-\u0DFF]""")
+    private val MULTI_UNDERSCORE_REGEX = Regex("""_+""")
+    private val TRACK_PARENS_NOISE_REGEX = Regex("""(?i)\(.*?(?:from|lyrical|video|audio|official|lofi|slowed|reverb|version|remix|ost).*?\)""")
+    private val SQUARE_BRACKETS_REGEX = Regex("""(?i)\[.*?\]""")
+    private val NON_ALNUM_INDIC_SPACE_REGEX = Regex("""[^a-z0-9\u0900-\u0DFF ]""")
+
     /**
      * Splits a multi-artist credit string (e.g. "Jakes Bejoy, Kapil Kapilan & Sushin Shyam (From '...')")
      * into individual canonical artist display names while preserving order and deduplicating aliases.
@@ -68,14 +79,14 @@ object ArtistIdentityNormalizer {
         }
 
         val cleaned = rawArtist
-            .replace(Regex("""(?i)\s*-\s*topic$"""), "")
-            .replace(Regex("""(?i)\(.*?\)|\[.*?\]"""), " ")
-            .replace(Regex("""(?i)\b(feat\.?|ft\.?|featuring|with)\b"""), ",")
+            .replace(TOPIC_SUFFIX_REGEX, "")
+            .replace(BRACKETED_CONTENT_REGEX, " ")
+            .replace(FEAT_KEYWORD_REGEX, ",")
             .replace("•", ",")
             .replace("|", ",")
             .trim()
 
-        val rawTokens = cleaned.split(Regex("""(?i),\s*|\s+&\s+|\s*/\s*|;\s*|\s+\+\s+|\s+x\s+"""))
+        val rawTokens = cleaned.split(ARTIST_SPLIT_REGEX)
         val seenKeys = LinkedHashSet<String>()
         val result = mutableListOf<String>()
 
@@ -97,7 +108,7 @@ object ArtistIdentityNormalizer {
 
     fun isGenericChannelOrNoise(rawName: String): Boolean {
         val lower = rawName.lowercase()
-            .replace(Regex("""(?i)\s*-\s*topic$"""), "")
+            .replace(TOPIC_SUFFIX_REGEX, "")
             .trim()
         if (lower.length < 2 || lower.all { it.isDigit() }) return true
         if (EXCLUDED_TOKENS.contains(lower)) return true
@@ -110,23 +121,23 @@ object ArtistIdentityNormalizer {
     fun canonicalKey(artistName: String): String {
         val compact = artistName
             .lowercase()
-            .replace(Regex("""(?i)\s*-\s*topic$"""), "")
+            .replace(TOPIC_SUFFIX_REGEX, "")
             .replace(".", " ")
-            .replace(Regex("""\s+"""), " ")
+            .replace(WHITESPACE_REGEX, " ")
             .trim()
         val display = ALIAS_CANONICAL_DISPLAY[compact]
-        val base = display?.lowercase()?.replace(".", " ")?.replace(Regex("""\s+"""), " ")?.trim() ?: compact
-        return base.replace(Regex("""[^a-z0-9\u0900-\u0DFF]"""), "_")
-            .replace(Regex("""_+"""), "_")
+        val base = display?.lowercase()?.replace(".", " ")?.replace(WHITESPACE_REGEX, " ")?.trim() ?: compact
+        return base.replace(NON_ALNUM_INDIC_REGEX, "_")
+            .replace(MULTI_UNDERSCORE_REGEX, "_")
             .trim('_')
     }
 
     fun canonicalDisplayName(artistName: String): String {
         val compact = artistName
-            .replace(Regex("""(?i)\s*-\s*topic$"""), "")
-            .replace(Regex("""\s+"""), " ")
+            .replace(TOPIC_SUFFIX_REGEX, "")
+            .replace(WHITESPACE_REGEX, " ")
             .trim()
-        val lookupKey = compact.lowercase().replace(".", " ").replace(Regex("""\s+"""), " ").trim()
+        val lookupKey = compact.lowercase().replace(".", " ").replace(WHITESPACE_REGEX, " ").trim()
         return ALIAS_CANONICAL_DISPLAY[lookupKey] ?: compact
     }
 
@@ -137,10 +148,10 @@ object ArtistIdentityNormalizer {
     fun canonicalTrackIdentity(song: Song): String {
         val cleanTitle = song.title
             .lowercase()
-            .replace(Regex("""(?i)\(.*?(?:from|lyrical|video|audio|official|lofi|slowed|reverb|version|remix|ost).*?\)"""), " ")
-            .replace(Regex("""(?i)\[.*?\]"""), " ")
-            .replace(Regex("""[^a-z0-9\u0900-\u0DFF ]"""), " ")
-            .replace(Regex("""\s+"""), " ")
+            .replace(TRACK_PARENS_NOISE_REGEX, " ")
+            .replace(SQUARE_BRACKETS_REGEX, " ")
+            .replace(NON_ALNUM_INDIC_SPACE_REGEX, " ")
+            .replace(WHITESPACE_REGEX, " ")
             .trim()
         val primaryArtist = extractArtists(song.artist).firstOrNull()?.let { canonicalKey(it) }.orEmpty()
         return if (cleanTitle.isNotBlank()) "${cleanTitle}_$primaryArtist" else song.id

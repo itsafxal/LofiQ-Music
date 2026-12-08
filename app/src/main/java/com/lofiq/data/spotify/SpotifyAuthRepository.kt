@@ -156,6 +156,8 @@ class SpotifyAuthRepository @VisibleForTesting internal constructor(
     }
 
     private val migrationMutex = Mutex()
+    private val likedSyncMutex = Mutex()
+    private val playlistSyncMutex = Mutex()
     private val sessionGeneration = AtomicLong(0L)
 
     @Volatile
@@ -410,99 +412,117 @@ class SpotifyAuthRepository @VisibleForTesting internal constructor(
     }
 
     suspend fun syncSpotifyLikedSongs(onProgress: (current: Int, total: Int) -> Unit = { _, _ -> }): Int = withContext(dispatchers.io) {
-        val cookies = getCookies() ?: return@withContext 0
-        var totalSynced = 0
-        try {
-            var offset = 0
-            val limit = 50
-            var totalTracks = 1
+        likedSyncMutex.withLock {
+            val cookies = getCookies() ?: return@withLock 0
+            var totalSynced = 0
+            try {
+                var offset = 0
+                val limit = 50
+                var totalTracks = 1
+                var pages = 0
+                val maxPages = 20
 
-            while (offset < totalTracks) {
-                val (tracks, count) = spotifyWebClient.fetchLikedSongs(cookies, offset, limit)
-                totalTracks = count
-                if (tracks.isEmpty()) break
+                val pendingSongs = mutableListOf<com.lofiq.core.database.entities.SongEntity>()
+                val pendingFavs = mutableListOf<FavoriteEntity>()
 
-                val songEntities = mutableListOf<com.lofiq.core.database.entities.SongEntity>()
-                val favEntities = mutableListOf<FavoriteEntity>()
-                val now = System.currentTimeMillis()
+                while (offset < totalTracks && pages < maxPages) {
+                    val (tracks, count) = spotifyWebClient.fetchLikedSongs(cookies, offset, limit)
+                    totalTracks = count
+                    if (tracks.isEmpty()) break
+                    pages++
 
-                for ((idx, track) in tracks.withIndex()) {
-                    val song = track.toSong()
-                    songEntities.add(song.toEntity())
-                    favEntities.add(FavoriteEntity(songId = song.id, addedAt = now - (offset + idx) * 1000L))
+                    val now = System.currentTimeMillis()
+                    for ((idx, track) in tracks.withIndex()) {
+                        val song = track.toSong()
+                        pendingSongs.add(song.toEntity())
+                        pendingFavs.add(FavoriteEntity(songId = song.id, addedAt = now - (offset + idx) * 1000L))
+                    }
+
+                    totalSynced += tracks.size
+                    onProgress(totalSynced, totalTracks)
+                    offset += tracks.size
+
+                    // Flush in bounded batches every ~200 tracks so Room observers don't thrash per 50-item page
+                    if (pendingSongs.size >= 200 || offset >= totalTracks || pages >= maxPages) {
+                        val songsBatch = pendingSongs.toList()
+                        val favsBatch = pendingFavs.toList()
+                        pendingSongs.clear()
+                        pendingFavs.clear()
+                        transactionRunner.runInTransaction {
+                            songDao.insertOrUpdateAll(songsBatch)
+                            favoriteDao.addFavorites(favsBatch)
+                        }
+                    }
                 }
-
-                if (songEntities.isNotEmpty()) {
-                    songDao.insertOrUpdateAll(songEntities)
-                    favoriteDao.addFavorites(favEntities)
-                    totalSynced += songEntities.size
-                }
-
-                onProgress(totalSynced, totalTracks)
-                offset += tracks.size
+            } catch (e: Exception) {
+                LofiQLogger.w(LofiQLogger.Category.NETWORK, "Spotify liked songs sync error: ${e.message}")
             }
-        } catch (e: Exception) {
-            LofiQLogger.w(LofiQLogger.Category.NETWORK, "Spotify liked songs sync error: ${e.message}")
+            totalSynced
         }
-        totalSynced
     }
 
     suspend fun syncSpotifyPlaylists(onProgress: (current: Int, total: Int) -> Unit = { _, _ -> }): Int = withContext(dispatchers.io) {
-        val cookies = getCookies() ?: return@withContext 0
-        var playlistsSynced = 0
-        try {
-            val (playlists, totalPlaylists) = spotifyWebClient.fetchPlaylists(cookies)
-            if (playlists.isEmpty()) return@withContext 0
+        playlistSyncMutex.withLock {
+            val cookies = getCookies() ?: return@withLock 0
+            var playlistsSynced = 0
+            try {
+                val (playlists, totalPlaylists) = spotifyWebClient.fetchPlaylists(cookies)
+                if (playlists.isEmpty()) return@withLock 0
 
-            for (pl in playlists) {
-                val localPlaylistId = "spotify_pl_${pl.id}"
-                val existingPlaylist = playlistDao.getPlaylistById(localPlaylistId)
-                val playlistEntity = PlaylistEntity(
-                    id = localPlaylistId,
-                    name = pl.name,
-                    description = pl.owner?.let { "Created by $it" }.orEmpty(),
-                    artworkUrl = pl.imageUrl.orEmpty(),
-                    isSystem = false,
-                    createdAt = existingPlaylist?.createdAt ?: System.currentTimeMillis()
-                )
-                playlistDao.insertPlaylist(playlistEntity)
-
-                try {
-                    val (tracks, _) = spotifyWebClient.fetchPlaylistTracks(cookies, pl.id, 0, 100)
-                    if (tracks.isNotEmpty()) {
-                        val crossRefs = mutableListOf<PlaylistSongCrossRef>()
+                for (chunk in playlists.chunked(5)) {
+                    val chunkPayloads = mutableListOf<Triple<PlaylistEntity, List<com.lofiq.core.database.entities.SongEntity>, List<PlaylistSongCrossRef>>>()
+                    for (pl in chunk) {
+                        val localPlaylistId = "spotify_pl_${pl.id}"
+                        val existingPlaylist = playlistDao.getPlaylistById(localPlaylistId)
+                        val playlistEntity = PlaylistEntity(
+                            id = localPlaylistId,
+                            name = pl.name,
+                            description = pl.owner?.let { "Created by $it" }.orEmpty(),
+                            artworkUrl = pl.imageUrl.orEmpty(),
+                            isSystem = false,
+                            createdAt = existingPlaylist?.createdAt ?: System.currentTimeMillis()
+                        )
                         val playlistSongs = mutableListOf<com.lofiq.core.database.entities.SongEntity>()
-
-                        for ((index, track) in tracks.withIndex()) {
-                            val song = track.toSong()
-                            playlistSongs.add(song.toEntity())
-                            crossRefs.add(
-                                PlaylistSongCrossRef(
-                                    playlistId = localPlaylistId,
-                                    songId = song.id,
-                                    position = index,
-                                    addedAt = System.currentTimeMillis()
+                        val crossRefs = mutableListOf<PlaylistSongCrossRef>()
+                        try {
+                            val (tracks, _) = spotifyWebClient.fetchPlaylistTracks(cookies, pl.id, 0, 100)
+                            val now = System.currentTimeMillis()
+                            for ((index, track) in tracks.withIndex()) {
+                                val song = track.toSong()
+                                playlistSongs.add(song.toEntity())
+                                crossRefs.add(
+                                    PlaylistSongCrossRef(
+                                        playlistId = localPlaylistId,
+                                        songId = song.id,
+                                        position = index,
+                                        addedAt = now
+                                    )
                                 )
-                            )
+                            }
+                        } catch (e: Exception) {
+                            LofiQLogger.w(LofiQLogger.Category.NETWORK, "Playlist track sync failed for ${pl.name}: ${e.message}")
                         }
+                        chunkPayloads.add(Triple(playlistEntity, playlistSongs, crossRefs))
+                        playlistsSynced++
+                        onProgress(playlistsSynced, totalPlaylists)
+                    }
 
-                        transactionRunner.runInTransaction {
-                            songDao.insertOrUpdateAll(playlistSongs)
-                            playlistDao.clearPlaylistSongs(localPlaylistId)
-                            playlistDao.addSongsToPlaylist(crossRefs)
+                    transactionRunner.runInTransaction {
+                        for ((plEntity, plSongs, refs) in chunkPayloads) {
+                            playlistDao.insertPlaylist(plEntity)
+                            if (plSongs.isNotEmpty()) {
+                                songDao.insertOrUpdateAll(plSongs)
+                                playlistDao.clearPlaylistSongs(plEntity.id)
+                                playlistDao.addSongsToPlaylist(refs)
+                            }
                         }
                     }
-                } catch (e: Exception) {
-                    LofiQLogger.w(LofiQLogger.Category.NETWORK, "Playlist track sync failed for ${pl.name}: ${e.message}")
                 }
-
-                playlistsSynced++
-                onProgress(playlistsSynced, totalPlaylists)
+            } catch (e: Exception) {
+                LofiQLogger.w(LofiQLogger.Category.NETWORK, "Spotify playlists sync error: ${e.message}")
             }
-        } catch (e: Exception) {
-            LofiQLogger.w(LofiQLogger.Category.NETWORK, "Spotify playlists sync error: ${e.message}")
+            playlistsSynced
         }
-        playlistsSynced
     }
 
     /**

@@ -5,13 +5,20 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
 import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.annotation.VisibleForTesting
 import com.lofiq.core.common.LofiQLogger
+import com.lofiq.core.security.SecureCredentialStore
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -27,6 +34,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.ByteArrayInputStream
 import java.util.Base64
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -39,12 +47,24 @@ import javax.inject.Singleton
 class SpotifyTokenManager @Inject constructor(
     @ApplicationContext private val context: Context,
     private val okHttpClient: OkHttpClient,
-    private val json: Json
+    private val json: Json,
+    private val secureCredentialStore: SecureCredentialStore?
 ) {
+    @VisibleForTesting
+    internal constructor(
+        context: Context,
+        okHttpClient: OkHttpClient,
+        json: Json
+    ) : this(context, okHttpClient, json, null)
+
     companion object {
         private const val BRIDGE_NAME = "LofiQSpotifyTokenBridge"
-        private const val HARVEST_TIMEOUT_MS = 25_000L
+        private const val HARVEST_TIMEOUT_MS = 15_000L
+        private const val HARVEST_FAILURE_COOLDOWN_MS = 180_000L
         private const val DEFAULT_TOKEN_LIFETIME_MS = 3_600_000L
+        private const val SECURE_KEY_ACCESS_TOKEN = "spotify_cached_access_token"
+        private const val SECURE_KEY_TOKEN_EXPIRY = "spotify_cached_token_expiry_ms"
+        private const val SECURE_KEY_CLIENT_ID = "spotify_cached_client_id"
         internal const val WEB_PLAYER_UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) " +
                 "Chrome/128.0.0.0 Safari/537.36"
@@ -55,6 +75,10 @@ class SpotifyTokenManager @Inject constructor(
             "https://www.spotify.com",
             "https://spotify.com"
         )
+
+        private val EMPTY_WEB_RESOURCE by lazy {
+            WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+        }
     }
 
     private val harvestMutex = Mutex()
@@ -62,6 +86,8 @@ class SpotifyTokenManager @Inject constructor(
     @Volatile private var cachedAccessToken: String? = null
     @Volatile private var accessTokenExpiresAtMs = 0L
     @Volatile private var cachedClientId: String? = null
+    @Volatile private var lastHarvestFailureAtMs = 0L
+    @Volatile private var lastCookieHash = 0
 
     @Volatile private var cachedSession: SessionInfo? = null
     @Volatile private var cachedClientToken: String? = null
@@ -77,6 +103,7 @@ class SpotifyTokenManager @Inject constructor(
         cachedClientToken = null
         clientTokenExpiresAtMs = 0L
         cachedSession = null
+        lastHarvestFailureAtMs = 0L
     }
 
     /**
@@ -84,6 +111,14 @@ class SpotifyTokenManager @Inject constructor(
      */
     fun clearSession() {
         invalidate()
+        lastCookieHash = 0
+        kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
+            runCatching {
+                secureCredentialStore?.clearAllForNamespace(
+                    listOf(SECURE_KEY_ACCESS_TOKEN, SECURE_KEY_TOKEN_EXPIRY, SECURE_KEY_CLIENT_ID)
+                )
+            }
+        }
         try {
             val cookies = CookieManager.getInstance()
             for (url in ALLOWED_EXACT_COOKIES) {
@@ -118,11 +153,18 @@ class SpotifyTokenManager @Inject constructor(
     }
 
     /**
-     * Retrieves an active bearer access token, harvesting one if missing or near expiry.
+     * Retrieves an active bearer access token, restoring persisted tokens before falling back
+     * to a throttled lightweight offscreen web view harvest when expired.
      */
     suspend fun getAccessToken(rawCookie: String): String? {
         val spDc = extractSpDc(rawCookie)
         if (spDc.isBlank()) return null
+
+        val cookieHash = spDc.hashCode()
+        if (cookieHash != lastCookieHash) {
+            lastCookieHash = cookieHash
+            lastHarvestFailureAtMs = 0L
+        }
 
         val now = System.currentTimeMillis()
         cachedAccessToken?.let { if (now < accessTokenExpiresAtMs - 30_000L) return it }
@@ -131,21 +173,76 @@ class SpotifyTokenManager @Inject constructor(
             val stillNow = System.currentTimeMillis()
             cachedAccessToken?.let { if (stillNow < accessTokenExpiresAtMs - 30_000L) return@withLock it }
 
-            LofiQLogger.i(LofiQLogger.Category.NETWORK, "Harvesting fresh Spotify access token via offscreen web view...")
+            // Restore encrypted persisted access token across app restarts to avoid cold-boot WebView spawns
+            val credStore = secureCredentialStore
+            if (credStore != null) {
+                val storedToken = runCatching { credStore.getSecret(SECURE_KEY_ACCESS_TOKEN) }.getOrNull()
+                val storedExpiry = runCatching {
+                    credStore.getSecret(SECURE_KEY_TOKEN_EXPIRY)?.toLongOrNull()
+                }.getOrNull() ?: 0L
+                val storedClientId = runCatching { credStore.getSecret(SECURE_KEY_CLIENT_ID) }.getOrNull()
+                if (!storedToken.isNullOrBlank() && stillNow < storedExpiry - 30_000L) {
+                    cachedAccessToken = storedToken
+                    accessTokenExpiresAtMs = storedExpiry
+                    if (!storedClientId.isNullOrBlank()) cachedClientId = storedClientId
+                    return@withLock storedToken
+                }
+            }
+
+            if (lastHarvestFailureAtMs > 0L && (stillNow - lastHarvestFailureAtMs) < HARVEST_FAILURE_COOLDOWN_MS) {
+                return@withLock null
+            }
+
+            LofiQLogger.i(LofiQLogger.Category.NETWORK, "Harvesting fresh Spotify access token via lightweight web view...")
             val harvested = withContext(Dispatchers.Main) {
                 harvestViaWebView(context, spDc)
             }
             if (harvested == null) {
+                lastHarvestFailureAtMs = System.currentTimeMillis()
                 LofiQLogger.w(LofiQLogger.Category.NETWORK, "Spotify token harvest timed out or failed")
                 return@withLock null
             }
 
+            lastHarvestFailureAtMs = 0L
             cachedAccessToken = harvested.token
             accessTokenExpiresAtMs = harvested.expiresAt
             harvested.clientId?.let { cachedClientId = it }
+            val credStoreWrite = secureCredentialStore
+            if (credStoreWrite != null) {
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        credStoreWrite.putSecret(SECURE_KEY_ACCESS_TOKEN, harvested.token)
+                        credStoreWrite.putSecret(SECURE_KEY_TOKEN_EXPIRY, harvested.expiresAt.toString())
+                        harvested.clientId?.let {
+                            credStoreWrite.putSecret(SECURE_KEY_CLIENT_ID, it)
+                        }
+                    }
+                }
+            }
             LofiQLogger.i(LofiQLogger.Category.NETWORK, "Spotify access token refreshed")
             harvested.token
         }
+    }
+
+    private fun isHeavyNonTokenSubresource(url: String): Boolean {
+        val lower = url.lowercase()
+        val pathOnly = lower.substringBefore('?').substringBefore('#')
+        if (pathOnly.endsWith(".png") || pathOnly.endsWith(".jpg") || pathOnly.endsWith(".jpeg") ||
+            pathOnly.endsWith(".webp") || pathOnly.endsWith(".gif") || pathOnly.endsWith(".svg") ||
+            pathOnly.endsWith(".ico") || pathOnly.endsWith(".woff") || pathOnly.endsWith(".woff2") ||
+            pathOnly.endsWith(".ttf") || pathOnly.endsWith(".otf") || pathOnly.endsWith(".css") ||
+            pathOnly.endsWith(".mp4") || pathOnly.endsWith(".webm") || pathOnly.endsWith(".mp3") ||
+            pathOnly.endsWith(".ogg")
+        ) {
+            return true
+        }
+        return lower.contains("://i.scdn.co/") ||
+            lower.contains("://mosaic.scdn.co/") ||
+            lower.contains("://seed-mix-image.") ||
+            lower.contains("://lineup-images.") ||
+            lower.contains("sentry.io/") ||
+            lower.contains("google-analytics") ||
+            lower.contains("doubleclick")
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -156,10 +253,7 @@ class SpotifyTokenManager @Inject constructor(
             setAcceptCookie(true)
             setCookie("https://open.spotify.com/", "sp_dc=$cookie; Domain=.spotify.com; Path=/; Secure")
             setCookie("https://accounts.spotify.com/", "sp_dc=$cookie; Domain=.spotify.com; Path=/; Secure")
-            flush()
         }
-
-        runCatching { WebStorage.getInstance().deleteAllData() }
 
         var webView: WebView? = null
         var currentCommittedUrl: String? = "https://open.spotify.com/"
@@ -167,9 +261,13 @@ class SpotifyTokenManager @Inject constructor(
             webView = WebView(context).apply {
                 settings.javaScriptEnabled = true
                 settings.domStorageEnabled = true
+                settings.loadsImagesAutomatically = false
+                settings.blockNetworkImage = true
+                settings.mediaPlaybackRequiresUserGesture = true
+                settings.cacheMode = WebSettings.LOAD_DEFAULT
                 settings.allowFileAccess = false
                 settings.allowContentAccess = false
-                settings.mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
                 settings.userAgentString = WEB_PLAYER_UA
                 cookieManager.setAcceptThirdPartyCookies(this, true)
                 addJavascriptInterface(
@@ -180,9 +278,20 @@ class SpotifyTokenManager @Inject constructor(
                 )
 
                 webViewClient = object : WebViewClient() {
+                    override fun shouldInterceptRequest(
+                        view: WebView?,
+                        request: WebResourceRequest?
+                    ): WebResourceResponse? {
+                        val url = request?.url?.toString() ?: return null
+                        if (isHeavyNonTokenSubresource(url)) {
+                            return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+                        }
+                        return super.shouldInterceptRequest(view, request)
+                    }
+
                     override fun shouldOverrideUrlLoading(
                         view: WebView?,
-                        request: android.webkit.WebResourceRequest?
+                        request: WebResourceRequest?
                     ): Boolean {
                         val target = request?.url?.toString()
                         val allowed = com.lofiq.core.security.AuthWebViewPolicy.isAllowedSpotifyTokenWebViewUrl(target)
@@ -228,6 +337,10 @@ class SpotifyTokenManager @Inject constructor(
             runCatching {
                 webView?.removeJavascriptInterface(BRIDGE_NAME)
                 webView?.stopLoading()
+                webView?.loadUrl("about:blank")
+                webView?.clearHistory()
+                webView?.onPause()
+                webView?.removeAllViews()
                 webView?.destroy()
             }
         }

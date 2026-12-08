@@ -43,6 +43,9 @@ class LofiQApp : Application(), ImageLoaderFactory {
     @Inject
     lateinit var resolutionCache: dagger.Lazy<com.lofiq.resolver.cache.ResolutionCache>
 
+    @Inject
+    lateinit var homeFeedCacheManager: dagger.Lazy<com.lofiq.data.repository.HomeFeedCacheManager>
+
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     companion object {
@@ -97,6 +100,12 @@ class LofiQApp : Application(), ImageLoaderFactory {
             override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) {}
             override fun onActivityDestroyed(activity: Activity) {}
         })
+
+        // Pre-warm last-used Home screen snapshot + cached shelves immediately off main thread (<10ms)
+        appScope.launch {
+            runCatching { homeFeedCacheManager.get().prewarmLastHomeSnapshot() }
+            runCatching { homeFeedCacheManager.get().loadFromDisk() }
+        }
 
         // Initialize non-critical background components asynchronously to prevent blocking Application.onCreate()
         appScope.launch {

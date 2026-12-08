@@ -50,9 +50,7 @@ class SpotifyWebClient @Inject constructor(
         private const val HASH_PROFILE = "08ffb4730af3746e04a8301396f20875dbbce10c75243803091a9274eacc8ac0"
     }
 
-    private suspend fun buildAuthHeaders(spDc: String): Map<String, String> {
-        val accessToken = tokenManager.getAccessToken(spDc)
-            ?: throw IllegalStateException("Failed to obtain Spotify access token")
+    private suspend fun buildAuthHeaders(accessToken: String): Map<String, String> {
         val clientToken = tokenManager.getClientToken()
 
         return buildMap {
@@ -150,9 +148,9 @@ class SpotifyWebClient @Inject constructor(
             LofiQLogger.w(LofiQLogger.Category.NETWORK, "Spotify /v1/me profile fetch failed: ${e.message}")
         }
 
-        // Try GraphQL profileAttributes fallback
+        // Try GraphQL profileAttributes fallback with already-acquired token
         try {
-            val headers = buildAuthHeaders(spDc)
+            val headers = buildAuthHeaders(accessToken)
             val root = executeGql("profileAttributes", HASH_PROFILE, buildJsonObject {}, headers)
             val profile = root.obj("data")?.obj("me")?.obj("profile")
             val name = profile?.str("name") ?: profile?.str("username") ?: "Spotify User"
@@ -174,9 +172,10 @@ class SpotifyWebClient @Inject constructor(
      * Fetches user's saved playlists
      */
     suspend fun fetchPlaylists(spDc: String, offset: Int = 0): Pair<List<SpotifyPlaylist>, Int> = withContext(dispatchers.io) {
+        val accessToken = tokenManager.getAccessToken(spDc) ?: return@withContext Pair(emptyList(), 0)
         // Try GraphQL libraryV3
         try {
-            val headers = buildAuthHeaders(spDc)
+            val headers = buildAuthHeaders(accessToken)
             val variables = buildJsonObject {
                 putJsonArray("filters") { add("Playlists") }
                 put("order", null as String?)
@@ -230,7 +229,6 @@ class SpotifyWebClient @Inject constructor(
 
         // REST fallback: /v1/me/playlists
         try {
-            val accessToken = tokenManager.getAccessToken(spDc) ?: return@withContext Pair(emptyList(), 0)
             val url = "https://api.spotify.com/v1/me/playlists".toHttpUrlOrNull()?.newBuilder()
                 ?.addQueryParameter("limit", "50")
                 ?.addQueryParameter("offset", offset.toString())
@@ -279,9 +277,10 @@ class SpotifyWebClient @Inject constructor(
      * Fetches user's Liked Songs (fetchLibraryTracks)
      */
     suspend fun fetchLikedSongs(spDc: String, offset: Int = 0, limit: Int = 50): Pair<List<SpotifyTrack>, Int> = withContext(dispatchers.io) {
+        val accessToken = tokenManager.getAccessToken(spDc) ?: return@withContext Pair(emptyList(), 0)
         // Try GraphQL fetchLibraryTracks
         try {
-            val headers = buildAuthHeaders(spDc)
+            val headers = buildAuthHeaders(accessToken)
             val variables = buildJsonObject {
                 put("offset", offset)
                 put("limit", limit)
@@ -325,7 +324,6 @@ class SpotifyWebClient @Inject constructor(
 
         // REST fallback: /v1/me/tracks
         try {
-            val accessToken = tokenManager.getAccessToken(spDc) ?: return@withContext Pair(emptyList(), 0)
             val url = "https://api.spotify.com/v1/me/tracks".toHttpUrlOrNull()?.newBuilder()
                 ?.addQueryParameter("limit", limit.toString())
                 ?.addQueryParameter("offset", offset.toString())
@@ -388,9 +386,10 @@ class SpotifyWebClient @Inject constructor(
             return@withContext fetchLikedSongs(spDc, offset, limit)
         }
 
+        val accessToken = tokenManager.getAccessToken(spDc) ?: return@withContext Pair(emptyList(), 0)
         // Try GraphQL fetchPlaylist
         try {
-            val headers = buildAuthHeaders(spDc)
+            val headers = buildAuthHeaders(accessToken)
             val variables = buildJsonObject {
                 put("uri", "spotify:playlist:$playlistId")
                 put("offset", offset)
@@ -441,7 +440,6 @@ class SpotifyWebClient @Inject constructor(
 
         // REST fallback: /v1/playlists/{id}/tracks
         try {
-            val accessToken = tokenManager.getAccessToken(spDc) ?: return@withContext Pair(emptyList(), 0)
             val url = "https://api.spotify.com/v1/playlists/$playlistId/tracks".toHttpUrlOrNull()?.newBuilder()
                 ?.addQueryParameter("limit", limit.toString())
                 ?.addQueryParameter("offset", offset.toString())

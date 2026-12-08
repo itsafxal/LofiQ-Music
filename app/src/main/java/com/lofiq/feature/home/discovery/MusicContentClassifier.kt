@@ -75,6 +75,10 @@ object MusicContentClassifier {
         """(?i)\b(song|songs|vocal|vocals|lyrical|lyrics|singer|duet|feat\.?|ft\.?|featuring|rap|hip[\s-]?hop|unplugged)\b"""
     )
 
+    private val SINGLE_AMBIGUOUS_AMBIENT_TITLE_REGEX = Regex(
+        """^(rain|heavy rain|rainy night|thunder|ocean|waterfall|sleep|silence|meditation|forest|white noise)$"""
+    )
+
     private val AMBIENT_UPLOADER_KEYWORDS = listOf(
         "rainy mood", "nature sound", "naturalsound", "sleep sound", "whitenoise",
         "asmr", "relaxing sound", "ambience", "meditation music", "calm sleep",
@@ -174,9 +178,7 @@ object MusicContentClassifier {
 
         // 5. Standalone nature-word title check without real musical backing (e.g., title == "Rain",
         //    "Thunder & Rain" uploaded by unknown generic channel without album or music metadata)
-        val isSingleAmbiguousTitle = lowerTitle.matches(
-            Regex("""^(rain|heavy rain|rainy night|thunder|ocean|waterfall|sleep|silence|meditation|forest|white noise)$""")
-        )
+        val isSingleAmbiguousTitle = lowerTitle.matches(SINGLE_AMBIGUOUS_AMBIENT_TITLE_REGEX)
         val hasRealArtist = ArtistIdentityNormalizer.extractArtists(artist).isNotEmpty() &&
             !lowerArtist.contains("youtube music artist") &&
             !lowerArtist.contains("unknown")

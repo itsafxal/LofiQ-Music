@@ -130,5 +130,74 @@ class HomeFeedCacheManagerTest {
         assertFalse(manager.hasMemoryCache())
         coVerify { metadataCacheDao.deleteByPrefix("home_feed_shelf_v2_") }
         coVerify { metadataCacheDao.delete("home_feed_artists_v2") }
+        coVerify { metadataCacheDao.delete("home_last_screen_snapshot_v1") }
+    }
+
+    @Test
+    fun `last home snapshot prewarms cleanly and filters BGM and poisoned artist thumbnails`() = runTest(testDispatcher) {
+        val bgmSong = Song(
+            id = "bgm_1",
+            title = "Hero Theme (Original Background Score)",
+            artist = "Composer",
+            album = "Movie BGM",
+            durationSeconds = 90
+        )
+        val snapshot = HomeFeedCacheManager.LastHomeScreenSnapshot(
+            schemaVersion = 1,
+            accountScope = "sp_testuser",
+            availableCategories = listOf("All", "Malayalam", "Trending"),
+            shelves = listOf(
+                HomeFeedCacheManager.PersistedHomeShelf(
+                    id = "shelf_quick_picks",
+                    title = "Quick Picks",
+                    layoutName = "FIVE_SONG_LIST",
+                    songs = listOf(testSong, bgmSong)
+                ),
+                HomeFeedCacheManager.PersistedHomeShelf(
+                    id = "shelf_top_artists",
+                    title = "Artists You Love",
+                    layoutName = "ARTIST_CIRCLE",
+                    artists = listOf(
+                        com.lofiq.data.model.ArtistCardData(
+                            id = "artist_1",
+                            name = "Arijit Singh",
+                            artworkUrl = "https://i.ytimg.com/vi/abc12345678/hqdefault.jpg"
+                        ),
+                        com.lofiq.data.model.ArtistCardData(
+                            id = "artist_2",
+                            name = "Shreya Ghoshal",
+                            artworkUrl = "https://c.saavncdn.com/artists/Shreya_Ghoshal_500x500.jpg"
+                        )
+                    )
+                )
+            ),
+            savedAtMs = 12345L
+        )
+        val storedSlot = slot<CachedMetadataEntity>()
+        coEvery { metadataCacheDao.put(capture(storedSlot)) } just Runs
+        manager.saveLastHomeSnapshot(snapshot)
+
+        val coldManager = HomeFeedCacheManager(
+            metadataCacheDao = metadataCacheDao,
+            json = json,
+            dispatchers = testDispatcherProvider,
+            diagnosticsTracker = diagnosticsTracker
+        )
+        coEvery { metadataCacheDao.get("home_last_screen_snapshot_v1") } returns storedSlot.captured
+
+        val restored = coldManager.prewarmLastHomeSnapshot()
+        assertNotNull(restored)
+        assertEquals("sp_testuser", restored?.accountScope)
+        assertEquals(2, restored?.shelves?.size)
+        assertEquals(listOf("song_1"), restored?.shelves?.get(0)?.songs?.map { it.id })
+        assertEquals("", restored?.shelves?.get(1)?.artists?.get(0)?.artworkUrl)
+        assertEquals(
+            "https://c.saavncdn.com/artists/Shreya_Ghoshal_500x500.jpg",
+            restored?.shelves?.get(1)?.artists?.get(1)?.artworkUrl
+        )
+        assertTrue(coldManager.hasMemoryCache())
+
+        coldManager.invalidateLastHomeSnapshot()
+        assertNull(coldManager.getMemoryLastHomeSnapshot())
     }
 }

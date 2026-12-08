@@ -16,6 +16,8 @@ import com.lofiq.core.model.Song
 import com.lofiq.data.repository.toEntity
 import com.lofiq.data.repository.toDomain
 import kotlinx.coroutines.flow.firstOrNull
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
@@ -38,6 +40,13 @@ class FirestoreSyncRepository @Inject constructor(
     private var favoritesListenerRegistration: ListenerRegistration? = null
     private var playlistsListenerRegistration: ListenerRegistration? = null
     private val realtimeScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + dispatchers.io)
+    private val syncMutex = Mutex()
+    @Volatile
+    private var lastCloudSyncAtMs = 0L
+
+    private companion object {
+        const val CLOUD_SYNC_COOLDOWN_MS = 5 * 60_000L
+    }
 
     private fun getCurrentUid(): String? = auth.currentUser?.uid
 
@@ -127,15 +136,23 @@ class FirestoreSyncRepository @Inject constructor(
     /**
      * Download user's in-app liked songs and custom playlists from Cloud Firestore into Room DB
      */
-    suspend fun syncFromCloud(): Boolean = withContext(dispatchers.io) {
+    suspend fun syncFromCloud(force: Boolean = false): Boolean = withContext(dispatchers.io) {
         val uid = getCurrentUid() ?: return@withContext false
-        try {
-            LofiQLogger.i(LofiQLogger.Category.DATABASE, "Starting Firestore Cloud Sync")
+        if (!force && syncMutex.isLocked) return@withContext true
+        syncMutex.withLock {
+            val now = System.currentTimeMillis()
+            if (!force && lastCloudSyncAtMs > 0L && (now - lastCloudSyncAtMs) < CLOUD_SYNC_COOLDOWN_MS) {
+                return@withLock true
+            }
+            try {
+                LofiQLogger.i(LofiQLogger.Category.DATABASE, "Starting Firestore Cloud Sync")
 
-            // 1. Pull user's in-app liked songs from subcollections & user doc
-            val favCollections = listOf("favorites", "liked_songs", "likedSongs", "favoriteSongs")
-            val songsToInsert = mutableListOf<Song>()
-            val favEntities = mutableListOf<FavoriteEntity>()
+                // 1. Pull user's in-app liked songs from subcollections & user doc
+                val favCollections = listOf("favorites", "liked_songs", "likedSongs", "favoriteSongs")
+                val songsToInsert = mutableListOf<Song>()
+                val favEntities = mutableListOf<FavoriteEntity>()
+                val cloudFavoriteIds = HashSet<String>()
+                val cloudPlaylistIds = HashSet<String>()
 
             for (colName in favCollections) {
                 try {
@@ -162,6 +179,9 @@ class FirestoreSyncRepository @Inject constructor(
                             ?: System.currentTimeMillis()
 
                         if (title.isBlank() && songId.isBlank()) continue
+                        if (colName == "favorites") {
+                            cloudFavoriteIds.add(songId)
+                        }
 
                         val song = Song(
                             id = songId,
@@ -279,6 +299,9 @@ class FirestoreSyncRepository @Inject constructor(
                         for (doc in playlistsSnapshot.documents) {
                             val plId = doc.getString("id") ?: doc.id
                             val name = doc.getString("name") ?: continue
+                            if (pCol == "playlists") {
+                                cloudPlaylistIds.add(plId)
+                            }
                             val description = doc.getString("description") ?: ""
                             val artworkUrl = doc.getString("artworkUrl") ?: ""
                             val createdAt = doc.getLong("createdAt") ?: System.currentTimeMillis()
@@ -337,36 +360,59 @@ class FirestoreSyncRepository @Inject constructor(
                 } catch (_: Exception) {}
             }
 
-            // 3. Upload all local favorites and playlists to Firestore so cloud is always up-to-date
-            uploadLocalDataToCloud()
-
-            true
-        } catch (e: Exception) {
-            LofiQLogger.w(LofiQLogger.Category.DATABASE, "Firestore sync error: ${e.message}")
-            false
+                // 3. Upload only missing local favorites and playlists via batch writes
+                uploadLocalDataToCloud(cloudFavoriteIds = cloudFavoriteIds, cloudPlaylistIds = cloudPlaylistIds)
+                lastCloudSyncAtMs = System.currentTimeMillis()
+                true
+            } catch (e: Exception) {
+                LofiQLogger.w(LofiQLogger.Category.DATABASE, "Firestore sync error: ${e.message}")
+                false
+            }
         }
     }
 
     /**
-     * Uploads local Room database favorites & playlists to Cloud Firestore
+     * Uploads missing local Room database favorites & playlists to Cloud Firestore in batched writes.
      */
-    suspend fun uploadLocalDataToCloud() = withContext(dispatchers.io) {
+    suspend fun uploadLocalDataToCloud(
+        cloudFavoriteIds: Set<String> = emptySet(),
+        cloudPlaylistIds: Set<String> = emptySet()
+    ) = withContext(dispatchers.io) {
         val uid = getCurrentUid() ?: return@withContext
         try {
-            // Upload local favorite songs
+            // Upload missing local favorite songs in batches of 400 (instead of sequential per-row writes)
             val localFavorites = favoriteDao.observeFavoriteSongs().firstOrNull().orEmpty()
-            for (favEntity in localFavorites) {
-                val song = favEntity.toDomain(isFavorite = true)
-                saveFavoriteToCloud(song)
-            }
-            if (localFavorites.isNotEmpty()) {
-                LofiQLogger.i(LofiQLogger.Category.DATABASE, "Uploaded ${localFavorites.size} local favorites to Firestore for UID: $uid")
+            val pendingFavs = localFavorites.filterNot { it.id in cloudFavoriteIds }
+            if (pendingFavs.isNotEmpty()) {
+                val nowMs = System.currentTimeMillis()
+                val favColRef = firestore.collection("users").document(uid).collection("favorites")
+                for (chunk in pendingFavs.chunked(400)) {
+                    val batch = firestore.batch()
+                    for (favEntity in chunk) {
+                        val song = favEntity.toDomain(isFavorite = true)
+                        val favMap = hashMapOf<String, Any>(
+                            "songId" to song.id,
+                            "title" to song.title,
+                            "artist" to song.artist,
+                            "album" to song.album,
+                            "artworkUrl" to song.artworkUrl,
+                            "highResArtworkUrl" to song.highResArtworkUrl,
+                            "durationSeconds" to song.durationSeconds,
+                            "providerId" to song.providerId,
+                            "sourceUrl" to song.sourceUrl,
+                            "addedAt" to nowMs
+                        )
+                        batch.set(favColRef.document(song.id), favMap, SetOptions.merge())
+                    }
+                    batch.commit().await()
+                }
+                LofiQLogger.i(LofiQLogger.Category.DATABASE, "Uploaded ${pendingFavs.size} new local favorites to Firestore for UID: $uid")
             }
 
-            // Upload local custom playlists
+            // Upload missing local custom playlists
             val localPlaylists = playlistDao.observeAllPlaylists().firstOrNull().orEmpty()
             for (plEntity in localPlaylists) {
-                if (!plEntity.isSystem) {
+                if (!plEntity.isSystem && plEntity.id !in cloudPlaylistIds) {
                     val songs = playlistDao.getSongsForPlaylistSync(plEntity.id).map { it.toDomain() }
                     savePlaylistToCloud(
                         Playlist(

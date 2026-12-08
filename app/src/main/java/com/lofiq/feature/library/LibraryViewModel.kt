@@ -13,6 +13,8 @@ import com.lofiq.data.download.TrackDownloadManager
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import javax.inject.Inject
 
 enum class LibraryTab(val label: String) {
@@ -172,9 +174,17 @@ class LibraryViewModel @Inject constructor(
     private val _uiState = MutableStateFlow(LibraryUiState())
     val uiState: StateFlow<LibraryUiState> = _uiState.asStateFlow()
 
+    private val syncMutex = Mutex()
+    @Volatile
+    private var lastAutoSyncAtMs = 0L
+
+    companion object {
+        private const val AUTO_SYNC_COOLDOWN_MS = 5 * 60_000L
+    }
+
     init {
         observeData()
-        syncLibrary()
+        syncLibrary(force = false)
     }
 
     private fun observeData() {
@@ -213,71 +223,72 @@ class LibraryViewModel @Inject constructor(
             }
         }
         viewModelScope.launch {
-            firebaseAuthRepository.currentUser.collect { user ->
-                if (user != null && !user.isAnonymous) {
-                    firestoreSyncRepository.syncFromCloud()
-                }
+            combine(userAccount, spotifyAccount) { yt, sp ->
+                yt.isLoggedIn to sp.isLoggedIn
             }
-        }
-        viewModelScope.launch {
-            userAccount.collect { account ->
-                if (account.isLoggedIn) {
-                    syncLibrary()
+                .distinctUntilChanged()
+                .collect { (ytLoggedIn, spLoggedIn) ->
+                    if (spLoggedIn) {
+                        loadSpotifyLibrary()
+                    }
+                    if (ytLoggedIn || spLoggedIn) {
+                        syncLibrary(force = false)
+                    }
                 }
-            }
-        }
-        viewModelScope.launch {
-            spotifyAccount.collect { account ->
-                if (account.isLoggedIn) {
-                    loadSpotifyLibrary()
-                    syncLibrary()
-                }
-            }
         }
     }
 
-    fun syncLibrary() {
+    fun syncLibrary(force: Boolean = false) {
         viewModelScope.launch {
-            _uiState.update { it.copy(isSyncing = true) }
-
-            // 1. Firebase Firestore Cloud Sync
-            val syncFirebase = launch {
+            if (!force && syncMutex.isLocked) return@launch
+            syncMutex.withLock {
+                val now = System.currentTimeMillis()
+                if (!force && lastAutoSyncAtMs > 0L && (now - lastAutoSyncAtMs) < AUTO_SYNC_COOLDOWN_MS) {
+                    return@withLock
+                }
+                _uiState.update { it.copy(isSyncing = true) }
                 try {
-                    firestoreSyncRepository.syncFromCloud()
-                } catch (_: Exception) {}
-            }
+                    // 1. Firebase Firestore Cloud Sync
+                    val syncFirebase = launch {
+                        try {
+                            firestoreSyncRepository.syncFromCloud(force = force)
+                        } catch (_: Exception) {}
+                    }
 
-            // 2. YouTube Music Sync
-            val ytCookies = authRepository.getCookies()
-            val syncYt = launch {
-                if (!ytCookies.isNullOrBlank()) {
-                    libraryRepository.syncRemoteLikedSongs(ytCookies)
-                    libraryRepository.syncRemotePlaylists(ytCookies)
+                    // 2. YouTube Music Sync
+                    val ytCookies = authRepository.getCookies()
+                    val syncYt = launch {
+                        if (!ytCookies.isNullOrBlank()) {
+                            libraryRepository.syncRemoteLikedSongs(ytCookies)
+                            libraryRepository.syncRemotePlaylists(ytCookies)
+                        }
+                    }
+
+                    // 3. Spotify Sync
+                    val spCookies = spotifyAuthRepository.getCookies()
+                    val syncSp = launch {
+                        if (!spCookies.isNullOrBlank()) {
+                            spotifyAuthRepository.syncSpotifyLikedSongs()
+                            spotifyAuthRepository.syncSpotifyPlaylists()
+                        }
+                    }
+
+                    // 4. Local Downloads Reconciliation
+                    val syncDownloads = launch {
+                        try {
+                            trackDownloadManager.reconcileDownloads()
+                        } catch (_: Exception) {}
+                    }
+
+                    syncFirebase.join()
+                    syncYt.join()
+                    syncSp.join()
+                    syncDownloads.join()
+                    lastAutoSyncAtMs = System.currentTimeMillis()
+                } finally {
+                    _uiState.update { it.copy(isSyncing = false) }
                 }
             }
-
-            // 3. Spotify Sync
-            val spCookies = spotifyAuthRepository.getCookies()
-            val syncSp = launch {
-                if (!spCookies.isNullOrBlank()) {
-                    spotifyAuthRepository.syncSpotifyLikedSongs()
-                    spotifyAuthRepository.syncSpotifyPlaylists()
-                }
-            }
-
-            // 4. Local Downloads Reconciliation
-            val syncDownloads = launch {
-                try {
-                    trackDownloadManager.reconcileDownloads()
-                } catch (_: Exception) {}
-            }
-
-            syncFirebase.join()
-            syncYt.join()
-            syncSp.join()
-            syncDownloads.join()
-
-            _uiState.update { it.copy(isSyncing = false) }
         }
     }
 
@@ -518,11 +529,8 @@ class LibraryViewModel @Inject constructor(
             _isAuthenticating.value = true
             val result = spotifyAuthRepository.saveCookiesAndSyncProfile(cookies)
             if (result.isSuccess) {
-                val syncLiked = launch { spotifyAuthRepository.syncSpotifyLikedSongs() }
-                val syncPlaylists = launch { spotifyAuthRepository.syncSpotifyPlaylists() }
-                syncLiked.join()
-                syncPlaylists.join()
-                syncLibrary()
+                loadSpotifyLibrary()
+                syncLibrary(force = true)
             }
             _isAuthenticating.value = false
         }
@@ -553,7 +561,7 @@ class LibraryViewModel @Inject constructor(
                     selectedSpotifySongs = emptyList()
                 )
             }
-            syncLibrary()
+            syncLibrary(force = true)
         }
     }
 }

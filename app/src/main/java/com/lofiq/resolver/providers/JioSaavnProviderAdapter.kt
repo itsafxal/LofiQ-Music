@@ -20,6 +20,21 @@ class JioSaavnProviderAdapter @Inject constructor(
     private val dispatchers: DispatcherProvider
 ) : ProviderAdapter {
 
+    private companion object {
+        private val LABEL_OR_NOISE_ARTIST_REGEX = Regex("(?i)youtube music artist|unknown|various artists|official video|official audio|t-series|sony music south|sony music|aditya music|lahari music|zee music company|zee music|yrf|saregama|speed records|eros now|tips official")
+        private val DURATION_SUFFIX_REGEX = Regex("""\d{1,2}:\d{2}(:\d{2})?$""")
+        private val FROM_MOVIE_BRACKET_REGEX = Regex("(?i)\\(from \".*?\"\\)|\\(from '.*?'\\)|\\[from \".*?\"\\]|\\[from '.*?'\\]|from \".*?\"|from '.*?'")
+        private val OFFICIAL_LYRIC_MEDIA_REGEX = Regex("(?i)\\(official.*?\\)|\\[official.*?\\]|\\(lyric.*?\\)|\\[lyric.*?\\]|\\(audio\\)|\\[audio\\]|\\(video.*?\\)|\\[video.*?\\]")
+        private val QUALITY_BRACKET_REGEX = Regex("(?i)\\(full.*?\\)|\\[full.*?\\]|\\(hd\\)|\\[hd\\]|\\(4k\\)|\\[4k\\]")
+        private val FEAT_TAIL_REGEX = Regex("(?i)ft\\..*?|feat\\..*?")
+        private val REMIX_BRACKET_REGEX = Regex("(?i)\\(remix\\)|\\[remix\\]")
+        private val PIPE_DASH_TAIL_REGEX = Regex("(?i)[|\\-].*$")
+        private val VIDEO_REMIX_WORDS_REGEX = Regex("(?i)\\b(full\\s*video\\s*song|full\\s*video|full\\s*song|video\\s*song|audio\\s*song|lyrical\\s*video|lyric\\s*video|official\\s*video|official\\s*audio|original\\s*track|4k\\s*ultra\\s*hd|4k|hd|remix)\\b")
+        private val PIPE_DASH_SPLIT_REGEX = Regex("(?i)[|\\-–—]")
+        private val VIDEO_WORDS_REGEX = Regex("(?i)\\b(full\\s*video\\s*song|full\\s*video|full\\s*song|video\\s*song|audio\\s*song|lyrical\\s*video|lyric\\s*video|official\\s*video|official\\s*audio|4k\\s*ultra\\s*hd|4k|hd)\\b")
+        private val MULTI_SPACE_REGEX = Regex("\\s+")
+    }
+
     override val providerId: String = "jiosaavn"
     override val displayName: String = "JioSaavn (320kbps)"
     override val capabilities: ProviderCapabilities = ProviderCapabilities(
@@ -104,9 +119,9 @@ class JioSaavnProviderAdapter @Inject constructor(
 
         // 2. Search by cleaned title & artist for high-fidelity 320kbps stream match
         val cleanArtist = request.artistName.replace(
-            Regex("(?i)youtube music artist|unknown|various artists|official video|official audio|t-series|sony music south|sony music|aditya music|lahari music|zee music company|zee music|yrf|saregama|speed records|eros now|tips official"),
+            LABEL_OR_NOISE_ARTIST_REGEX,
             ""
-        ).replace(Regex("""\d{1,2}:\d{2}(:\d{2})?$"""), "").trim()
+        ).replace(DURATION_SUFFIX_REGEX, "").trim()
         val cleanTitle = cleanSongTitle(request.songTitle, preserveSpecialVersion = userWantsSpecialVersion)
 
         // Priority order: Explicit Title (if versioned) / Clean Title + Artist > Title + Album > Clean Title
@@ -250,22 +265,22 @@ class JioSaavnProviderAdapter @Inject constructor(
 
     private fun cleanSongTitle(title: String, preserveSpecialVersion: Boolean = false): String {
         var cleaned = title
-            .replace(Regex("(?i)\\(from \".*?\"\\)|\\(from '.*?'\\)|\\[from \".*?\"\\]|\\[from '.*?'\\]|from \".*?\"|from '.*?'"), "")
-            .replace(Regex("(?i)\\(official.*?\\)|\\[official.*?\\]|\\(lyric.*?\\)|\\[lyric.*?\\]|\\(audio\\)|\\[audio\\]|\\(video.*?\\)|\\[video.*?\\]"), "")
-            .replace(Regex("(?i)\\(full.*?\\)|\\[full.*?\\]|\\(hd\\)|\\[hd\\]|\\(4k\\)|\\[4k\\]"), "")
-            .replace(Regex("(?i)ft\\..*?|feat\\..*?"), "")
+            .replace(FROM_MOVIE_BRACKET_REGEX, "")
+            .replace(OFFICIAL_LYRIC_MEDIA_REGEX, "")
+            .replace(QUALITY_BRACKET_REGEX, "")
+            .replace(FEAT_TAIL_REGEX, "")
         if (!preserveSpecialVersion) {
             cleaned = cleaned
-                .replace(Regex("(?i)\\(remix\\)|\\[remix\\]"), "")
-                .replace(Regex("(?i)[|\\-].*$"), "")
-                .replace(Regex("(?i)\\b(full\\s*video\\s*song|full\\s*video|full\\s*song|video\\s*song|audio\\s*song|lyrical\\s*video|lyric\\s*video|official\\s*video|official\\s*audio|original\\s*track|4k\\s*ultra\\s*hd|4k|hd|remix)\\b"), "")
+                .replace(REMIX_BRACKET_REGEX, "")
+                .replace(PIPE_DASH_TAIL_REGEX, "")
+                .replace(VIDEO_REMIX_WORDS_REGEX, "")
         } else {
             cleaned = cleaned
-                .replace(Regex("(?i)[|\\-–—]"), " ")
-                .replace(Regex("(?i)\\b(full\\s*video\\s*song|full\\s*video|full\\s*song|video\\s*song|audio\\s*song|lyrical\\s*video|lyric\\s*video|official\\s*video|official\\s*audio|4k\\s*ultra\\s*hd|4k|hd)\\b"), "")
+                .replace(PIPE_DASH_SPLIT_REGEX, " ")
+                .replace(VIDEO_WORDS_REGEX, "")
         }
         return cleaned
-            .replace(Regex("\\s+"), " ")
+            .replace(MULTI_SPACE_REGEX, " ")
             .trim()
             .lowercase()
     }

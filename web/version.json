@@ -1,34 +1,32 @@
 {
-  "versionCode": 76,
-  "versionName": "2.0.1",
+  "versionCode": 77,
+  "versionName": "2.0.2",
   "minSupportedVersion": 1,
-  "releaseDate": "2026-12-07",
+  "releaseDate": "2026-12-08",
   "apkUrl": "/downloads/LofiQ.apk",
   "apkSize": "8.6 MB",
-  "checksum": "8bcc50680c943272184b72dec6eac15e0672312b143386c3fe128cd72149834c",
+  "checksum": "fb217e3f3b0650c894368dac08bc0e3f4a6e04d054c72b0d282b94d46c0f968b",
   "releaseNotes": [
-    "🚀 Official Production Release (V2.0.1 - Build 76)",
-    "🎵 Recently Played Carousel Fix: Resolved Material 3 Multi-Browse Carousel freezing at 1–2 cards on live track additions and expanded Home shelf capacity to 16 distinct songs.",
-    "💾 Reliable Playback History Persistence: Non-cancellable playback history recording on commit and distinct SQL song deduplication.",
-    "🎞️ Material 3 Variable-Width Recently Played Carousel & 120Hz Adaptive Liquid Glass UI.",
+    "🚀 Official Production Release (V2.0.2 - Build 77)",
+    "⚡ Instant Home Launch Snapshot: Persists the last-used Home feed snapshot on device and pre-warms it on app startup for near-instant cold open with silent background refresh.",
+    "🎧 Smooth Authenticated Playback & Scroll: Fixed post-login offscreen WebView memory spikes, redundant sync contention, and main-thread Regex bottlenecks across large Spotify Liked Songs and playlist queues.",
     "🔒 Strict Song Identity, Language-Locked Autoplay & Authentic V1/V2/V3 Signing."
   ],
   "android": {
-    "versionCode": 76,
-    "versionName": "2.0.1",
+    "versionCode": 77,
+    "versionName": "2.0.2",
     "minSupportedVersion": 1,
-    "releaseDate": "2026-12-07",
+    "releaseDate": "2026-12-08",
     "apkUrl": "/downloads/LofiQ.apk",
     "apkSize": "8.6 MB",
-    "checksum": "8bcc50680c943272184b72dec6eac15e0672312b143386c3fe128cd72149834c",
+    "checksum": "fb217e3f3b0650c894368dac08bc0e3f4a6e04d054c72b0d282b94d46c0f968b",
     "releaseNotes": [
-      "🚀 Official Production Release (V2.0.1 - Build 76)",
-      "🎵 Recently Played Carousel Fix: Resolved Material 3 Multi-Browse Carousel freezing at 1–2 cards on live track additions and expanded Home shelf capacity to 16 distinct songs.",
-      "💾 Reliable Playback History Persistence: Non-cancellable playback history recording on commit and distinct SQL song deduplication.",
-      "🎞️ Material 3 Variable-Width Recently Played Carousel & 120Hz Adaptive Liquid Glass UI.",
+      "🚀 Official Production Release (V2.0.2 - Build 77)",
+      "⚡ Instant Home Launch Snapshot: Persists the last-used Home feed snapshot on device and pre-warms it on app startup for near-instant cold open with silent background refresh.",
+      "🎧 Smooth Authenticated Playback & Scroll: Fixed post-login offscreen WebView memory spikes, redundant sync contention, and main-thread Regex bottlenecks across large Spotify Liked Songs and playlist queues.",
       "🔒 Strict Song Identity, Language-Locked Autoplay & Authentic V1/V2/V3 Signing."
     ],
-    "apkSizeBytes": 9012697
+    "apkSizeBytes": 9029067
   },
   "windows": {
     "versionName": "1.0.5",
@@ -63,5 +61,5 @@
       "⌨️ Windows System Media Transport Controls (SMTC), Hardware Media Keys & LRCLIB Lyrics"
     ]
   },
-  "apkSizeBytes": 9012697
+  "apkSizeBytes": 9029067
 }
