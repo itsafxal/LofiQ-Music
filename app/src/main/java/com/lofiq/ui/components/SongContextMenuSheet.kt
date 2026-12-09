@@ -40,6 +40,11 @@ import com.lofiq.ui.theme.*
 val LocalSongContextMenu = compositionLocalOf<(Song) -> Unit> { {} }
 
 /**
+ * Global CompositionLocal exposing [TrackDownloadManager] to collection screens for single & bulk MP3 downloads.
+ */
+val LocalTrackDownloadManager = staticCompositionLocalOf<TrackDownloadManager?> { null }
+
+/**
  * LofiQ Premium Liquid Glass Song Context Menu Bottom Sheet.
  *
  * Provides contextual actions:

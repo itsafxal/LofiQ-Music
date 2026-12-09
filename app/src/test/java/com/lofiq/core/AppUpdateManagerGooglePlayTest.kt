@@ -48,6 +48,11 @@ class AppUpdateManagerGooglePlayTest {
             val def = secondArg<Long>()
             (prefsMap[key] as? Long) ?: def
         }
+        every { mockPrefs.getInt(any(), any()) } answers {
+            val key = firstArg<String>()
+            val def = secondArg<Int>()
+            (prefsMap[key] as? Int) ?: def
+        }
 
         every { mockEditor.putString(any(), any()) } answers {
             val key = firstArg<String>()
@@ -58,6 +63,12 @@ class AppUpdateManagerGooglePlayTest {
         every { mockEditor.putLong(any(), any()) } answers {
             val key = firstArg<String>()
             val v = secondArg<Long>()
+            prefsMap[key] = v
+            mockEditor
+        }
+        every { mockEditor.putInt(any(), any()) } answers {
+            val key = firstArg<String>()
+            val v = secondArg<Int>()
             prefsMap[key] = v
             mockEditor
         }
@@ -128,5 +139,45 @@ class AppUpdateManagerGooglePlayTest {
 
         // Different version -> notifies immediately without waiting for cooldown
         assertTrue(manager.shouldNotifyUpdate(mockContext, newerUpdate))
+    }
+
+    @Test
+    fun `shouldNotifyUpdate notifies immediately for hotfix build bump with same versionName`() {
+        prefsMap["last_notified_version"] = "2.0.2"
+        prefsMap["last_notified_version_code"] = 77
+        prefsMap["last_notified_timestamp"] = System.currentTimeMillis() - TimeUnit.MINUTES.toMillis(5)
+
+        val hotfixUpdate = UpdateInfo(
+            versionCode = 78,
+            versionName = "2.0.2",
+            releaseDate = "2026-12-09",
+            apkUrl = "https://www.lofiq.in/downloads/LofiQ.apk",
+            apkSize = "9 MB",
+            releaseNotes = listOf("Hotfix"),
+            hasUpdate = true
+        )
+
+        assertTrue(manager.shouldNotifyUpdate(mockContext, hotfixUpdate))
+    }
+
+    @Test
+    fun `shouldPromptAutomaticUpdate suppresses resume prompt for 6 hours after Later dismissal but allows cold launch`() {
+        val updateInfo = UpdateInfo(
+            versionCode = 78,
+            versionName = "2.0.3",
+            releaseDate = "2026-12-09",
+            apkUrl = "https://www.lofiq.in/downloads/LofiQ.apk",
+            apkSize = "9 MB",
+            releaseNotes = listOf("Fixes"),
+            hasUpdate = true
+        )
+
+        manager.markUpdateDismissed(mockContext, "2.0.3", 78)
+
+        assertTrue(manager.shouldPromptAutomaticUpdate(mockContext, updateInfo, isResumeCheck = false))
+        assertFalse(manager.shouldPromptAutomaticUpdate(mockContext, updateInfo, isResumeCheck = true))
+
+        prefsMap["dismissed_timestamp"] = System.currentTimeMillis() - TimeUnit.HOURS.toMillis(7)
+        assertTrue(manager.shouldPromptAutomaticUpdate(mockContext, updateInfo, isResumeCheck = true))
     }
 }

@@ -83,3 +83,9 @@
 
 # AndroidKeyStore / Security Primitives
 -keepclassmembers class com.lofiq.core.security.AndroidKeyStoreAesGcmCipher { *; }
+
+# Pure-Java LAME MP3 encoder (jump3r.mp3 / mpg packages only; jump3r.lowlevel desktop javax.sound wrappers unused)
+-keep class de.sciss.jump3r.mp3.** { *; }
+-keep class de.sciss.jump3r.mpg.** { *; }
+-dontwarn javax.sound.sampled.**
+-dontwarn de.sciss.jump3r.lowlevel.**

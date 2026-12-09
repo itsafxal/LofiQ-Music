@@ -2,6 +2,8 @@ package com.lofiq.resolver.core
 
 import com.lofiq.core.common.DispatcherProvider
 import com.lofiq.core.common.LofiQLogger
+import com.lofiq.core.common.awaitResponse
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -18,12 +20,12 @@ class StreamValidator @Inject constructor(
     // Bounded short-lived memoization prevents duplicate sequential HEAD/Range RTTs during multi-layer resolution
     private val recentValidatedUrls = java.util.concurrent.ConcurrentHashMap<String, Long>()
 
-    // Robust HTTP client for lightweight validation probes with realistic timeouts and redirect handling
+    // Balanced fast probe client sharing the underlying OkHttp connection pool (allows CDN TLS handshake)
     private val probeClient: OkHttpClient by lazy {
         httpClient.newBuilder()
-            .connectTimeout(3000, TimeUnit.MILLISECONDS)
-            .readTimeout(3000, TimeUnit.MILLISECONDS)
-            .callTimeout(4000, TimeUnit.MILLISECONDS)
+            .connectTimeout(2500, TimeUnit.MILLISECONDS)
+            .readTimeout(2500, TimeUnit.MILLISECONDS)
+            .callTimeout(3500, TimeUnit.MILLISECONDS)
             .followRedirects(true)
             .followSslRedirects(true)
             .build()
@@ -51,10 +53,17 @@ class StreamValidator @Inject constructor(
         }
 
         // Attempt 1: Bounded Range Probe for all stream sources (including JioSaavn & YouTube)
-        val rangeSuccess = executeRangeProbe(url, headers)
+        val (rangeSuccess, rangeStatusCode) = executeRangeProbe(url, headers)
         if (rangeSuccess) {
             recordValidatedUrl(url, now)
             return@withContext true
+        }
+        // Network timeout (null) or definitive 404/410 (plus GoogleVideo 403) cannot succeed on a second probe
+        if (rangeStatusCode == null || rangeStatusCode in listOf(404, 410)) {
+            return@withContext false
+        }
+        if (url.contains("googlevideo.com") && rangeStatusCode == 403) {
+            return@withContext false
         }
 
         // Attempt 2: Fallback Head / Standard Probe
@@ -89,13 +98,13 @@ class StreamValidator @Inject constructor(
         }
     }
 
-    private fun executeRangeProbe(url: String, headers: Map<String, String>): Boolean {
+    private suspend fun executeRangeProbe(url: String, headers: Map<String, String>): Pair<Boolean, Int?> {
         return try {
             val reqBuilder = Request.Builder().url(url)
             val ua = getAppropriateUserAgent(url, headers)
 
             reqBuilder.header("User-Agent", ua)
-            reqBuilder.header("Range", "bytes=0-1024")
+            reqBuilder.header("Range", "bytes=0-63")
 
             if (url.contains("googlevideo.com")) {
                 reqBuilder.removeHeader("Cookie")
@@ -119,35 +128,41 @@ class StreamValidator @Inject constructor(
                 }
             }
 
-            val response = probeClient.newCall(reqBuilder.build()).execute()
+            val response = probeClient.newCall(reqBuilder.build()).awaitResponse()
             response.use { resp ->
                 val code = resp.code
                 if (code in 200..206) {
                     val contentType = resp.header("Content-Type").orEmpty().lowercase()
                     if (contentType.contains("text/html") || contentType.contains("text/plain")) {
                         LofiQLogger.w(LofiQLogger.Category.RESOLVER, "Stream validation returned HTML/text page ($contentType)")
-                        return false
+                        return false to code
                     }
-                    return true
+                    // Drain tiny range payload on 206 so HTTP/1.1 keep-alive connection stays warm for ExoPlayer
+                    if (code == 206) {
+                        runCatching { resp.body?.bytes() }
+                    }
+                    return true to code
                 }
                 if (code == 403 || code == 416 || code == 400) {
-                    // Fall back to secondary probe
-                    return false
+                    // Fall back to secondary probe unless short-circuited by caller
+                    return false to code
                 }
                 if (code in 400..599) {
                     LofiQLogger.w(LofiQLogger.Category.RESOLVER, "Stream validation probe HTTP $code for $url")
-                    return false
+                    return false to code
                 }
 
-                code in 200..399
+                (code in 200..399) to code
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             LofiQLogger.d(LofiQLogger.Category.RESOLVER, "Stream range probe failed: ${e.message}, trying fallback probe")
-            false
+            false to null
         }
     }
 
-    private fun executeFallbackProbe(url: String, headers: Map<String, String>): Boolean {
+    private suspend fun executeFallbackProbe(url: String, headers: Map<String, String>): Boolean {
         return try {
             val ua = getAppropriateUserAgent(url, headers)
 
@@ -171,7 +186,7 @@ class StreamValidator @Inject constructor(
 
             reqBuilder.header("User-Agent", ua)
 
-            val response = probeClient.newCall(reqBuilder.build()).execute()
+            val response = probeClient.newCall(reqBuilder.build()).awaitResponse()
             response.use { resp ->
                 val code = resp.code
                 if (code in 200..399 || code == 206) {
@@ -179,11 +194,16 @@ class StreamValidator @Inject constructor(
                     if (contentType.contains("text/html") || contentType.contains("text/plain")) {
                         return false
                     }
+                    if (code == 206) {
+                        runCatching { resp.body?.bytes() }
+                    }
                     return true
                 }
                 LofiQLogger.w(LofiQLogger.Category.RESOLVER, "Stream validation fallback probe HTTP $code for $url")
                 false
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             LofiQLogger.w(LofiQLogger.Category.RESOLVER, "Stream validation fallback probe failed: ${e.message}")
             false

@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -172,6 +173,7 @@ fun SettingsScreen(
     onNavigateToMusicPreferences: () -> Unit = {},
     onNavigateToDeveloper: () -> Unit = {},
     hasActiveSong: Boolean = false,
+    renderUpdateDialog: Boolean = true,
     viewModel: SettingsViewModel = hiltViewModel(),
     profileViewModel: ProfileViewModel = hiltViewModel(),
     modifier: Modifier = Modifier
@@ -223,7 +225,7 @@ fun SettingsScreen(
     val isGlass = isLiquidGlassActive()
     val brandColor = LocalBrandColor.current
     val installedVersion = remember { AppVersionProvider.resolveVersion(context) }
-    val bottomScrollPadding = if (hasActiveSong) 220.dp else 140.dp
+    val bottomScrollPadding = if (hasActiveSong) 244.dp else 160.dp
 
     LaunchedEffect(activeCategory) {
         if (activeCategory == SettingsCategory.STORAGE || activeCategory == null) {
@@ -608,6 +610,7 @@ fun SettingsScreen(
                     .fillMaxSize()
                     .statusBarsPadding()
                     .verticalScroll(rememberScrollState())
+                    .navigationBarsPadding()
                     .padding(bottom = bottomScrollPadding)
             ) {
                 // Top Header (Circular Glass Back Button + Title)
@@ -829,147 +832,17 @@ fun SettingsScreen(
             }
         }
 
-        // Update Notification Dialog (Liquid Glass Modal)
-        if (uiState.updateInfo != null) {
-            val update = uiState.updateInfo!!
-            GlassDialog(
-                onDismissRequest = {
-                    if (!uiState.isDownloadingUpdate) {
-                        viewModel.dismissUpdateDialog()
-                    }
-                },
-                icon = Icons.Rounded.RocketLaunch,
-                title = "New Update Available!",
-                confirmButton = {
-                    val confirmContentColor =
-                        if (uiState.activeBrandColor.luminance() > 0.5f) Color.Black else Color.White
-                    GlassButton(
-                        onClick = { viewModel.downloadAndInstallUpdate(context, update) },
-                        enabled = !uiState.isDownloadingUpdate,
-                        isPrimary = true,
-                        accentColor = uiState.activeBrandColor,
-                        modifier = Modifier.height(42.dp)
-                    ) {
-                        if (uiState.isDownloadingUpdate) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(18.dp),
-                                strokeWidth = 2.dp,
-                                color = confirmContentColor
-                            )
-                        } else {
-                            Icon(
-                                imageVector = Icons.Rounded.CloudDownload,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp),
-                                tint = confirmContentColor
-                            )
-                        }
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = if (uiState.isDownloadingUpdate) "Downloading..." else "Update Now",
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 13.5.sp,
-                            color = confirmContentColor
-                        )
-                    }
-                },
-                dismissButton = if (!uiState.isDownloadingUpdate) {
-                    {
-                        GlassButton(
-                            onClick = { viewModel.dismissUpdateDialog() },
-                            preset = GlassPreset.SUBTLE,
-                            modifier = Modifier.height(42.dp)
-                        ) {
-                            Text(
-                                text = "Later",
-                                fontWeight = FontWeight.SemiBold,
-                                fontSize = 13.5.sp,
-                                color = TextSecondary
-                            )
-                        }
-                    }
-                } else {
-                    null
-                }
-            ) {
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "LofiQ V${update.versionName} (${update.apkSize})",
-                            color = AccentWhite,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 15.sp
-                        )
-                        if (update.releaseDate.isNotBlank()) {
-                            Text(
-                                text = update.releaseDate,
-                                color = TextSecondary,
-                                fontSize = 12.sp
-                            )
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(12.dp))
-                    Text(
-                        text = "What's New:",
-                        color = AccentWhite,
-                        fontWeight = FontWeight.SemiBold,
-                        fontSize = 13.sp
-                    )
-                    Spacer(modifier = Modifier.height(6.dp))
-
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(max = 200.dp)
-                            .verticalScroll(rememberScrollState())
-                    ) {
-                        update.releaseNotes.forEach { note ->
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(vertical = 3.dp)
-                            ) {
-                                Text(
-                                    text = "•",
-                                    color = BrandTangerine,
-                                    fontWeight = FontWeight.Bold,
-                                    modifier = Modifier.padding(end = 8.dp)
-                                )
-                                Text(
-                                    text = note,
-                                    color = TextSecondary,
-                                    fontSize = 13.sp,
-                                    lineHeight = 18.sp
-                                )
-                            }
-                        }
-                    }
-
-                    if (uiState.isDownloadingUpdate) {
-                        Spacer(modifier = Modifier.height(16.dp))
-                        LinearProgressIndicator(
-                            progress = { uiState.downloadProgress },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(6.dp)
-                                .clip(RoundedCornerShape(3.dp)),
-                            color = BrandTangerine,
-                            trackColor = Color.White.copy(alpha = 0.12f)
-                        )
-                        Spacer(modifier = Modifier.height(6.dp))
-                        Text(
-                            text = "Downloading update... ${(uiState.downloadProgress * 100).toInt()}%",
-                            color = TextSecondary,
-                            fontSize = 12.sp
-                        )
-                    }
-                }
-            }
+        // Update Notification Dialog (Official Black Liquid Glass fallback when rendered standalone)
+        if (renderUpdateDialog) {
+            com.lofiq.ui.components.UpdateAvailableDialog(
+                updateInfo = uiState.updateInfo,
+                isDownloading = uiState.isDownloadingUpdate,
+                downloadProgress = uiState.downloadProgress,
+                accentColor = uiState.activeBrandColor,
+                useHostOverlay = false,
+                onUpdateClick = { update -> viewModel.downloadAndInstallUpdate(context, update) },
+                onDismiss = { viewModel.dismissUpdateDialog() }
+            )
         }
 
         LaunchedEffect(uiState.isUpToDate) {

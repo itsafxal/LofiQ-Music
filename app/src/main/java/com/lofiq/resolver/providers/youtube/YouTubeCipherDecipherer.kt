@@ -2,9 +2,12 @@ package com.lofiq.resolver.providers.youtube
 
 import com.lofiq.core.common.DispatcherProvider
 import com.lofiq.core.common.LofiQLogger
+import com.lofiq.core.common.awaitResponse
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.net.URLDecoder
@@ -26,6 +29,12 @@ class YouTubeCipherDecipherer @Inject constructor(
     private val mutex = Mutex()
     private var cachedPlayerUrl: String? = null
     private var cachedTransforms: List<TransformOp>? = null
+    @Volatile
+    private var lastFailureEpochMs: Long = 0L
+
+    private companion object {
+        const val FAILURE_COOLDOWN_MS = 10 * 60 * 1000L
+    }
 
     internal sealed interface TransformOp {
         fun apply(chars: CharArray): CharArray
@@ -82,6 +91,8 @@ class YouTubeCipherDecipherer @Inject constructor(
 
             val delimiter = if (url.contains("?")) "&" else "?"
             "$url$delimiter$sp=$decSig"
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             LofiQLogger.w(LofiQLogger.Category.RESOLVER, "Decipher signature failed: ${e.message}")
             null
@@ -90,14 +101,17 @@ class YouTubeCipherDecipherer @Inject constructor(
 
     private suspend fun getOrFetchTransforms(): List<TransformOp>? = mutex.withLock {
         cachedTransforms?.let { return it }
+        if (System.currentTimeMillis() - lastFailureEpochMs < FAILURE_COOLDOWN_MS) {
+            return null
+        }
 
         try {
-            val playerJsUrl = fetchPlayerJsUrl()
-            if (playerJsUrl != null) {
+            val transformsResult = withTimeoutOrNull(2500L) {
+                val playerJsUrl = fetchPlayerJsUrl() ?: return@withTimeoutOrNull null
                 val fastClient = httpClient.newBuilder()
-                    .callTimeout(3500, java.util.concurrent.TimeUnit.MILLISECONDS)
-                    .connectTimeout(3000, java.util.concurrent.TimeUnit.MILLISECONDS)
-                    .readTimeout(3000, java.util.concurrent.TimeUnit.MILLISECONDS)
+                    .callTimeout(2500, java.util.concurrent.TimeUnit.MILLISECONDS)
+                    .connectTimeout(2000, java.util.concurrent.TimeUnit.MILLISECONDS)
+                    .readTimeout(2000, java.util.concurrent.TimeUnit.MILLISECONDS)
                     .build()
 
                 val req = Request.Builder()
@@ -105,7 +119,7 @@ class YouTubeCipherDecipherer @Inject constructor(
                     .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36")
                     .build()
 
-                val resp = fastClient.newCall(req).execute()
+                val resp = fastClient.newCall(req).awaitResponse()
                 resp.use { r ->
                     if (r.isSuccessful) {
                         val js = r.body?.string()
@@ -114,27 +128,33 @@ class YouTubeCipherDecipherer @Inject constructor(
                             if (transforms != null && transforms.isNotEmpty()) {
                                 cachedPlayerUrl = playerJsUrl
                                 cachedTransforms = transforms
+                                lastFailureEpochMs = 0L
                                 LofiQLogger.i(LofiQLogger.Category.RESOLVER, "Successfully cached ${transforms.size} decipher transformations from player JS")
-                                return transforms
+                                return@withTimeoutOrNull transforms
                             }
                         }
                     }
                 }
+                null
             }
+            if (transformsResult != null) return transformsResult
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             LofiQLogger.w(LofiQLogger.Category.RESOLVER, "Failed fetching player JS transforms: ${e.message}")
         }
 
+        lastFailureEpochMs = System.currentTimeMillis()
         LofiQLogger.w(LofiQLogger.Category.RESOLVER, "No valid decipher transformations could be parsed from player JS")
         return null
     }
 
-    private fun fetchPlayerJsUrl(): String? {
+    private suspend fun fetchPlayerJsUrl(): String? {
         val targets = listOf("https://www.youtube.com/embed/dQw4w9WgXcQ", "https://www.youtube.com/watch?v=dQw4w9WgXcQ")
         val fastClient = httpClient.newBuilder()
-            .callTimeout(3000, java.util.concurrent.TimeUnit.MILLISECONDS)
-            .connectTimeout(2500, java.util.concurrent.TimeUnit.MILLISECONDS)
-            .readTimeout(2500, java.util.concurrent.TimeUnit.MILLISECONDS)
+            .callTimeout(2200, java.util.concurrent.TimeUnit.MILLISECONDS)
+            .connectTimeout(1800, java.util.concurrent.TimeUnit.MILLISECONDS)
+            .readTimeout(1800, java.util.concurrent.TimeUnit.MILLISECONDS)
             .build()
 
         for (targetUrl in targets) {
@@ -143,7 +163,7 @@ class YouTubeCipherDecipherer @Inject constructor(
                     .url(targetUrl)
                     .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36")
                     .build()
-                val resp = fastClient.newCall(req).execute()
+                val resp = fastClient.newCall(req).awaitResponse()
                 resp.use { r ->
                     if (r.isSuccessful) {
                         val body = r.body?.string() ?: return@use
@@ -161,10 +181,12 @@ class YouTubeCipherDecipherer @Inject constructor(
                         }
                     }
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (_: Exception) {}
         }
 
-        return "https://www.youtube.com/s/player/cbcfbf2f/player_embed_es6.vflset/en_GB/base.js"
+        return null
     }
 
     internal fun parseDecipherTransformsFromJs(js: String): List<TransformOp>? {

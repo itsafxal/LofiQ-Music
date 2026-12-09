@@ -430,7 +430,7 @@ fun HomeScreen(
                         )
                     }
 
-                    val isLiquidGlass = LocalLiquidGlassEnabled.current
+                    val isLiquidGlass = isLiquidGlassActive()
                     // Profile / Account Menu Button
                     Surface(
                         onClick = {
@@ -476,7 +476,7 @@ fun HomeScreen(
             // Connect YouTube Music Card (Sleek horizontal card with top-right dismiss affordance)
             if (!userAccount.isLoggedIn && !isYouTubePermanentlyDismissed && !isYouTubeSessionDismissed) {
                 item {
-                    val isLiquidGlass = LocalLiquidGlassEnabled.current
+                    val isLiquidGlass = isLiquidGlassActive()
                     Surface(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -809,7 +809,7 @@ fun HomeScreen(
                 }
             } else if (uiState.hasReachedEndOfFeed && uiState.shelves.isNotEmpty() && !uiState.isInitialLoading) {
                 item(key = "discovery_end_footer") {
-                    val isGlassFooter = LocalLiquidGlassEnabled.current
+                    val isGlassFooter = isLiquidGlassActive()
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1126,7 +1126,7 @@ private fun ShelfHeader(
             }
         }
         if (onPlayAll != null) {
-            val isLiquidGlass = LocalLiquidGlassEnabled.current
+            val isLiquidGlass = isLiquidGlassActive()
             Surface(
                 onClick = onPlayAll,
                 shape = RoundedCornerShape(16.dp),
@@ -1914,7 +1914,7 @@ private fun HomeDiscoveryMixShelf(
     if (shelf.songs.isEmpty()) return
     val contextMenuTrigger = LocalSongContextMenu.current
     val haptics = rememberHaptics()
-    val isLiquidGlass = LocalLiquidGlassEnabled.current
+    val isLiquidGlass = isLiquidGlassActive()
     val clusters = remember(shelf.songs) { shelf.songs.chunked(4) }
     val cardBorder = remember(isLiquidGlass) {
         if (isLiquidGlass) LiquidGlassTokens.specularBorderStroke() else BorderStroke(1.dp, Color.White.copy(alpha = 0.10f))
@@ -2141,7 +2141,7 @@ private fun HomeCategoryFilterRow(
     onSelectCategory: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val isLiquidGlass = LocalLiquidGlassEnabled.current
+    val isLiquidGlass = isLiquidGlassActive()
 
     LazyRow(
         contentPadding = PaddingValues(horizontal = 20.dp, vertical = 6.dp),

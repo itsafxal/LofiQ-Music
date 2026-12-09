@@ -135,8 +135,29 @@ class DownloadPersistenceStore(
         saveAll(cache.values.toList())
     }
 
+    fun upsertAll(records: Collection<PersistedDownloadRecord>) {
+        if (records.isEmpty()) return
+        for (record in records) {
+            cache[record.song.id] = record
+        }
+        saveAll(cache.values.toList())
+    }
+
     fun remove(songId: String) {
         if (cache.remove(songId) != null) {
+            saveAll(cache.values.toList())
+        }
+    }
+
+    fun removeAll(songIds: Collection<String>) {
+        if (songIds.isEmpty()) return
+        var removedAny = false
+        for (songId in songIds) {
+            if (cache.remove(songId) != null) {
+                removedAny = true
+            }
+        }
+        if (removedAny) {
             saveAll(cache.values.toList())
         }
     }

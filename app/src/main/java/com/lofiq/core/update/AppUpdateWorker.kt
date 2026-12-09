@@ -34,11 +34,6 @@ class AppUpdateWorker(
 
     override suspend fun doWork(): Result {
         return try {
-            if (com.lofiq.LofiQApp.isAppInForeground) {
-                Log.d(TAG, "App is actively in foreground, skipping background update notification")
-                return Result.success()
-            }
-
             val entryPoint = EntryPointAccessors.fromApplication(
                 applicationContext,
                 AppUpdateWorkerEntryPoint::class.java

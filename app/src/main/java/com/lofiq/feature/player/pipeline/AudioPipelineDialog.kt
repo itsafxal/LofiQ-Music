@@ -202,22 +202,27 @@ fun AudioPipelineDialog(
     val scrollState = rememberScrollState()
     val stages = remember(pipelineInfo) { buildPipelineStageSpecs(pipelineInfo) }
 
-    val surfaceColors = remember(extractedPalette) {
+    val isLiquidGlass = com.lofiq.ui.theme.isLiquidGlassActive()
+    val isPerfMode = com.lofiq.ui.theme.LocalPerformanceModeEnabled.current
+    val surfaceColors = remember(extractedPalette, isPerfMode) {
         val baseDark = Color(0xFF141115)
+        val topAlpha = if (isPerfMode) 1.0f else 0.84f
+        val midAlpha = if (isPerfMode) 1.0f else 0.88f
+        val bottomAlpha = if (isPerfMode) 1.0f else 0.92f
         val topTint = if (extractedPalette != null) {
-            lerp(baseDark, extractedPalette.dominant, 0.34f).copy(alpha = 0.84f)
+            lerp(baseDark, extractedPalette.dominant, 0.28f).copy(alpha = topAlpha)
         } else {
-            Color(0xFF23191D).copy(alpha = 0.84f)
+            Color(0xFF23191D).copy(alpha = topAlpha)
         }
         val midTint = if (extractedPalette != null) {
-            lerp(baseDark, extractedPalette.darkMuted, 0.28f).copy(alpha = 0.88f)
+            lerp(baseDark, extractedPalette.darkMuted, 0.24f).copy(alpha = midAlpha)
         } else {
-            Color(0xFF191216).copy(alpha = 0.88f)
+            Color(0xFF191216).copy(alpha = midAlpha)
         }
         val bottomTint = if (extractedPalette != null) {
-            lerp(Color(0xFF0E0C0F), extractedPalette.darkMuted, 0.22f).copy(alpha = 0.92f)
+            lerp(Color(0xFF0E0C0F), extractedPalette.darkMuted, 0.20f).copy(alpha = bottomAlpha)
         } else {
-            Color(0xFF120E11).copy(alpha = 0.92f)
+            Color(0xFF120E11).copy(alpha = bottomAlpha)
         }
         listOf(topTint, midTint, bottomTint)
     }
@@ -263,10 +268,20 @@ fun AudioPipelineDialog(
                     )
                     .clip(PIPELINE_DIALOG_SHAPE)
                     .background(surfaceBrush)
-                    .liquidGlassRim(
-                        shape = PIPELINE_DIALOG_SHAPE,
-                        highlightAlpha = 0.62f,
-                        rimColor = Color.White.copy(alpha = 0.20f)
+                    .then(
+                        if (isLiquidGlass) {
+                            Modifier.liquidGlassRim(
+                                shape = PIPELINE_DIALOG_SHAPE,
+                                highlightAlpha = 0.62f,
+                                rimColor = Color.White.copy(alpha = 0.20f)
+                            )
+                        } else {
+                            Modifier.border(
+                                width = 1.dp,
+                                color = Color.White.copy(alpha = 0.16f),
+                                shape = PIPELINE_DIALOG_SHAPE
+                            )
+                        }
                     )
             ) {
                 Column(modifier = Modifier.fillMaxSize()) {

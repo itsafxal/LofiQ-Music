@@ -64,6 +64,7 @@ fun ProfileScreen(
     onNavigateToAppearance: () -> Unit = {},
     onNavigateToDeveloper: () -> Unit = {},
     hasActiveSong: Boolean = false,
+    renderUpdateDialog: Boolean = true,
     viewModel: SettingsViewModel = hiltViewModel(),
     profileViewModel: ProfileViewModel = hiltViewModel(),
     modifier: Modifier = Modifier
@@ -330,172 +331,16 @@ fun ProfileScreen(
             )
         }
 
-        // Update Notification Dialog (Black & White style)
-        if (settingsState.updateInfo != null) {
-            val update = settingsState.updateInfo!!
-            AlertDialog(
-                onDismissRequest = {
-                    if (!settingsState.isDownloadingUpdate) {
-                        viewModel.dismissUpdateDialog()
-                    }
-                },
-                title = {
-                    ApplyDialogWindowBackdropBlur()
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            imageVector = Icons.Rounded.RocketLaunch,
-                            contentDescription = null,
-                            tint = AccentWhite,
-                            modifier = Modifier.size(24.dp)
-                        )
-                        Spacer(modifier = Modifier.width(10.dp))
-                        Text(
-                            text = "New Update Available!",
-                            color = AccentWhite,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 18.sp
-                        )
-                    }
-                },
-                text = {
-                    Column(modifier = Modifier.fillMaxWidth()) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = "LofiQ V${update.versionName} (${update.apkSize})",
-                                color = AccentWhite,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 15.sp
-                            )
-                            if (update.releaseDate.isNotBlank()) {
-                                Text(
-                                    text = update.releaseDate,
-                                    color = TextSecondary,
-                                    fontSize = 12.sp
-                                )
-                            }
-                        }
-
-                        Spacer(modifier = Modifier.height(12.dp))
-                        Text(
-                            text = "What's New:",
-                            color = AccentWhite,
-                            fontWeight = FontWeight.SemiBold,
-                            fontSize = 13.sp
-                        )
-                        Spacer(modifier = Modifier.height(6.dp))
-
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(max = 200.dp)
-                                .verticalScroll(rememberScrollState())
-                        ) {
-                            update.releaseNotes.forEach { note ->
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(vertical = 3.dp)
-                                ) {
-                                    Text(
-                                        text = "•",
-                                        color = AccentWhite,
-                                        fontWeight = FontWeight.Bold,
-                                        modifier = Modifier.padding(end = 8.dp)
-                                    )
-                                    Text(
-                                        text = note,
-                                        color = TextSecondary,
-                                        fontSize = 13.sp,
-                                        lineHeight = 18.sp
-                                    )
-                                }
-                            }
-                        }
-
-                        if (settingsState.isDownloadingUpdate) {
-                            Spacer(modifier = Modifier.height(16.dp))
-                            LinearProgressIndicator(
-                                progress = { settingsState.downloadProgress },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(6.dp)
-                                    .clip(RoundedCornerShape(3.dp)),
-                                color = Color.White,
-                                trackColor = MonochromeSubtle
-                            )
-                            Spacer(modifier = Modifier.height(6.dp))
-                            Text(
-                                text = "Downloading update... ${(settingsState.downloadProgress * 100).toInt()}%",
-                                color = TextSecondary,
-                                fontSize = 12.sp
-                            )
-                        }
-                    }
-                },
-                confirmButton = {
-                    val confirmContentColor = if (settingsState.activeBrandColor.luminance() > 0.5f) Color.Black else Color.White
-                    Button(
-                        onClick = {
-                            viewModel.downloadAndInstallUpdate(context, update)
-                        },
-                        enabled = !settingsState.isDownloadingUpdate,
-                        shape = RoundedCornerShape(16.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = settingsState.activeBrandColor,
-                            contentColor = confirmContentColor,
-                            disabledContainerColor = settingsState.activeBrandColor.copy(alpha = 0.5f),
-                            disabledContentColor = confirmContentColor.copy(alpha = 0.7f)
-                        ),
-                        modifier = Modifier.height(42.dp)
-                    ) {
-                        if (settingsState.isDownloadingUpdate) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(18.dp),
-                                strokeWidth = 2.dp,
-                                color = confirmContentColor
-                            )
-                        } else {
-                            Icon(
-                                imageVector = Icons.Rounded.CloudDownload,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp),
-                                tint = confirmContentColor
-                            )
-                        }
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = if (settingsState.isDownloadingUpdate) "Downloading..." else "Update Now",
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 13.5.sp,
-                            color = confirmContentColor
-                        )
-                    }
-                },
-                dismissButton = {
-                    if (!settingsState.isDownloadingUpdate) {
-                        OutlinedButton(
-                            onClick = { viewModel.dismissUpdateDialog() },
-                            shape = RoundedCornerShape(16.dp),
-                            border = BorderStroke(1.dp, SurfaceBorder),
-                            colors = ButtonDefaults.outlinedButtonColors(
-                                contentColor = TextSecondary
-                            ),
-                            modifier = Modifier.height(42.dp)
-                        ) {
-                            Text(
-                                text = "Later",
-                                fontWeight = FontWeight.SemiBold,
-                                fontSize = 13.5.sp
-                            )
-                        }
-                    }
-                },
-                containerColor = MonochromeCard,
-                shape = RoundedCornerShape(24.dp)
+        // Update Notification Dialog (Official Black Liquid Glass fallback when rendered standalone)
+        if (renderUpdateDialog) {
+            com.lofiq.ui.components.UpdateAvailableDialog(
+                updateInfo = settingsState.updateInfo,
+                isDownloading = settingsState.isDownloadingUpdate,
+                downloadProgress = settingsState.downloadProgress,
+                accentColor = settingsState.activeBrandColor,
+                useHostOverlay = false,
+                onUpdateClick = { update -> viewModel.downloadAndInstallUpdate(context, update) },
+                onDismiss = { viewModel.dismissUpdateDialog() }
             )
         }
 

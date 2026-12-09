@@ -54,12 +54,24 @@ object AppModule {
             maxRequests = 64
             maxRequestsPerHost = 12
         }
+        val ipv4FirstDns = object : okhttp3.Dns {
+            override fun lookup(hostname: String): List<java.net.InetAddress> {
+                return try {
+                    // Prefer IPv4 records before IPv6 so unreachable dual-stack routes never stall connectTimeout
+                    okhttp3.Dns.SYSTEM.lookup(hostname).sortedBy { it is java.net.Inet6Address }
+                } catch (_: Exception) {
+                    okhttp3.Dns.SYSTEM.lookup(hostname)
+                }
+            }
+        }
         return OkHttpClient.Builder()
             .dispatcher(dispatcher)
+            .dns(ipv4FirstDns)
             .connectionPool(ConnectionPool(8, 5, TimeUnit.MINUTES))
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(20, TimeUnit.SECONDS)
-            .writeTimeout(20, TimeUnit.SECONDS)
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
             .addInterceptor(diagnosticsInterceptor)
             .apply {
                 if (BuildConfig.DEBUG) {

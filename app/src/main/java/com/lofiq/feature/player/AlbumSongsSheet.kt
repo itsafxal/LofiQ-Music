@@ -94,6 +94,8 @@ fun AlbumSongsSheet(
                 AsyncImage(
                     model = ImageRequest.Builder(LocalContext.current)
                         .data(artworkUrl)
+                        .size(192, 192)
+                        .precision(coil.size.Precision.INEXACT)
                         .crossfade(true)
                         .build(),
                     contentDescription = albumName,

@@ -2,6 +2,7 @@ package com.lofiq.data.jiosaavn
 
 import com.lofiq.core.common.DispatcherProvider
 import com.lofiq.core.common.LofiQLogger
+import com.lofiq.core.common.awaitResponse
 import com.lofiq.core.model.Album
 import com.lofiq.core.model.Artist
 import com.lofiq.core.model.AudioQuality
@@ -63,7 +64,7 @@ class JioSaavnClient @Inject constructor(
             .build()
 
         try {
-            okHttpClient.newCall(request).execute().use { response ->
+            okHttpClient.newCall(request).awaitResponse().use { response ->
                 if (!response.isSuccessful) return@withContext emptyList()
                 val body = response.body?.string() ?: return@withContext emptyList()
 
@@ -112,7 +113,7 @@ class JioSaavnClient @Inject constructor(
             .build()
 
         try {
-            okHttpClient.newCall(request).execute().use { response ->
+            okHttpClient.newCall(request).awaitResponse().use { response ->
                 if (!response.isSuccessful) return@withContext JioSaavnSongPage(emptyList())
                 val body = response.body?.string() ?: return@withContext JioSaavnSongPage(emptyList())
                 val root = json.parseToJsonElement(body).jsonObject
@@ -149,7 +150,7 @@ class JioSaavnClient @Inject constructor(
             .build()
 
         try {
-            okHttpClient.newCall(request).execute().use { response ->
+            okHttpClient.newCall(request).awaitResponse().use { response ->
                 if (!response.isSuccessful) return@withContext null
                 val body = response.body?.string() ?: return@withContext null
 
@@ -261,7 +262,7 @@ class JioSaavnClient @Inject constructor(
             .build()
 
         try {
-            okHttpClient.newCall(request).execute().use { response ->
+            okHttpClient.newCall(request).awaitResponse().use { response ->
                 if (!response.isSuccessful) return@withContext JioSaavnStructuredSearch()
                 val body = response.body?.string() ?: return@withContext JioSaavnStructuredSearch()
 
@@ -422,7 +423,7 @@ class JioSaavnClient @Inject constructor(
 
         val request = Request.Builder().url(url).header("User-Agent", "Mozilla/5.0").get().build()
         try {
-            okHttpClient.newCall(request).execute().use { response ->
+            okHttpClient.newCall(request).awaitResponse().use { response ->
                 if (!response.isSuccessful) return@withContext null to emptyList()
                 val body = response.body?.string() ?: return@withContext null to emptyList()
                 val root = json.parseToJsonElement(body).jsonObject
@@ -464,7 +465,7 @@ class JioSaavnClient @Inject constructor(
 
         val request = Request.Builder().url(url).header("User-Agent", "Mozilla/5.0").get().build()
         try {
-            okHttpClient.newCall(request).execute().use { response ->
+            okHttpClient.newCall(request).awaitResponse().use { response ->
                 if (!response.isSuccessful) return@withContext null to emptyList()
                 val body = response.body?.string() ?: return@withContext null to emptyList()
                 val root = json.parseToJsonElement(body).jsonObject

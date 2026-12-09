@@ -87,7 +87,7 @@ import com.lofiq.ui.navigation.LockCompactNavigationWhileActive
 import com.lofiq.ui.theme.AccentWhite
 import com.lofiq.ui.theme.BackgroundBlack
 import com.lofiq.ui.theme.LiquidGlassTokens
-import com.lofiq.ui.theme.LocalLiquidGlassEnabled
+import com.lofiq.ui.theme.isLiquidGlassActive
 import com.lofiq.ui.theme.TextPrimary
 import com.lofiq.ui.theme.TextSecondary
 import com.lofiq.ui.theme.TextTertiary
@@ -106,7 +106,7 @@ fun MusicOnboardingScreen(
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val haptics = rememberHaptics()
-    val isGlass = LocalLiquidGlassEnabled.current
+    val isGlass = isLiquidGlassActive()
 
     BackHandler(enabled = state.step > 0 && !state.isSaving) {
         haptics.play(Haptic.Tap)
@@ -584,7 +584,7 @@ private fun LanguageSelectionStep(
     selectedLanguages: List<MusicLanguage>,
     onToggleLanguage: (MusicLanguage) -> Unit
 ) {
-    val isGlass = LocalLiquidGlassEnabled.current
+    val isGlass = isLiquidGlassActive()
     val scrollState = rememberScrollState()
     val distinctCount = selectedLanguages.distinct().size
     val minRequired = MusicOnboardingViewModel.MIN_REQUIRED_LANGUAGES
@@ -691,7 +691,7 @@ private fun ArtistSelectionStep(
     onLoadMore: () -> Unit,
     onRetry: () -> Unit
 ) {
-    val isGlass = LocalLiquidGlassEnabled.current
+    val isGlass = isLiquidGlassActive()
 
     Column(modifier = Modifier.fillMaxSize()) {
         Text(

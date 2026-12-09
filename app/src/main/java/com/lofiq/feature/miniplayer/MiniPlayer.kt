@@ -231,10 +231,11 @@ fun MiniPlayer(
                 )
             )
         } else {
+            // 100% opaque surface avoids unblurred list/artwork bleed-through in Performance Mode
             Brush.verticalGradient(
                 colors = listOf(
-                    Color(0xFF1B1B22).copy(alpha = 0.96f),
-                    Color(0xFF15151B).copy(alpha = 0.98f)
+                    Color(0xFF1C1C23),
+                    Color(0xFF13131A)
                 )
             )
         }

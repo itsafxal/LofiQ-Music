@@ -91,6 +91,14 @@ data class DownloadStorageStats(
     val partialBytes: Long = 0L
 )
 
+data class BulkDownloadResult(
+    val totalRequested: Int = 0,
+    val enqueuedCount: Int = 0,
+    val alreadyDownloadedCount: Int = 0,
+    val skippedActiveOrLocalCount: Int = 0,
+    val insufficientSpace: Boolean = false
+)
+
 @Singleton
 class TrackDownloadManager @Inject constructor(
     @ApplicationContext private val context: Context,
@@ -128,6 +136,7 @@ class TrackDownloadManager @Inject constructor(
     private val tombstoneLock = Any()
 
     private val downloadSemaphore = Semaphore(MAX_CONCURRENT_DOWNLOADS)
+    private val mp3TranscodeMutex = Mutex()
     private val activeJobs = ConcurrentHashMap<String, Job>()
     private val activeHttpCalls = ConcurrentHashMap<String, okhttp3.Call>()
     private val activeJobTokens = ConcurrentHashMap<String, Long>()
@@ -154,6 +163,26 @@ class TrackDownloadManager @Inject constructor(
     @Volatile
     private var mediaExtractorValidationEnabled: Boolean = true
 
+    @Volatile
+    private var mp3ConversionEnabled: Boolean = true
+
+    @Volatile
+    internal var mp3Transcoder: (
+        sourceFile: File,
+        targetMp3File: File,
+        targetBitrateKbps: Int,
+        isCancelled: () -> Boolean,
+        onProgress: (Float) -> Unit
+    ) -> Mp3AudioTranscoder.TranscodeResult = { src, dst, brate, cancelled, progress ->
+        Mp3AudioTranscoder.transcodeToMp3(
+            sourceFile = src,
+            targetMp3File = dst,
+            targetBitrateKbps = brate,
+            isCancelled = cancelled,
+            onProgress = progress
+        )
+    }
+
     @VisibleForTesting
     internal fun configureForTest(
         metaDir: File,
@@ -161,7 +190,8 @@ class TrackDownloadManager @Inject constructor(
         allowLoopbackHttp: Boolean = true,
         chunkSizeBytes: Long = HttpRangeTransferEngine.DEFAULT_CHUNK_SIZE_BYTES,
         enableWorkManagerScheduling: Boolean = false,
-        enableMediaExtractorCheck: Boolean = false
+        enableMediaExtractorCheck: Boolean = false,
+        enableMp3Conversion: Boolean = enableMediaExtractorCheck
     ) {
         metaDirectory = metaDir
         persistenceStore = DownloadPersistenceStore(metaDir = metaDir, partialDir = partialDir)
@@ -172,6 +202,7 @@ class TrackDownloadManager @Inject constructor(
         )
         workManagerSchedulingEnabled = enableWorkManagerScheduling
         mediaExtractorValidationEnabled = enableMediaExtractorCheck
+        mp3ConversionEnabled = enableMp3Conversion
         loadTombstones()
         restoreRecoveredQueueState()
     }
@@ -386,8 +417,10 @@ class TrackDownloadManager @Inject constructor(
         }
         val found = findAnyExistingDownloadFile(entity.id, entity.title, entity.artist)
         if (found != null) return found.absolutePath
-        val mediaUri = findMediaStoreUri(buildDisplayFileName(entity.title, entity.artist, entity.id, "m4a"))
-        if (mediaUri != null) return mediaUri.toString()
+        for (ext in listOf("mp3", "m4a")) {
+            val mediaUri = findMediaStoreUri(buildDisplayFileName(entity.title, entity.artist, entity.id, ext))
+            if (mediaUri != null) return mediaUri.toString()
+        }
         return null
     }
 
@@ -661,6 +694,14 @@ class TrackDownloadManager @Inject constructor(
 
     fun hasActiveDownloads(): Boolean = activeAndQueuedCount() > 0
 
+    internal fun hasUnscheduledQueuedDownloads(): Boolean {
+        return persistenceStore.getAll().values.any { rec ->
+            !rec.userPaused &&
+                rec.stateName == DownloadState.QUEUED.name &&
+                activeJobs[rec.song.id]?.isActive != true
+        }
+    }
+
     /**
      * Enqueues a song for reliable persistent download.
      * Prevents duplicate concurrent tasks for the same track ID.
@@ -732,6 +773,238 @@ class TrackDownloadManager @Inject constructor(
 
             if (initialState == DownloadState.QUEUED) {
                 scheduleQueueDrain()
+            }
+        }
+    }
+
+    /**
+     * Batch-enqueues an entire collection (playlist, album, or liked songs) cleanly on IO:
+     * - Deduplicates tracks and preserves playlist order.
+     * - Skips already-downloaded or purely local-device songs without re-downloading.
+     * - Persists all records in a single atomic write and launches ONE bounded WorkManager queue drain
+     *   (at most [MAX_CONCURRENT_DOWNLOADS] concurrent transfers to keep UI and device responsive).
+     */
+    fun downloadSongs(
+        songs: List<Song>,
+        saveToPublicStorage: Boolean = true,
+        onResult: ((BulkDownloadResult) -> Unit)? = null
+    ) {
+        val distinctSongs = songs.distinctBy { it.id }
+        if (distinctSongs.isEmpty()) {
+            onResult?.invoke(BulkDownloadResult())
+            return
+        }
+
+        scope.launch(dispatchers.io) {
+            val preferredQuality = readPreferredQuality()
+            val wifiOnly = readWifiOnlySetting()
+            val safTreeUri = readSafTreeUriSetting()
+            val online = isOnlineNow()
+            val onWifi = isWifiNow()
+
+            if (!SafDownloadStorage.hasSufficientFreeSpace(getPartialDownloadsDir(), 8L * 1024L * 1024L)) {
+                LofiQLogger.w(LofiQLogger.Category.PLAYBACK, "[DOWNLOAD] Bulk enqueue aborted: insufficient free storage space")
+                onResult?.invoke(
+                    BulkDownloadResult(
+                        totalRequested = distinctSongs.size,
+                        insufficientSpace = true
+                    )
+                )
+                return@launch
+            }
+
+            val initialState = when {
+                !online -> DownloadState.WAITING_FOR_NETWORK
+                wifiOnly && !onWifi -> DownloadState.WAITING_FOR_WIFI
+                else -> DownloadState.QUEUED
+            }
+            val statusMessage = when (initialState) {
+                DownloadState.WAITING_FOR_NETWORK -> "Waiting for internet…"
+                DownloadState.WAITING_FOR_WIFI -> "Waiting for Wi-Fi…"
+                else -> null
+            }
+
+            val recordsToPersist = mutableListOf<PersistedDownloadRecord>()
+            val completedUpdates = mutableMapOf<String, TrackDownloadInfo>()
+            val queuedUpdates = mutableMapOf<String, TrackDownloadInfo>()
+            var alreadyDownloaded = 0
+            var skippedActiveOrLocal = 0
+            val baseNow = System.currentTimeMillis()
+
+            distinctSongs.forEachIndexed { index, song ->
+                val songId = song.id
+                if (songId.isBlank() || song.providerId == "local") {
+                    skippedActiveOrLocal++
+                    return@forEachIndexed
+                }
+
+                clearDeletedTombstone(song)
+                if (isDownloaded(song)) {
+                    alreadyDownloaded++
+                    val existingFile = getDownloadedFile(song.id, song.title, song.artist)
+                    val resolvedPath = existingFile?.absolutePath ?: _downloads.value[songId]?.localFilePath ?: song.sourceUrl
+                    completedUpdates[songId] = TrackDownloadInfo(songId, DownloadState.COMPLETED, 1f, resolvedPath)
+                    return@forEachIndexed
+                }
+
+                val currentJob = activeJobs[songId]
+                val existingRecord = persistenceStore.get(songId)
+                if (currentJob?.isActive == true && existingRecord != null && !existingRecord.userPaused) {
+                    skippedActiveOrLocal++
+                    return@forEachIndexed
+                }
+
+                controlActions.remove(songId)
+                val partialFileName = existingRecord?.partialFileName ?: DownloadRecoveryPolicy.partialFileNameForSong(songId)
+                val partialFile = persistenceStore.partialFileFor(songId, partialFileName)
+                val existingPartBytes = if (partialFile.exists() && partialFile.isFile) partialFile.length().coerceAtLeast(0L) else 0L
+
+                val record = (existingRecord ?: PersistedDownloadRecord(
+                    song = song.copy(lyrics = null),
+                    stateName = initialState.name,
+                    saveToPublicStorage = saveToPublicStorage,
+                    safTreeUri = safTreeUri,
+                    requestedQuality = preferredQuality.name,
+                    partialFileName = partialFileName
+                )).copy(
+                    song = song.copy(lyrics = null),
+                    stateName = initialState.name,
+                    saveToPublicStorage = saveToPublicStorage,
+                    safTreeUri = safTreeUri,
+                    requestedQuality = preferredQuality.name,
+                    bytesWritten = existingPartBytes,
+                    userPaused = false,
+                    wifiOnlyDeferred = initialState == DownloadState.WAITING_FOR_WIFI,
+                    errorMessage = null,
+                    updatedAtMs = baseNow + index
+                )
+                recordsToPersist.add(record)
+                queuedUpdates[songId] = record.toTrackDownloadInfo(initialState, statusMessage)
+            }
+
+            if (recordsToPersist.isNotEmpty()) {
+                persistenceStore.upsertAll(recordsToPersist)
+            }
+            if (completedUpdates.isNotEmpty() || queuedUpdates.isNotEmpty()) {
+                _downloads.update { current ->
+                    current + completedUpdates + queuedUpdates
+                }
+            }
+            if (recordsToPersist.isNotEmpty() && initialState == DownloadState.QUEUED) {
+                scheduleQueueDrain()
+            }
+
+            LofiQLogger.i(
+                LofiQLogger.Category.PLAYBACK,
+                "[DOWNLOAD_BATCH] Requested=${distinctSongs.size}, enqueued=${recordsToPersist.size}, alreadyDownloaded=$alreadyDownloaded, skipped=$skippedActiveOrLocal (state=${initialState.name})"
+            )
+            onResult?.invoke(
+                BulkDownloadResult(
+                    totalRequested = distinctSongs.size,
+                    enqueuedCount = recordsToPersist.size,
+                    alreadyDownloadedCount = alreadyDownloaded,
+                    skippedActiveOrLocalCount = skippedActiveOrLocal
+                )
+            )
+        }
+    }
+
+    /**
+     * Pauses all active or queued downloads belonging to [songIds] cleanly in a single persistence batch.
+     */
+    fun pauseBatchDownloads(songIds: Collection<String>) {
+        if (songIds.isEmpty()) return
+        val targetIds = songIds.toSet()
+        scope.launch(dispatchers.io) {
+            val pausedRecords = mutableListOf<PersistedDownloadRecord>()
+            val infoUpdates = mutableMapOf<String, TrackDownloadInfo>()
+            val now = System.currentTimeMillis()
+
+            for (songId in targetIds) {
+                val record = persistenceStore.get(songId) ?: continue
+                if (record.stateName !in setOf(
+                        DownloadState.QUEUED.name,
+                        DownloadState.RESOLVING.name,
+                        DownloadState.DOWNLOADING.name,
+                        DownloadState.VERIFYING.name,
+                        DownloadState.WAITING_FOR_WIFI.name,
+                        DownloadState.WAITING_FOR_NETWORK.name
+                    )
+                ) {
+                    continue
+                }
+                controlActions[songId] = ControlAction.PAUSE
+                activeJobTokens[songId] = -1L
+                activeHttpCalls.remove(songId)?.cancel()
+                activeJobs.remove(songId)?.cancel()
+                notificationHelper.cancelNotification(songId)
+
+                val partFile = persistenceStore.partialFileFor(songId, record.partialFileName)
+                val partBytes = if (partFile.exists() && partFile.isFile) partFile.length().coerceAtLeast(0L) else record.bytesWritten
+                val paused = record.copy(
+                    stateName = DownloadState.PAUSED.name,
+                    bytesWritten = partBytes,
+                    userPaused = true,
+                    wifiOnlyDeferred = false,
+                    errorMessage = null,
+                    updatedAtMs = now
+                )
+                pausedRecords.add(paused)
+                infoUpdates[songId] = paused.toTrackDownloadInfo(DownloadState.PAUSED, "Paused")
+            }
+
+            if (pausedRecords.isNotEmpty()) {
+                persistenceStore.upsertAll(pausedRecords)
+            }
+            if (infoUpdates.isNotEmpty()) {
+                _downloads.update { it + infoUpdates }
+            }
+        }
+    }
+
+    /**
+     * Cancels all non-completed downloads belonging to [songIds] and removes their temporary `.part` files cleanly.
+     */
+    fun cancelBatchDownloads(songIds: Collection<String>) {
+        if (songIds.isEmpty()) return
+        val targetIds = songIds.toSet()
+        scope.launch(dispatchers.io) {
+            val removedIds = mutableListOf<String>()
+            val idleUpdates = mutableMapOf<String, TrackDownloadInfo>()
+
+            for (songId in targetIds) {
+                val record = persistenceStore.get(songId)
+                val curState = _downloads.value[songId]?.state
+                if (curState == DownloadState.COMPLETED && record == null) continue
+
+                controlActions[songId] = ControlAction.CANCEL
+                activeJobTokens[songId] = -2L
+                activeHttpCalls.remove(songId)?.cancel()
+                val priorJob = activeJobs.remove(songId)
+                priorJob?.cancel()
+                if (priorJob != null) {
+                    runCatching { priorJob.join() }
+                }
+
+                val partialName = record?.partialFileName ?: DownloadRecoveryPolicy.partialFileNameForSong(songId)
+                val partFile = persistenceStore.partialFileFor(songId, partialName)
+                if (partFile.exists()) runCatching { partFile.delete() }
+                val legacyCachePart = File(context.cacheDir, DownloadRecoveryPolicy.partialFileNameForSong(songId))
+                if (legacyCachePart.exists()) runCatching { legacyCachePart.delete() }
+
+                notificationHelper.cancelNotification(songId)
+                if (record != null) removedIds.add(songId)
+                if (curState != null && curState != DownloadState.COMPLETED) {
+                    idleUpdates[songId] = TrackDownloadInfo(songId, DownloadState.IDLE)
+                }
+                cleanupSongTrackingMaps(songId)
+            }
+
+            if (removedIds.isNotEmpty()) {
+                persistenceStore.removeAll(removedIds)
+            }
+            if (idleUpdates.isNotEmpty()) {
+                _downloads.update { it + idleUpdates }
             }
         }
     }
@@ -1283,39 +1556,140 @@ class TrackDownloadManager @Inject constructor(
             return
         }
 
-        val container = integrity.container ?: hintedContainer ?: AudioContainerIntegrityValidator.AudioContainer.M4A
-        val finalExt = container.extension
-        val finalMime = container.mimeType
+        val sourceContainer = integrity.container ?: hintedContainer ?: AudioContainerIntegrityValidator.AudioContainer.M4A
+        var workingFile = partialFile
+        var stagedMp3File: File? = null
+        var finalContainer = sourceContainer
+        var finalBytes = integrity.actualBytes
+        var finalBitrateKbps = resolution.bitrateKbps
+
+        if (mp3ConversionEnabled && sourceContainer != AudioContainerIntegrityValidator.AudioContainer.MP3) {
+            val targetMp3Bitrate = Mp3AudioTranscoder.resolveTargetMp3BitrateKbps(
+                preferredQuality = preferredQuality,
+                sourceBitrateKbps = resolution.bitrateKbps
+            )
+            notificationHelper.updateProgress(
+                song = record.song,
+                progress = 0.95f,
+                force = true,
+                indeterminate = true,
+                statusLabel = "Converting to MP3"
+            )
+            _downloads.update {
+                it + (songId to record.toTrackDownloadInfo(DownloadState.VERIFYING, "Converting to MP3").copy(
+                    progress = 0.95f,
+                    deliveredContainerExt = AudioContainerIntegrityValidator.AudioContainer.MP3.extension,
+                    deliveredBitrateKbps = targetMp3Bitrate
+                ))
+            }
+
+            val mp3Out = File(partialFile.parentFile ?: getPartialDownloadsDir(), "${partialFile.nameWithoutExtension}_final.mp3")
+            stagedMp3File = mp3Out
+            var lastTranscodeUiEmitMs = 0L
+            val transcodeResult = mp3TranscodeMutex.withLock {
+                if (controlActions[songId] == ControlAction.CANCEL || activeJobTokens[songId] == -2L) {
+                    Mp3AudioTranscoder.TranscodeResult(false, errorMessage = "Cancelled")
+                } else {
+                    mp3Transcoder(
+                        partialFile,
+                        mp3Out,
+                        targetMp3Bitrate,
+                        { controlActions[songId] == ControlAction.CANCEL || activeJobTokens[songId] == -2L },
+                        { ratio ->
+                            val nowMs = System.currentTimeMillis()
+                            if (nowMs - lastTranscodeUiEmitMs >= 300L || ratio >= 0.99f) {
+                                lastTranscodeUiEmitMs = nowMs
+                                val mapped = (0.94f + ratio.coerceIn(0f, 1f) * 0.03f).coerceIn(0.94f, 0.97f)
+                                _downloads.update { current ->
+                                    val prev = current[songId] ?: return@update current
+                                    current + (songId to prev.copy(progress = mapped))
+                                }
+                            }
+                        }
+                    )
+                }
+            }
+
+            if (controlActions[songId] == ControlAction.CANCEL || activeJobTokens[songId] == -2L) {
+                runCatching { mp3Out.delete() }
+                cleanupCancelledPart(songId, partialFile)
+                return
+            }
+
+            if (!transcodeResult.success || transcodeResult.outputFile == null) {
+                runCatching { mp3Out.delete() }
+                runCatching { partialFile.delete() }
+                markFailed(
+                    record.copy(bytesWritten = 0L, expectedTotalBytes = -1L, eTag = null),
+                    transcodeResult.errorMessage ?: "Unable to convert track to MP3 format"
+                )
+                return
+            }
+
+            val mp3Check = if (mediaExtractorValidationEnabled) {
+                AudioContainerIntegrityValidator.verifyFile(
+                    file = transcodeResult.outputFile,
+                    expectedBytes = -1L,
+                    expectedContainer = AudioContainerIntegrityValidator.AudioContainer.MP3
+                )
+            } else {
+                AudioContainerIntegrityValidator.verifyFile(
+                    file = transcodeResult.outputFile,
+                    expectedBytes = -1L,
+                    expectedContainer = AudioContainerIntegrityValidator.AudioContainer.MP3,
+                    trackPresenceVerifier = { true }
+                )
+            }
+            if (!mp3Check.isValid || mp3Check.container != AudioContainerIntegrityValidator.AudioContainer.MP3) {
+                runCatching { mp3Out.delete() }
+                runCatching { partialFile.delete() }
+                markFailed(
+                    record.copy(bytesWritten = 0L, expectedTotalBytes = -1L, eTag = null),
+                    mp3Check.message.ifBlank { "Converted MP3 file failed verification" }
+                )
+                return
+            }
+
+            runCatching { partialFile.delete() }
+            workingFile = transcodeResult.outputFile
+            finalContainer = AudioContainerIntegrityValidator.AudioContainer.MP3
+            finalBytes = mp3Check.actualBytes
+            finalBitrateKbps = transcodeResult.bitrateKbps.takeIf { it > 0 } ?: targetMp3Bitrate
+        }
+
+        val finalExt = finalContainer.extension
+        val finalMime = finalContainer.mimeType
 
         // Embed artwork & metadata into temp file BEFORE atomic commit to SAF/MediaStore.
         // Note: AudioTagEmbedder safely tags M4A/MP3 (preserving ReplayGain TXXX) and cleanly skips WebM/Ogg/FLAC.
         val artworkBytes = downloadArtworkBytes(record.song.highResArtworkUrl.ifBlank { record.song.artworkUrl })
         runCatching {
             AudioTagEmbedder.embedMetadata(
-                audioFile = partialFile,
+                audioFile = workingFile,
                 title = record.song.title,
                 artist = record.song.artist,
                 album = record.song.album,
                 rawArtworkBytes = artworkBytes
             )
         }
+        val committedFileLength = workingFile.length().takeIf { it > 0L } ?: finalBytes
 
         _downloads.update {
             it + (songId to TrackDownloadInfo(
                 songId = songId,
                 state = DownloadState.VERIFYING,
-                progress = 0.97f,
-                bytesDownloaded = partialFile.length(),
-                totalBytes = partialFile.length(),
+                progress = 0.98f,
+                bytesDownloaded = committedFileLength,
+                totalBytes = committedFileLength,
                 targetQuality = preferredQuality,
                 deliveredContainerExt = finalExt,
-                deliveredBitrateKbps = resolution.bitrateKbps
+                deliveredBitrateKbps = finalBitrateKbps
             ))
         }
 
         val finalUriOrPath = commitVerifiedTempFile(
             song = record.song,
-            tempAudioFile = partialFile,
+            tempAudioFile = workingFile,
             extension = finalExt,
             mimeType = finalMime,
             saveToPublicStorage = record.saveToPublicStorage,
@@ -1323,12 +1697,14 @@ class TrackDownloadManager @Inject constructor(
         )
 
         if (finalUriOrPath.isNullOrBlank()) {
+            if (stagedMp3File != null && stagedMp3File.exists()) runCatching { stagedMp3File.delete() }
             markFailed(record, "Unable to save verified file to selected storage.")
             return
         }
 
         if (controlActions[songId] == ControlAction.CANCEL || activeJobTokens[songId] == -2L) {
             if (partialFile.exists()) runCatching { partialFile.delete() }
+            if (stagedMp3File != null && stagedMp3File.exists()) runCatching { stagedMp3File.delete() }
             persistenceStore.remove(songId)
             return
         }
@@ -1343,11 +1719,13 @@ class TrackDownloadManager @Inject constructor(
         songDao.insertOrUpdate(offlineEntity)
 
         if (partialFile.exists()) runCatching { partialFile.delete() }
+        if (stagedMp3File != null && stagedMp3File.exists()) runCatching { stagedMp3File.delete() }
         val completedRecord = record.copy(
             stateName = DownloadState.COMPLETED.name,
-            bytesWritten = integrity.actualBytes,
-            expectedTotalBytes = integrity.actualBytes,
+            bytesWritten = committedFileLength,
+            expectedTotalBytes = committedFileLength,
             deliveredContainer = finalExt,
+            deliveredBitrateKbps = finalBitrateKbps,
             destinationPath = finalUriOrPath,
             streamHeaders = emptyMap(),
             errorMessage = null,
@@ -1363,16 +1741,16 @@ class TrackDownloadManager @Inject constructor(
             state = DownloadState.COMPLETED,
             progress = 1f,
             localFilePath = finalUriOrPath,
-            bytesDownloaded = integrity.actualBytes,
-            totalBytes = integrity.actualBytes,
+            bytesDownloaded = committedFileLength,
+            totalBytes = committedFileLength,
             targetQuality = preferredQuality,
             deliveredContainerExt = finalExt,
-            deliveredBitrateKbps = resolution.bitrateKbps
+            deliveredBitrateKbps = finalBitrateKbps
         )
         _downloads.update { it + (songId to completedInfo) }
         val updatedEntities = runCatching { songDao.getDownloadsSync() }.getOrDefault(emptyList())
         _storageStats.value = computeStorageStatsFromEntities(updatedEntities)
-        LofiQLogger.i(LofiQLogger.Category.PLAYBACK, "[DOWNLOAD] Completed '${record.song.title}' ($finalExt, ${resolution.bitrateKbps}kbps) -> $finalUriOrPath")
+        LofiQLogger.i(LofiQLogger.Category.PLAYBACK, "[DOWNLOAD] Completed '${record.song.title}' ($finalExt, ${finalBitrateKbps}kbps) -> $finalUriOrPath")
     }
 
     private fun commitVerifiedTempFile(
@@ -1490,7 +1868,11 @@ class TrackDownloadManager @Inject constructor(
         return runCatching {
             val req = Request.Builder().url(artworkUrl).build()
             okHttpClient.newCall(req).execute().use { resp ->
-                if (resp.isSuccessful) resp.body?.bytes() else null
+                if (!resp.isSuccessful) return@use null
+                val body = resp.body ?: return@use null
+                val len = body.contentLength()
+                if (len > 2_500_000L) return@use null
+                body.bytes().takeIf { it.size <= 2_500_000 }
             }
         }.getOrNull()
     }

@@ -1,6 +1,7 @@
 package com.lofiq.core.fcm
 
 import android.content.Context
+import com.google.firebase.messaging.FirebaseMessaging
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
 import com.lofiq.core.common.LofiQLogger
@@ -16,6 +17,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
@@ -46,6 +48,7 @@ class LofiQFirebaseMessagingService : FirebaseMessagingService() {
     override fun onNewToken(token: String) {
         super.onNewToken(token)
         LofiQLogger.i(LofiQLogger.Category.APP, "FCM registration token refreshed")
+        subscribeToDefaultTopics()
         serviceScope.launch {
             runCatching {
                 val store = getEntryPoint().secureCredentialStore()
@@ -99,7 +102,14 @@ class LofiQFirebaseMessagingService : FirebaseMessagingService() {
                     }
 
                     "app_update" -> {
-                        entryPoint.appUpdateManager().checkForUpdateAndNotify(applicationContext)
+                        val expectedCode = data["version_code"]?.toIntOrNull() ?: -1
+                        val firstCheck = entryPoint.appUpdateManager().checkForUpdateAndNotify(applicationContext)
+                        val info = firstCheck.getOrNull()
+                        if (expectedCode > 0 && (info == null || !info.hasUpdate)) {
+                            // Allow brief edge-CDN propagation window if push arrived seconds after deploy
+                            delay(2_500L)
+                            entryPoint.appUpdateManager().checkForUpdateAndNotify(applicationContext)
+                        }
                     }
 
                     else -> {
@@ -126,6 +136,17 @@ class LofiQFirebaseMessagingService : FirebaseMessagingService() {
         private const val KEY_FCM_TOKEN = "fcm_token"
         private const val KEY_FCM_TIMESTAMP = "fcm_timestamp"
         internal const val SECURE_KEY_FCM_TOKEN = "fcm_registration_token"
+
+        fun subscribeToDefaultTopics() {
+            runCatching {
+                val messaging = FirebaseMessaging.getInstance()
+                messaging.subscribeToTopic(AppUpdateManager.TOPIC_UPDATES)
+                messaging.subscribeToTopic(AppUpdateManager.TOPIC_ALL)
+                LofiQLogger.i(LofiQLogger.Category.APP, "Subscribed to FCM topics (${AppUpdateManager.TOPIC_UPDATES}, ${AppUpdateManager.TOPIC_ALL})")
+            }.onFailure { e ->
+                LofiQLogger.w(LofiQLogger.Category.APP, "Deferred FCM topic subscription: ${e.message}")
+            }
+        }
 
         suspend fun migrateLegacyFcmToken(
             context: Context,

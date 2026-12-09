@@ -9,6 +9,7 @@ import com.lofiq.resolver.providers.ProviderAdapter
 import kotlinx.coroutines.*
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -20,8 +21,14 @@ class ResolverManager @Inject constructor(
     private val dispatchers: DispatcherProvider
 ) : Resolver {
 
-    // Request deduplication map to prevent simultaneous duplicate resolution network calls
-    private val inFlightResolutions = ConcurrentHashMap<String, Deferred<ResolutionResult>>()
+    private class InFlightEntry(
+        val deferred: Deferred<ResolutionResult>,
+        val waiters: AtomicInteger = AtomicInteger(0)
+    )
+
+    // Ref-counted in-flight deduplication: merges concurrent requests for the same key while
+    // aborting orphan network calls immediately if every awaiting caller is cancelled (e.g. rapid skips).
+    private val inFlightResolutions = ConcurrentHashMap<String, InFlightEntry>()
     private val managerScope = CoroutineScope(SupervisorJob() + dispatchers.io)
 
     suspend fun invalidateCache(songId: String, quality: AudioQuality) {
@@ -50,25 +57,35 @@ class ResolverManager @Inject constructor(
             cache.invalidate(cacheKey)
         }
 
-        // 2. In-flight Request Deduplication
-        val deferred = inFlightResolutions.compute(cacheKey) { _, existing ->
-            if (existing != null && existing.isActive) {
+        // 2. Reference-counted In-flight Request Deduplication
+        val entry = inFlightResolutions.compute(cacheKey) { _, existing ->
+            val target = if (existing != null && existing.deferred.isActive) {
                 LofiQLogger.d(
                     LofiQLogger.Category.RESOLVER,
                     "[RESOLVER][reqId=$reqId] IN_FLIGHT_REUSE for songId=${request.songId}"
                 )
                 existing
             } else {
-                managerScope.async {
-                    executeResolutionPipeline(request.copy(requestId = reqId), cacheKey)
-                }
+                InFlightEntry(
+                    deferred = managerScope.async {
+                        executeResolutionPipeline(request.copy(requestId = reqId), cacheKey)
+                    }
+                )
             }
+            target.waiters.incrementAndGet()
+            target
         }!!
 
         try {
-            deferred.await()
+            entry.deferred.await()
         } finally {
-            inFlightResolutions.remove(cacheKey, deferred)
+            val remaining = entry.waiters.decrementAndGet()
+            if (remaining <= 0) {
+                inFlightResolutions.remove(cacheKey, entry)
+                if (!entry.deferred.isCompleted) {
+                    entry.deferred.cancel()
+                }
+            }
         }
     }
 
@@ -128,22 +145,30 @@ class ResolverManager @Inject constructor(
             val attemptSummaries = mutableListOf<ProviderAttemptSummary>()
 
             for ((providerIndex, provider) in eligibleProviders.withIndex()) {
+                // DirectHttp queries JioSaavn autocomplete; skip redundantly if JioSaavn already missed this track
+                if (provider.providerId == "direct_http" &&
+                    !request.songId.startsWith("http://") &&
+                    !request.songId.startsWith("https://") &&
+                    attemptSummaries.any { it.providerId == "jiosaavn" }
+                ) {
+                    continue
+                }
                 val hasRemainingFallback = request.allowFallback && providerIndex < eligibleProviders.lastIndex
                 val providerStart = System.currentTimeMillis()
                 var retryCount = 0
-                // Do not double-retry slow/blocked YouTube extractions when fallback providers (e.g., JioSaavn) await
-                val maxRetries = if (provider.providerId == "youtube" && hasRemainingFallback) 0 else 1
+                // Avoid double-retrying primary providers when fallback providers are waiting
+                val maxRetries = if (hasRemainingFallback) 0 else 1
 
                 while (retryCount <= maxRetries) {
                     try {
                         val currentRemaining = request.timeoutMs - (System.currentTimeMillis() - pipelineStart)
                         val providerTimeout = when (provider.providerId) {
                             "youtube" -> if (hasRemainingFallback) {
-                                minOf(7_500L, maxOf(4_500L, currentRemaining - 3_500L))
+                                minOf(5_000L, maxOf(3_500L, currentRemaining - 2_500L))
                             } else {
-                                maxOf(8_000L, minOf(12_000L, currentRemaining))
+                                maxOf(6_500L, minOf(10_000L, currentRemaining))
                             }
-                            else -> minOf(4_500L, maxOf(2_500L, currentRemaining))
+                            else -> minOf(4_000L, maxOf(2_000L, currentRemaining))
                         }
 
                         LofiQLogger.i(
@@ -196,6 +221,7 @@ class ResolverManager @Inject constructor(
                         return@withTimeoutOrNull finalResult
 
                     } catch (e: Exception) {
+                        if (e is CancellationException) throw e
                         val duration = System.currentTimeMillis() - providerStart
                         val outcome = when (e) {
                             is ResolverException.AuthRequired -> ResolverOutcome.AUTHENTICATION_REQUIRED

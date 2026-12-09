@@ -19,6 +19,7 @@ import dagger.hilt.InstallIn
 import dagger.hilt.android.qualifiers.ApplicationContext
 import dagger.hilt.components.SingletonComponent
 import okhttp3.OkHttpClient
+import java.util.concurrent.TimeUnit
 import javax.inject.Singleton
 
 @UnstableApi
@@ -36,6 +37,8 @@ object PlaybackModule {
         authRepository: AuthRepository
     ): DefaultMediaSourceFactory {
         val playbackHttpClient = httpClient.newBuilder()
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(12, TimeUnit.SECONDS)
             .addInterceptor { chain ->
                 var request = chain.request()
                 val host = request.url.host
@@ -118,7 +121,7 @@ object PlaybackModule {
             .setBufferDurationsMs(
                 15_000, // minBufferMs
                 45_000, // maxBufferMs
-                750,    // bufferForPlaybackMs (fast initial start)
+                500,    // bufferForPlaybackMs (fast initial start)
                 1_500   // bufferForPlaybackAfterRebufferMs
             )
             .setPrioritizeTimeOverSizeThresholds(true)
@@ -158,7 +161,7 @@ object PlaybackModule {
             .setBufferDurationsMs(
                 12_000, // minBufferMs
                 35_000, // maxBufferMs
-                750,    // bufferForPlaybackMs (fast standby readiness)
+                500,    // bufferForPlaybackMs (fast standby readiness)
                 1_500   // bufferForPlaybackAfterRebufferMs
             )
             .setPrioritizeTimeOverSizeThresholds(true)

@@ -82,7 +82,11 @@ class MainActivity : ComponentActivity() {
     private val notificationPermissionLauncher = registerForActivityResult(
         androidx.activity.result.contract.ActivityResultContracts.RequestPermission()
     ) { isGranted ->
-        // Permission handled; background worker will handle update alerts when app is closed/in background
+        if (isGranted) {
+            lifecycleScope.launch(Dispatchers.IO) {
+                runCatching { appUpdateManager.checkForUpdateAndNotify(applicationContext) }
+            }
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {

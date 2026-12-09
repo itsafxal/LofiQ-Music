@@ -1,32 +1,32 @@
 {
-  "versionCode": 77,
-  "versionName": "2.0.2",
+  "versionCode": 78,
+  "versionName": "2.0.3",
   "minSupportedVersion": 1,
-  "releaseDate": "2026-12-08",
+  "releaseDate": "2026-12-09",
   "apkUrl": "/downloads/LofiQ.apk",
-  "apkSize": "8.6 MB",
-  "checksum": "fb217e3f3b0650c894368dac08bc0e3f4a6e04d054c72b0d282b94d46c0f968b",
+  "apkSize": "8.8 MB",
+  "checksum": "fdcdd2289b1057cf3b65cf608f7581193f9eaca26dff179c421448e3308d9899",
   "releaseNotes": [
-    "🚀 Official Production Release (V2.0.2 - Build 77)",
-    "⚡ Instant Home Launch Snapshot: Persists the last-used Home feed snapshot on device and pre-warms it on app startup for near-instant cold open with silent background refresh.",
-    "🎧 Smooth Authenticated Playback & Scroll: Fixed post-login offscreen WebView memory spikes, redundant sync contention, and main-thread Regex bottlenecks across large Spotify Liked Songs and playlist queues.",
-    "🔒 Strict Song Identity, Language-Locked Autoplay & Authentic V1/V2/V3 Signing."
+    "Official Production Release (v2.0.3 - Build 78)",
+    "MP3 Song Downloads & Bulk Playlist Queue: Saves clean tagged MP3 audio files into Music/LofiQ with background playlist queue downloading and bounded RAM usage.",
+    "Faster Song Loading & Instant Rapid Skips: Eliminated multi-second resolver stalls, restored safe CDN validation probes, and reduced peak Bitmap/Coil RAM usage.",
+    "Performance Mode UI Alignment & Live Update Alerts: Refined Performance Mode visuals, added Black Liquid Glass Update modal, and enabled instant update notifications & 24h reminders."
   ],
   "android": {
-    "versionCode": 77,
-    "versionName": "2.0.2",
+    "versionCode": 78,
+    "versionName": "2.0.3",
     "minSupportedVersion": 1,
-    "releaseDate": "2026-12-08",
+    "releaseDate": "2026-12-09",
     "apkUrl": "/downloads/LofiQ.apk",
-    "apkSize": "8.6 MB",
-    "checksum": "fb217e3f3b0650c894368dac08bc0e3f4a6e04d054c72b0d282b94d46c0f968b",
+    "apkSize": "8.8 MB",
+    "checksum": "fdcdd2289b1057cf3b65cf608f7581193f9eaca26dff179c421448e3308d9899",
     "releaseNotes": [
-      "🚀 Official Production Release (V2.0.2 - Build 77)",
-      "⚡ Instant Home Launch Snapshot: Persists the last-used Home feed snapshot on device and pre-warms it on app startup for near-instant cold open with silent background refresh.",
-      "🎧 Smooth Authenticated Playback & Scroll: Fixed post-login offscreen WebView memory spikes, redundant sync contention, and main-thread Regex bottlenecks across large Spotify Liked Songs and playlist queues.",
-      "🔒 Strict Song Identity, Language-Locked Autoplay & Authentic V1/V2/V3 Signing."
+      "Official Production Release (v2.0.3 - Build 78)",
+      "MP3 Song Downloads & Bulk Playlist Queue: Saves clean tagged MP3 audio files into Music/LofiQ with background playlist queue downloading and bounded RAM usage.",
+      "Faster Song Loading & Instant Rapid Skips: Eliminated multi-second resolver stalls, restored safe CDN validation probes, and reduced peak Bitmap/Coil RAM usage.",
+      "Performance Mode UI Alignment & Live Update Alerts: Refined Performance Mode visuals, added Black Liquid Glass Update modal, and enabled instant update notifications & 24h reminders."
     ],
-    "apkSizeBytes": 9029067
+    "apkSizeBytes": 9225677
   },
   "windows": {
     "versionName": "1.0.5",
@@ -61,5 +61,5 @@
       "⌨️ Windows System Media Transport Controls (SMTC), Hardware Media Keys & LRCLIB Lyrics"
     ]
   },
-  "apkSizeBytes": 9029067
+  "apkSizeBytes": 9225677
 }

@@ -2,7 +2,9 @@ package com.lofiq
 
 import android.app.Activity
 import android.app.Application
+import android.content.ComponentCallbacks2
 import android.os.Bundle
+import coil.Coil
 import coil.ImageLoader
 import coil.ImageLoaderFactory
 import coil.disk.DiskCache
@@ -130,6 +132,12 @@ class LofiQApp : Application(), ImageLoaderFactory {
                 LofiQLogger.w(LofiQLogger.Category.APP, "Firebase App Check initialization deferred: ${e.message}")
             }
 
+            // Register Update notification channel early & subscribe to release/promo FCM topics
+            runCatching {
+                appUpdateManager.createUpdateNotificationChannel(this@LofiQApp)
+                com.lofiq.core.fcm.LofiQFirebaseMessagingService.subscribeToDefaultTopics()
+            }
+
             // Ensure background periodic update check is always active via WorkManager
             runCatching {
                 appUpdateManager.schedulePeriodicUpdateCheck(this@LofiQApp)
@@ -152,7 +160,13 @@ class LofiQApp : Application(), ImageLoaderFactory {
             // Pre-initialize shared OkHttpClient, DNS resolution & ResolutionCache RAM warm-up off main thread
             runCatching {
                 okHttpClient.get()
-                listOf("www.jiosaavn.com", "aac.saavncdn.com", "youtubei.googleapis.com").forEach { host ->
+                listOf(
+                    "www.jiosaavn.com",
+                    "aac.saavncdn.com",
+                    "www.youtube.com",
+                    "music.youtube.com",
+                    "youtubei.googleapis.com"
+                ).forEach { host ->
                     runCatching { java.net.InetAddress.getByName(host) }
                 }
             }
@@ -176,18 +190,37 @@ class LofiQApp : Application(), ImageLoaderFactory {
             }
             .memoryCache {
                 MemoryCache.Builder(this)
-                    .maxSizePercent(if (isLowRam) 0.15 else 0.30)
+                    .maxSizePercent(if (isLowRam) 0.10 else 0.14)
                     .build()
             }
             .diskCache {
                 DiskCache.Builder()
                     .directory(cacheDir.resolve("image_cache"))
-                    .maxSizeBytes((if (isLowRam) 50L else 350L) * 1024 * 1024)
+                    .maxSizeBytes((if (isLowRam) 50L else 200L) * 1024 * 1024)
                     .build()
             }
             .allowHardware(true)
             .allowRgb565(isLowRam)
             .crossfade(false)
             .build()
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        runCatching {
+            val cache = Coil.imageLoader(this).memoryCache ?: return
+            if (level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
+                level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW
+            ) {
+                cache.clear()
+            } else {
+                cache.trimMemory(level)
+            }
+        }
+    }
+
+    override fun onLowMemory() {
+        super.onLowMemory()
+        runCatching { Coil.imageLoader(this).memoryCache?.clear() }
     }
 }

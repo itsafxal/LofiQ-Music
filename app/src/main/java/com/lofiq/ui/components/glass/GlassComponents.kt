@@ -308,12 +308,22 @@ fun GlassSurface(
                 .background(surfaceBrush)
                 .then(rimModifier)
         } else {
+            val classicAlpha = when (preset) {
+                GlassPreset.SUBTLE -> 0.88f
+                GlassPreset.LIGHT -> 0.94f
+                else -> 1.0f
+            }
+            val classicBorderAlpha = when (preset) {
+                GlassPreset.MODAL, GlassPreset.FLOATING -> 0.16f
+                GlassPreset.ELEVATED -> 0.14f
+                else -> 0.12f
+            }
             Modifier
                 .clip(shape)
-                .background(preset.baseSubstrate.copy(alpha = 0.98f))
+                .background(preset.baseSubstrate.copy(alpha = classicAlpha))
                 .border(
                     width = 1.dp,
-                    color = LiquidGlassTokens.ClassicBorderColor,
+                    color = Color.White.copy(alpha = classicBorderAlpha),
                     shape = shape
                 )
         }

@@ -58,7 +58,7 @@ fun AppearanceThemeDialog(
     onSelectAppIcon: (AppIconTheme) -> Unit = {},
     onDismiss: () -> Unit
 ) {
-    val isLiquidGlass = LocalLiquidGlassEnabled.current
+    val isLiquidGlass = isLiquidGlassActive()
     val haptics = rememberHaptics()
 
     Dialog(

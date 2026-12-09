@@ -145,3 +145,9 @@ jobs:
           CHECK_GITHUB_RELEASE: ${{ github.event_name == 'workflow_call' && 'true' || 'false' }}
           EXPECT_PRODUCTION_KEY: ${{ github.event_name == 'workflow_call' && 'true' || 'false' }}
         run: node scripts/verify_dual_deployments.mjs
+
+      - name: Broadcast Instant App Update Push via FCM (lofiq_updates)
+        if: github.event_name == 'workflow_call' || contains(github.event.head_commit.message, 'chore(release)')
+        env:
+          FIREBASE_SERVICE_ACCOUNT_JSON: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_JSON }}
+        run: node scripts/notify_fcm_update.mjs

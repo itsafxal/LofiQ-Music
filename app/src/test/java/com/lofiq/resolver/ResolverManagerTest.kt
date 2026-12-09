@@ -315,5 +315,48 @@ class ResolverManagerTest {
         assertEquals("https://stream.example.com/fresh.mp3", result.streamUrl)
         coVerify(exactly = 1) { mockProvider.resolve(any()) }
     }
+
+    @Test
+    fun `8 - cancelling sole caller aborts active in-flight resolution immediately`() = runTest(testDispatcher) {
+        val songId = "cancelled_skip_song"
+        var providerCompleted = false
+        var providerCancelled = false
+
+        val slowProvider = mockk<ProviderAdapter> {
+            every { providerId } returns "slow_provider"
+            every { displayName } returns "Slow Provider"
+            coEvery { canHandle(any()) } returns true
+            coEvery { resolve(any()) } coAnswers {
+                try {
+                    delay(5_000)
+                    providerCompleted = true
+                    ResolutionResult(
+                        songId = songId,
+                        streamUrl = "https://stream.example.com/slow.mp3",
+                        providerId = "slow_provider"
+                    )
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    providerCancelled = true
+                    throw e
+                }
+            }
+        }
+
+        val manager = ResolverManager(setOf(slowProvider), cache, mockStreamValidator, testDispatchers)
+        val request = ResolveRequest(
+            songId = songId,
+            songTitle = "Rapid Skip Song",
+            artistName = "Artist",
+            preferredQuality = AudioQuality.HIGH
+        )
+
+        val job = async { manager.resolve(request) }
+        testScheduler.advanceTimeBy(100)
+        job.cancel()
+        testScheduler.advanceUntilIdle()
+
+        assertTrue("Cancelled caller should abort underlying provider resolution", providerCancelled)
+        assertFalse("Aborted provider call must not complete after caller cancelled", providerCompleted)
+    }
 }
 

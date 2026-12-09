@@ -318,10 +318,10 @@ internal fun ProfileAccountMenuOverlay(
                     spotColor = Color.Black.copy(alpha = 0.50f)
                 )
                 .clip(panelShape)
-                .background(LiquidGlassTokens.ClassicSurfaceElevated.copy(alpha = 0.97f))
+                .background(LiquidGlassTokens.ClassicSurfaceElevated)
                 .border(
                     width = 1.dp,
-                    color = LiquidGlassTokens.ClassicBorderColor,
+                    color = Color.White.copy(alpha = 0.14f),
                     shape = panelShape
                 )
         }

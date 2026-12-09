@@ -4,11 +4,17 @@ import com.lofiq.auth.AuthRepository
 import com.lofiq.auth.AuthCryptoUtils
 import com.lofiq.core.common.DispatcherProvider
 import com.lofiq.core.common.LofiQLogger
+import com.lofiq.core.common.awaitResponse
 import com.lofiq.core.model.Album
 import com.lofiq.core.model.AudioQuality
 import com.lofiq.core.model.Playlist
 import com.lofiq.core.model.Song
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.*
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -84,39 +90,66 @@ class YouTubeMetadataProvider @Inject constructor(
             return@withContext YtSearchSongPage(emptyList(), null)
         }
 
-        // 2. Try Piped YouTube Music Search fallback (fast bounded mirrors with health tracking)
-        val healthyMirrors = mirrorManager.getHealthySearchMirrors()
-        for (instance in healthyMirrors) {
-            val searchStart = System.currentTimeMillis()
-            try {
-                val encoded = URLEncoder.encode(query, StandardCharsets.UTF_8.toString())
-                val url = "$instance/search?q=$encoded&filter=music_songs"
-                val request = Request.Builder()
-                    .url(url)
-                    .header("User-Agent", "LofiQ/1.0")
-                    .build()
+        // 2. Try Piped YouTube Music Search fallback (race top 2 healthy mirrors in parallel, strictly 1.8s bounded)
+        val healthyMirrors = mirrorManager.getHealthySearchMirrors().take(2)
+        if (healthyMirrors.isNotEmpty()) {
+            val pipedSongs = withTimeoutOrNull(1_800L) {
+                supervisorScope {
+                    val channel = Channel<List<Song>>(healthyMirrors.size)
+                    val jobs = healthyMirrors.map { instance ->
+                        launch {
+                            val searchStart = System.currentTimeMillis()
+                            try {
+                                val encoded = URLEncoder.encode(query, StandardCharsets.UTF_8.toString())
+                                val url = "$instance/search?q=$encoded&filter=music_songs"
+                                val request = Request.Builder()
+                                    .url(url)
+                                    .header("User-Agent", "LofiQ/1.0")
+                                    .build()
 
-                mirrorManager.fastMirrorClient.newCall(request).execute().use { response ->
-                    val latency = System.currentTimeMillis() - searchStart
-                    if (response.isSuccessful) {
-                        val body = response.body?.string() ?: ""
-                        val songs = parsePipedSearchJson(body).filter { isValidSong(it) }
-                        if (songs.isNotEmpty()) {
-                            mirrorManager.recordSuccess(instance, latency, MirrorCapability.SEARCH)
-                            LofiQLogger.d(LofiQLogger.Category.SEARCH, "Piped instance $instance returned ${songs.size} songs in ${latency}ms")
-                            return@withContext YtSearchSongPage(songs.take(limit), null)
-                        } else {
-                            mirrorManager.recordFailure(instance, "Empty search results", MirrorCapability.SEARCH)
+                                mirrorManager.fastMirrorClient.newCall(request).awaitResponse().use { response ->
+                                    val latency = System.currentTimeMillis() - searchStart
+                                    if (response.isSuccessful) {
+                                        val body = response.body?.string() ?: ""
+                                        val songs = parsePipedSearchJson(body).filter { isValidSong(it) }
+                                        if (songs.isNotEmpty()) {
+                                            mirrorManager.recordSuccess(instance, latency, MirrorCapability.SEARCH)
+                                            LofiQLogger.d(LofiQLogger.Category.SEARCH, "Piped instance $instance returned ${songs.size} songs in ${latency}ms")
+                                            channel.trySend(songs.take(limit))
+                                            return@launch
+                                        } else {
+                                            mirrorManager.recordFailure(instance, "Empty search results", MirrorCapability.SEARCH)
+                                        }
+                                    } else {
+                                        mirrorManager.recordFailure(instance, "HTTP ${response.code}", MirrorCapability.SEARCH)
+                                    }
+                                }
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                mirrorManager.recordFailure(instance, e.message, MirrorCapability.SEARCH)
+                                LofiQLogger.w(LofiQLogger.Category.SEARCH, "Piped search failed on $instance: ${e.message}")
+                            }
+                            channel.trySend(emptyList())
                         }
-                    } else {
-                        mirrorManager.recordFailure(instance, "HTTP ${response.code}", MirrorCapability.SEARCH)
+                    }
+                    try {
+                        repeat(healthyMirrors.size) {
+                            val found = channel.receive()
+                            if (found.isNotEmpty()) {
+                                jobs.forEach { it.cancel() }
+                                return@supervisorScope found
+                            }
+                        }
+                        emptyList()
+                    } finally {
+                        jobs.forEach { it.cancel() }
+                        channel.close()
                     }
                 }
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                mirrorManager.recordFailure(instance, e.message, MirrorCapability.SEARCH)
-                LofiQLogger.w(LofiQLogger.Category.SEARCH, "Piped search failed on $instance: ${e.message}")
+            }.orEmpty()
+            if (pipedSongs.isNotEmpty()) {
+                return@withContext YtSearchSongPage(pipedSongs, null)
             }
         }
 
@@ -173,7 +206,7 @@ class YouTubeMetadataProvider @Inject constructor(
                 .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
                 .build()
 
-            httpClient.newCall(request).execute().use { response ->
+            httpClient.newCall(request).awaitResponse().use { response ->
                 if (response.isSuccessful) {
                     val body = response.body?.string() ?: return@withContext emptyList()
                     val rootArray = json.parseToJsonElement(body).jsonArray
@@ -259,34 +292,35 @@ class YouTubeMetadataProvider @Inject constructor(
             val authHeaders = authRepository?.getCachedAuthHeaders() ?: emptyMap()
             authHeaders.forEach { (k, v) -> reqBuilder.header(k, v) }
 
-            val response = httpClient.newCall(reqBuilder.build()).execute()
-            if (!response.isSuccessful) return@withContext YtRadioPage(emptyList())
+            httpClient.newCall(reqBuilder.build()).awaitResponse().use { response ->
+                if (!response.isSuccessful) return@withContext YtRadioPage(emptyList())
 
-            val body = response.body?.string() ?: return@withContext YtRadioPage(emptyList())
-            val root = json.parseToJsonElement(body)
-            var songs = parseRadioPanelVideos(root).filter { it.id != videoId && isValidSong(it) }
-            var nextToken = extractContinuationToken(root)
-            val automixId = extractAutomixPlaylistId(root)
+                val body = response.body?.string() ?: return@withContext YtRadioPage(emptyList())
+                val root = json.parseToJsonElement(body)
+                var songs = parseRadioPanelVideos(root).filter { it.id != videoId && isValidSong(it) }
+                var nextToken = extractContinuationToken(root)
+                val automixId = extractAutomixPlaylistId(root)
 
-            // If initial panel is sparse (just seed or empty) and an automix playlistId was returned, follow automix once
-            if (songs.size <= 1 && continuationToken.isNullOrBlank() && playlistId == null && !automixId.isNullOrBlank()) {
-                val automixPage = fetchRadioPage(
-                    videoId = videoId,
-                    continuationToken = null,
-                    playlistId = automixId,
-                    limit = limit
-                )
-                if (automixPage.songs.isNotEmpty()) {
-                    songs = (songs + automixPage.songs).distinctBy { it.id }
-                    nextToken = automixPage.continuationToken ?: nextToken
+                // If initial panel is sparse (just seed or empty) and an automix playlistId was returned, follow automix once
+                if (songs.size <= 1 && continuationToken.isNullOrBlank() && playlistId == null && !automixId.isNullOrBlank()) {
+                    val automixPage = fetchRadioPage(
+                        videoId = videoId,
+                        continuationToken = null,
+                        playlistId = automixId,
+                        limit = limit
+                    )
+                    if (automixPage.songs.isNotEmpty()) {
+                        songs = (songs + automixPage.songs).distinctBy { it.id }
+                        nextToken = automixPage.continuationToken ?: nextToken
+                    }
                 }
-            }
 
-            return@withContext YtRadioPage(
-                songs = songs.take(limit),
-                continuationToken = nextToken,
-                automixPlaylistId = automixId
-            )
+                return@withContext YtRadioPage(
+                    songs = songs.take(limit),
+                    continuationToken = nextToken,
+                    automixPlaylistId = automixId
+                )
+            }
         } catch (e: Exception) {
             LofiQLogger.w(LofiQLogger.Category.PLAYBACK, "fetchRadioPage failed for $videoId: ${e.message}")
         }
@@ -582,7 +616,7 @@ class YouTubeMetadataProvider @Inject constructor(
         return token
     }
 
-    private fun executeBrowseRequest(browseId: String, cookies: String? = null): String {
+    private suspend fun executeBrowseRequest(browseId: String, cookies: String? = null): String {
         val payload = buildJsonObject {
             putJsonObject("context") {
                 putJsonObject("client") {
@@ -616,17 +650,20 @@ class YouTubeMetadataProvider @Inject constructor(
         }
 
         return try {
-            val response = httpClient.newCall(requestBuilder.build()).execute()
-            val body = if (response.isSuccessful) response.body?.string().orEmpty() else ""
-            LofiQLogger.d(LofiQLogger.Category.PLAYBACK, "executeBrowseRequest browseId=$browseId code=${response.code} bodyLen=${body.length}")
-            body
+            httpClient.newCall(requestBuilder.build()).awaitResponse().use { response ->
+                val body = if (response.isSuccessful) response.body?.string().orEmpty() else ""
+                LofiQLogger.d(LofiQLogger.Category.PLAYBACK, "executeBrowseRequest browseId=$browseId code=${response.code} bodyLen=${body.length}")
+                body
+            }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             LofiQLogger.w(LofiQLogger.Category.PLAYBACK, "executeBrowseRequest failed for $browseId: ${e.message}")
             ""
         }
     }
 
-    private fun executeContinuationRequest(continuationToken: String, cookies: String? = null): String {
+    private suspend fun executeContinuationRequest(continuationToken: String, cookies: String? = null): String {
         val payload = buildJsonObject {
             putJsonObject("context") {
                 putJsonObject("client") {
@@ -660,15 +697,18 @@ class YouTubeMetadataProvider @Inject constructor(
         }
 
         return try {
-            val response = httpClient.newCall(requestBuilder.build()).execute()
-            if (response.isSuccessful) response.body?.string().orEmpty() else ""
+            httpClient.newCall(requestBuilder.build()).awaitResponse().use { response ->
+                if (response.isSuccessful) response.body?.string().orEmpty() else ""
+            }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             LofiQLogger.w(LofiQLogger.Category.PLAYBACK, "executeContinuationRequest failed: ${e.message}")
             ""
         }
     }
 
-    private fun executeWebClientBrowseRequest(browseId: String, cookies: String? = null): String {
+    private suspend fun executeWebClientBrowseRequest(browseId: String, cookies: String? = null): String {
         return try {
             val payload = buildJsonObject {
                 putJsonObject("context") {
@@ -700,15 +740,18 @@ class YouTubeMetadataProvider @Inject constructor(
                 }
             }
 
-            val resp = httpClient.newCall(req.build()).execute()
-            if (resp.isSuccessful) resp.body?.string().orEmpty() else ""
+            httpClient.newCall(req.build()).awaitResponse().use { resp ->
+                if (resp.isSuccessful) resp.body?.string().orEmpty() else ""
+            }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             LofiQLogger.w(LofiQLogger.Category.PLAYBACK, "executeWebClientBrowseRequest error: ${e.message}")
             ""
         }
     }
 
-    private fun fetchBrowseSongsViaWebClient(browseId: String, cookies: String? = null): List<Song> {
+    private suspend fun fetchBrowseSongsViaWebClient(browseId: String, cookies: String? = null): List<Song> {
         val body = executeWebClientBrowseRequest(browseId, cookies)
         return if (body.isNotBlank()) {
             try {
@@ -1248,7 +1291,7 @@ class YouTubeMetadataProvider @Inject constructor(
         return result
     }
 
-    private fun executeInnerTubeSearch(
+    private suspend fun executeInnerTubeSearch(
         query: String,
         params: String? = null,
         continuationToken: String? = null
@@ -1289,14 +1332,14 @@ class YouTubeMetadataProvider @Inject constructor(
         val authHeaders = authRepository?.getCachedAuthHeaders() ?: emptyMap()
         authHeaders.forEach { (k, v) -> reqBuilder.header(k, v) }
 
-        httpClient.newCall(reqBuilder.build()).execute().use { response ->
+        httpClient.newCall(reqBuilder.build()).awaitResponse().use { response ->
             if (!response.isSuccessful) return null
             val body = response.body?.string() ?: return null
             return json.parseToJsonElement(body)
         }
     }
 
-    private fun searchInnerTubePaginated(
+    private suspend fun searchInnerTubePaginated(
         query: String,
         limit: Int,
         continuationToken: String? = null
@@ -1453,7 +1496,7 @@ class YouTubeMetadataProvider @Inject constructor(
         return songs
     }
 
-    private fun searchPublicHtml(query: String, limit: Int): List<Song> {
+    private suspend fun searchPublicHtml(query: String, limit: Int): List<Song> {
         val encoded = URLEncoder.encode(query, StandardCharsets.UTF_8.toString())
         val url = "https://www.youtube.com/results?search_query=$encoded&sp=EgIQAQ%253D%253D"
         val request = Request.Builder()
@@ -1461,7 +1504,7 @@ class YouTubeMetadataProvider @Inject constructor(
             .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
             .build()
 
-        httpClient.newCall(request).execute().use { response ->
+        httpClient.newCall(request).awaitResponse().use { response ->
             if (!response.isSuccessful) return emptyList()
 
             val html = response.body?.string() ?: return emptyList()

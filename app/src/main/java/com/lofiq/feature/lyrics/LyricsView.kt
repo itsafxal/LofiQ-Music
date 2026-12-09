@@ -121,9 +121,9 @@ fun SyncedLyricsContent(
                         .background(
                             Brush.verticalGradient(
                                 colors = listOf(
-                                    Color.Black.copy(alpha = if (isLiquidGlass) 0.30f else 0.48f),
-                                    Color.Black.copy(alpha = if (isLiquidGlass) 0.22f else 0.36f),
-                                    Color.Black.copy(alpha = if (isLiquidGlass) 0.42f else 0.58f)
+                                    Color.Black.copy(alpha = if (isLiquidGlass) 0.30f else 0.72f),
+                                    Color.Black.copy(alpha = if (isLiquidGlass) 0.22f else 0.66f),
+                                    Color.Black.copy(alpha = if (isLiquidGlass) 0.42f else 0.78f)
                                 )
                             )
                         )
@@ -802,49 +802,45 @@ private fun LyricsHeaderBar(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Text(
-                        text = song.artist,
-                        style = MaterialTheme.typography.bodySmall.copy(color = TextSecondary, fontSize = 11.5.sp),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false)
-                    )
+                val metadataLine = buildString {
+                    append(song.artist)
                     if (sourceTag.isNotBlank()) {
-                        Text(
-                            text = "• $sourceTag",
-                            style = MaterialTheme.typography.labelSmall.copy(
-                                color = AccentWhite.copy(alpha = 0.72f),
-                                fontSize = 10.5.sp
-                            ),
-                            maxLines = 1,
-                            softWrap = false
-                        )
+                        append(" • ")
+                        append(sourceTag)
                     }
                 }
+                Text(
+                    text = metadataLine,
+                    style = MaterialTheme.typography.bodySmall.copy(
+                        color = TextSecondary,
+                        fontSize = 11.5.sp
+                    ),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
         }
 
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
             if (syncType == LyricsSyncType.LINE_SYNCED || syncType == LyricsSyncType.WORD_SYNCED) {
-                IconButton(onClick = onToggleOffset, modifier = Modifier.size(44.dp)) {
+                IconButton(onClick = onToggleOffset, modifier = Modifier.size(36.dp)) {
                     Icon(
                         imageVector = Icons.Rounded.Tune,
                         contentDescription = "Lyrics Timing Offset",
                         tint = if (showOffsetControls) LocalBrandColor.current else AccentWhite,
-                        modifier = Modifier.size(20.dp)
+                        modifier = Modifier.size(19.dp)
                     )
                 }
             }
             if (lyrics != null && lyrics.lines.isNotEmpty()) {
-                IconButton(onClick = onToggleTranslation, modifier = Modifier.size(44.dp)) {
+                IconButton(onClick = onToggleTranslation, modifier = Modifier.size(36.dp)) {
                     if (isTranslating) {
                         CircularProgressIndicator(
                             color = LocalBrandColor.current,
-                            modifier = Modifier.size(18.dp),
+                            modifier = Modifier.size(17.dp),
                             strokeWidth = 2.dp
                         )
                     } else {
@@ -852,23 +848,23 @@ private fun LyricsHeaderBar(
                             imageVector = Icons.Rounded.Translate,
                             contentDescription = "Translate Lyrics",
                             tint = if (showTranslationPicker || lyrics.translationLanguage != null) LocalBrandColor.current else AccentWhite,
-                            modifier = Modifier.size(20.dp)
+                            modifier = Modifier.size(19.dp)
                         )
                     }
                 }
                 if (lyrics.canShareExcerpt) {
-                    IconButton(onClick = onToggleShare, modifier = Modifier.size(44.dp)) {
+                    IconButton(onClick = onToggleShare, modifier = Modifier.size(36.dp)) {
                         Icon(
                             imageVector = Icons.Rounded.IosShare,
                             contentDescription = "Share Lyrics Card",
                             tint = if (isShareSelectionMode) LocalBrandColor.current else AccentWhite,
-                            modifier = Modifier.size(20.dp)
+                            modifier = Modifier.size(19.dp)
                         )
                     }
                 }
             }
             if (isImmersiveMode) {
-                IconButton(onClick = onToggleExpand, modifier = Modifier.size(40.dp)) {
+                IconButton(onClick = onToggleExpand, modifier = Modifier.size(36.dp)) {
                     Icon(
                         imageVector = if (isContentExpanded) Icons.Rounded.CloseFullscreen else Icons.Rounded.OpenInFull,
                         contentDescription = if (isContentExpanded) "Show Player Controls" else "Expand Lyrics",
@@ -878,7 +874,7 @@ private fun LyricsHeaderBar(
                 }
             }
             if (onClose != null) {
-                IconButton(onClick = onClose, modifier = Modifier.size(40.dp)) {
+                IconButton(onClick = onClose, modifier = Modifier.size(36.dp)) {
                     Icon(
                         imageVector = Icons.Rounded.Close,
                         contentDescription = "Close Lyrics",

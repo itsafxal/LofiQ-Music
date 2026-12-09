@@ -23,6 +23,8 @@ class PrefetchManager @Inject constructor(
         if (nextSongs.isEmpty()) return
 
         activePrefetchJob = prefetchScope.launch {
+            // Brief settle delay lets active ExoPlayer pull initial audio frames without contention
+            delay(180L)
             // Prefetch up to 2 next songs in order
             for (song in nextSongs.take(2)) {
                 if (!isActive) break

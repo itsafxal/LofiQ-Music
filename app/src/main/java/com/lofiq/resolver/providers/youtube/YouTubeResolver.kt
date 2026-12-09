@@ -91,14 +91,16 @@ class YouTubeResolver private constructor(
 
         var lastException: Exception? = null
         var index = 0
-        while (index < candidates.size && index < 3) {
+        val maxCandidates = if (request.allowFallback) 2 else 3
+        while (index < candidates.size && index < maxCandidates) {
             val candidateRef = candidates[index]
             val candidateId = candidateRef.videoId
             try {
                 val updatedRequest = request.copy(songId = candidateId)
-                val result = kotlinx.coroutines.withTimeoutOrNull(6_000L) {
+                val perCandidateTimeoutMs = if (request.allowFallback) 4_500L else 6_000L
+                val result = kotlinx.coroutines.withTimeoutOrNull(perCandidateTimeoutMs) {
                     streamExtractor.extractAudioStream(updatedRequest)
-                } ?: throw ResolverException.Timeout(6_000L)
+                } ?: throw ResolverException.Timeout(perCandidateTimeoutMs)
 
                 // Verify candidate stream reaches valid playable audio before returning
                 if (streamValidator != null) {
@@ -116,6 +118,8 @@ class YouTubeResolver private constructor(
                     resolvedTitle = result.resolvedTitle.ifBlank { candidateRef.title },
                     resolvedArtist = result.resolvedArtist.ifBlank { candidateRef.artist }
                 )
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
                 lastException = e
                 LofiQLogger.w(LofiQLogger.Category.RESOLVER, "Candidate $candidateId failed: ${e.message}, trying next candidate...")
@@ -123,9 +127,6 @@ class YouTubeResolver private constructor(
                 // If direct video ID candidate failed and fallback search is allowed, search strictly via identity verification
                 if (candidates.size <= 1 && request.allowFallback && query.isNotBlank()) {
                     searchAndAddCandidates(query, request, candidates)
-                    if (candidates.size <= 1) {
-                        searchAndAddCandidates("$query official audio", request, candidates)
-                    }
                 }
             }
             index++
@@ -145,6 +146,8 @@ class YouTubeResolver private constructor(
         if (query.isBlank()) return
         val searchResults = try {
             metadataProvider.searchSongs(query, limit = 10)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (_: Exception) {
             emptyList()
         }

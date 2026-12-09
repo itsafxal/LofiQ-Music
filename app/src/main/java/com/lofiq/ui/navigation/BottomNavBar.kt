@@ -169,10 +169,11 @@ fun BottomNavBar(
                     )
                 )
             } else {
+                // Opaque obsidian gradient prevents unblurred list text from bleeding through in Performance Mode
                 Brush.verticalGradient(
                     colors = listOf(
-                        Color(0xFF1A1A20).copy(alpha = 0.96f),
-                        Color(0xFF141418).copy(alpha = 0.98f)
+                        Color(0xFF1B1B22),
+                        Color(0xFF121218)
                     )
                 )
             }

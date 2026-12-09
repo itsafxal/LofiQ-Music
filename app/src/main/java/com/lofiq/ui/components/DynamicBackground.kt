@@ -61,6 +61,8 @@ fun DynamicArtworkBackground(
                     AsyncImage(
                         model = ImageRequest.Builder(LocalContext.current)
                             .data(targetUrl)
+                            .size(256, 256)
+                            .precision(coil.size.Precision.INEXACT)
                             .crossfade(250)
                             .build(),
                         contentDescription = null,

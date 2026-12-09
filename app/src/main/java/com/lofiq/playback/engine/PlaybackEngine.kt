@@ -246,6 +246,9 @@ class PlaybackEngine @Inject constructor(
     @Volatile
     private var isHandoverInProgress: Boolean = false
 
+    @Volatile
+    private var activePlaybackStartEpochMs: Long = 0L
+
     // Isolated, high-frequency progress flow (polled only by seekbars, preventing parent UI recomposition)
     private val _playbackProgress = MutableStateFlow(PlaybackProgress())
     val playbackProgress: StateFlow<PlaybackProgress> = _playbackProgress.asStateFlow()
@@ -827,6 +830,14 @@ class PlaybackEngine @Inject constructor(
                         }
                     }
                     Player.STATE_READY -> {
+                        if (activePlaybackStartEpochMs > 0L) {
+                            val elapsedMs = (System.currentTimeMillis() - activePlaybackStartEpochMs).coerceAtLeast(0L)
+                            activePlaybackStartEpochMs = 0L
+                            LofiQLogger.i(
+                                LofiQLogger.Category.PLAYBACK,
+                                "[PLAYBACK][id=$activePlaybackId] PLAY_REQUEST_TO_READY duration=${elapsedMs}ms"
+                            )
+                        }
                         offlineBufferingWatchdogJob?.cancel()
                         offlineBufferingWatchdogJob = null
                         consecutiveFailures = 0
@@ -1981,11 +1992,12 @@ class PlaybackEngine @Inject constructor(
         song: Song,
         sourceType: QueueSourceType = QueueSourceType.SINGLE_SONG
     ) {
-        pendingNavigationSeq.incrementAndGet()
+        val navSeq = pendingNavigationSeq.incrementAndGet()
         playbackJob?.cancel()
         prefetchManager.cancelAll()
         engineScope.launch {
             commandMutex.withLock {
+                if (navSeq != pendingNavigationSeq.get()) return@withLock
                 val isPlayableOffline = com.lofiq.core.common.OfflinePlayabilityChecker.isSongPlayableOffline(context, song)
                 if (!isPlayableOffline && !isOnlineNow()) {
                     LofiQLogger.i(
@@ -2040,8 +2052,7 @@ class PlaybackEngine @Inject constructor(
                 currentIndex = 0
                 recordPlayedTrackCanonicalKey(song)
                 startPlaybackInternal(song)
-                refreshOrReplenishAfterTrackStartLocked(song)
-                persistQueue()
+                schedulePersistQueueAsync()
             }
         }
     }
@@ -2053,11 +2064,12 @@ class PlaybackEngine @Inject constructor(
         seedArtistName: String? = null
     ) {
         if (songs.isEmpty()) return
-        pendingNavigationSeq.incrementAndGet()
+        val navSeq = pendingNavigationSeq.incrementAndGet()
         playbackJob?.cancel()
         prefetchManager.cancelAll()
         engineScope.launch {
             commandMutex.withLock {
+                if (navSeq != pendingNavigationSeq.get()) return@withLock
                 val targetIndex = startIndex.coerceIn(0, songs.size - 1)
                 val targetSong = songs[targetIndex]
                 val isTargetOfflinePlayable = com.lofiq.core.common.OfflinePlayabilityChecker.isSongPlayableOffline(context, targetSong)
@@ -2130,9 +2142,7 @@ class PlaybackEngine @Inject constructor(
                 currentIndex = targetIndex
                 recordPlayedTrackCanonicalKey(targetSong)
                 startPlaybackInternal(currentQueue[currentIndex].song)
-                refreshOrReplenishAfterTrackStartLocked(targetSong)
-                triggerUpcomingPrefetch()
-                persistQueue()
+                schedulePersistQueueAsync()
             }
         }
     }
@@ -2147,11 +2157,13 @@ class PlaybackEngine @Inject constructor(
     }
 
     fun playQueueItem(targetIndex: Int) {
-        pendingNavigationSeq.incrementAndGet()
+        val navSeq = pendingNavigationSeq.incrementAndGet()
         playbackJob?.cancel()
+        prefetchManager.cancelAll()
         engineScope.launch {
             commandMutex.withLock {
                 if (targetIndex !in currentQueue.indices) return@withLock
+                val isLatestTap = navSeq == pendingNavigationSeq.get()
                 val targetSong = currentQueue[targetIndex].song
                 val isTargetOfflinePlayable = com.lofiq.core.common.OfflinePlayabilityChecker.isSongPlayableOffline(context, targetSong)
                 if (!isTargetOfflinePlayable && !isOnlineNow()) {
@@ -2171,12 +2183,16 @@ class PlaybackEngine @Inject constructor(
                 currentIndex = targetIndex
                 trimHistoryWindowIfNeededLocked()
                 val resolvedCurrent = currentQueue[currentIndex].song
-                recordPlayedTrackCanonicalKey(resolvedCurrent)
-                startPlaybackInternal(resolvedCurrent)
-                refreshOrReplenishAfterTrackStartLocked(resolvedCurrent)
-                updateState()
-                triggerUpcomingPrefetch()
-                persistQueue()
+                _currentSongFlow.value = resolvedCurrent
+                _currentTrackIdFlow.value = resolvedCurrent.id
+                if (isLatestTap) {
+                    recordPlayedTrackCanonicalKey(resolvedCurrent)
+                    startPlaybackInternal(resolvedCurrent)
+                    updateState()
+                    schedulePersistQueueAsync()
+                } else {
+                    updateState()
+                }
             }
         }
     }
@@ -2575,7 +2591,6 @@ class PlaybackEngine @Inject constructor(
                         if (isLatestTap) {
                             recordPlayedTrackCanonicalKey(nextCurrent)
                             startPlaybackInternal(nextCurrent)
-                            if (isOnline) refreshOrReplenishAfterTrackStartLocked(nextCurrent)
                             schedulePersistQueueAsync()
                         } else {
                             LofiQLogger.d(LofiQLogger.Category.PLAYBACK, "[FAST_SKIP] Advanced index=$currentIndex ('${nextCurrent.title}'), skipping superseded stream resolution")
@@ -3663,6 +3678,7 @@ class PlaybackEngine @Inject constructor(
             if (!isMetered) {
                 prefetchArtworkJob?.cancel()
                 prefetchArtworkJob = engineScope.launch(dispatchers.io) {
+                    delay(180L)
                     for (nextSong in upcoming) {
                         val artworkUrl = nextSong.highResArtworkUrl.ifEmpty { nextSong.artworkUrl }
                         if (markArtworkPrefetched(artworkUrl)) {
@@ -4030,8 +4046,15 @@ class PlaybackEngine @Inject constructor(
         activePlaybackId = reqId
         val expectedSessionGen = _playbackSessionGeneration.value
         diagnosticLogger.logPlaybackIntent(PlaybackIntent.PLAY, "startPlaybackInternal('${song.title}')")
+        // Cancel in-flight auxiliary network work on track transitions so active track
+        // stream resolution & ExoPlayer buffering never compete for sockets/CPU during skips.
         cancelFadeAndRestoreVolume(clearPreload = true)
         playbackJob?.cancel()
+        prefetchManager.cancelAll()
+        prefetchArtworkJob?.cancel()
+        artworkJob?.cancel()
+        recommendationsJob?.cancel()
+        lyricsJob?.cancel()
         failedPreloadForTrackIds.clear()
         wakeLockManager.acquirePlaybackWakeLock(timeoutMs = 25_000L)
         engineScope.launch(dispatchers.io) {
@@ -4058,6 +4081,7 @@ class PlaybackEngine @Inject constructor(
         expectedSessionGen: Long = _playbackSessionGeneration.value
     ) {
         activePlaybackId = reqId
+        activePlaybackStartEpochMs = System.currentTimeMillis()
 
         LofiQLogger.i(LofiQLogger.Category.PLAYBACK, "[PLAYBACK][id=$reqId] PLAY_REQUEST for '${song.title}' [id: ${song.id}] (attempt=${retryCount + 1})")
 
@@ -4179,9 +4203,15 @@ class PlaybackEngine @Inject constructor(
                     val lofiqDir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC), "LofiQ")
                     val cleanTitle = song.title.replace(Regex("""[\\/:*?"<>|]"""), "_").replace(Regex("""\s+"""), " ").trim()
                     val cleanArtist = song.artist.replace(Regex("""[\\/:*?"<>|]"""), "_").replace(Regex("""\s+"""), " ").trim()
-                    val lofiqFile = File(lofiqDir, "$cleanTitle - $cleanArtist.m4a")
                     val downloadDir = File(context.getExternalFilesDir(null) ?: context.filesDir, "downloads")
-                    val downloadFile = File(downloadDir, "${song.id.replace(Regex("""[^a-zA-Z0-9_-]"""), "_")}.m4a")
+                    val safeSongId = song.id.replace(Regex("""[^a-zA-Z0-9_-]"""), "_")
+                    val exts = com.lofiq.data.download.AudioContainerIntegrityValidator.SUPPORTED_EXTENSIONS
+                    val lofiqFile = exts.firstNotNullOfOrNull { ext ->
+                        File(lofiqDir, "$cleanTitle - $cleanArtist.$ext").takeIf { it.exists() && it.length() > 10_000L }
+                    } ?: File(lofiqDir, "$cleanTitle - $cleanArtist.mp3")
+                    val downloadFile = exts.firstNotNullOfOrNull { ext ->
+                        File(downloadDir, "$safeSongId.$ext").takeIf { it.exists() && it.length() > 10_000L }
+                    } ?: File(downloadDir, "$safeSongId.mp3")
 
                     val existing = songDao.getById(song.id)
                     val isOfflineDownload = song.providerId == "local_download" ||
@@ -4230,21 +4260,34 @@ class PlaybackEngine @Inject constructor(
                     databaseHealthTracker?.reportFailure(error)
                 }
             }
-            // Start lyrics fetch & upcoming track prefetch ONLY after Track 1 is handed to ExoPlayer
-            // so cold-start stream resolution & first audio frame preparation suffer zero contention.
+            // Start auxiliary jobs ONLY after active track MediaItem is handed to ExoPlayer,
+            // preventing socket/bandwidth contention during initial stream resolution & rapid skips.
             fetchLyricsForSong(song)
-            if (!isLocalDeviceTrack && isOnlineNow()) {
-                triggerUpcomingPrefetch()
+            if (activePlaybackId == reqId && _playbackSessionGeneration.value == expectedSessionGen) {
+                commandMutex.withLock {
+                    if (activePlaybackId == reqId &&
+                        _playbackSessionGeneration.value == expectedSessionGen &&
+                        playbackIntent == PlaybackIntent.PLAY
+                    ) {
+                        refreshOrReplenishAfterTrackStartLocked(song)
+                        if (!isLocalDeviceTrack && isOnlineNow()) {
+                            triggerUpcomingPrefetch()
+                        }
+                    }
+                }
             }
 
             val artworkUrl = song.highResArtworkUrl.ifEmpty { song.artworkUrl }
             if (artworkUrl.isNotEmpty()) {
                 artworkJob?.cancel()
                 artworkJob = engineScope.launch(dispatchers.io) {
+                    delay(120L)
                     runCatching {
                         val loader = coil.Coil.imageLoader(context)
                         val req = coil.request.ImageRequest.Builder(context)
                             .data(artworkUrl)
+                            .size(384, 384)
+                            .precision(coil.size.Precision.INEXACT)
                             .allowHardware(false)
                             .build()
                         val result = loader.execute(req)
@@ -4270,7 +4313,6 @@ class PlaybackEngine @Inject constructor(
             }
 
             consecutiveFailures = 0
-            triggerUpcomingPrefetch()
 
         } catch (e: CancellationException) {
             wakeLockManager.releasePlaybackWakeLock()

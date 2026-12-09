@@ -2,12 +2,14 @@ package com.lofiq.resolver.providers
 
 import com.lofiq.core.common.DispatcherProvider
 import com.lofiq.core.common.LofiQLogger
+import com.lofiq.core.common.awaitResponse
 import com.lofiq.core.model.AudioQuality
 import com.lofiq.core.model.Song
 import com.lofiq.resolver.core.ResolveRequest
 import com.lofiq.resolver.core.ResolutionResult
 import com.lofiq.resolver.core.ResolverException
 import com.lofiq.resolver.core.TrackIdentityMatcher
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.*
 import okhttp3.OkHttpClient
@@ -76,7 +78,7 @@ class DirectHttpProviderAdapter @Inject constructor(
                 .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
                 .build()
 
-            val searchResp = httpClient.newCall(searchReq).execute()
+            val searchResp = httpClient.newCall(searchReq).awaitResponse()
             val searchBody = searchResp.use { resp ->
                 if (!resp.isSuccessful) {
                     throw ResolverException.SourceUnavailable(request.songId, "Direct provider search HTTP ${resp.code}")
@@ -108,7 +110,7 @@ class DirectHttpProviderAdapter @Inject constructor(
                 .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
                 .build()
 
-            val detailsResp = httpClient.newCall(detailsReq).execute()
+            val detailsResp = httpClient.newCall(detailsReq).awaitResponse()
             val detailsBody = detailsResp.use { resp ->
                 if (!resp.isSuccessful) {
                     throw ResolverException.SourceUnavailable(request.songId, "Direct provider details HTTP ${resp.code}")
@@ -209,6 +211,8 @@ class DirectHttpProviderAdapter @Inject constructor(
                 resolvedTitle = chosen.title,
                 resolvedArtist = chosen.artist
             )
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             LofiQLogger.w(LofiQLogger.Category.RESOLVER, "DirectHttpProvider failed for ${request.songId}: ${e.message}")
             throw if (e is ResolverException) e else ResolverException.SourceUnavailable(request.songId, e.message ?: "Unknown error")

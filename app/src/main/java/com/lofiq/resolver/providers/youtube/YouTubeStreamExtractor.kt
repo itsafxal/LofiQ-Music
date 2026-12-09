@@ -3,14 +3,17 @@ package com.lofiq.resolver.providers.youtube
 import com.lofiq.auth.AuthRepository
 import com.lofiq.core.common.DispatcherProvider
 import com.lofiq.core.common.LofiQLogger
+import com.lofiq.core.common.awaitResponse
 import com.lofiq.core.model.AudioQuality
 import com.lofiq.resolver.core.ResolveRequest
 import com.lofiq.resolver.core.ResolutionResult
 import com.lofiq.resolver.core.ResolverException
-import kotlinx.coroutines.async
-import kotlinx.coroutines.selects.select
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.*
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -34,115 +37,52 @@ class YouTubeStreamExtractor @Inject constructor(
         val videoId = com.lofiq.resolver.core.TrackIdentityMatcher.extractYouTubeVideoId(request.songId) ?: request.songId
         var lastStatusReason: String? = null
 
-        // 1 & 2. Race highest-success unthrottled InnerTube clients (Android VR + Android) in parallel
-        // so cold-start playback avoids sequential failure RTT when one client throttles/403s.
-        val racedFast = extractFastestInitialClient(videoId, request.preferredQuality)
-        if (racedFast.first != null && isValidResolutionResult(racedFast.first!!)) {
-            return@withContext racedFast.first!!
+        // Tier 1: Race primary InnerTube clients including TV_EMBED & ANDROID in 1 RTT
+        val tier1 = raceExtractors(
+            videoId = videoId,
+            extractors = listOf(
+                "ANDROID_VR" to { extractViaInnerTubeAndroidVr(videoId, request.preferredQuality) },
+                "IOS" to { extractViaInnerTubeIos(videoId, request.preferredQuality) },
+                "ANDROID_MUSIC" to { extractViaInnerTubeAndroidMusic(videoId, request.preferredQuality) },
+                "TV_EMBED" to { extractViaInnerTubeTvSimplyEmbedded(videoId, request.preferredQuality) },
+                "ANDROID" to { extractViaInnerTubeAndroid(videoId, request.preferredQuality) }
+            )
+        )
+        if (tier1.first != null && isValidResolutionResult(tier1.first!!)) {
+            return@withContext tier1.first!!
         }
-        if (racedFast.second != null) {
-            lastStatusReason = racedFast.second
-        }
+        if (tier1.second != null) lastStatusReason = tier1.second
 
-        // 3. Try Android Music Client InnerTube Player API (High resilience unthrottled audio stream)
-        try {
-            val (musicResult, musicReason) = extractViaInnerTubeAndroidMusic(videoId, request.preferredQuality)
-            if (musicResult != null && isValidResolutionResult(musicResult)) {
-                return@withContext musicResult
-            }
-            if (musicReason != null) lastStatusReason = musicReason
-        } catch (e: Exception) {
-            LofiQLogger.w(LofiQLogger.Category.RESOLVER, "InnerTube Android Music extraction failed for $videoId: ${e.message}")
+        // Tier 2: Race secondary clients only when primary Tier 1 clients fail
+        val tier2 = raceExtractors(
+            videoId = videoId,
+            extractors = listOf(
+                "ANDROID_TESTSUITE" to { extractViaInnerTubeAndroidTestSuite(videoId, request.preferredQuality) },
+                "TVHTML5" to { extractViaInnerTubeTvHtml5(videoId, request.preferredQuality) }
+            )
+        )
+        if (tier2.first != null && isValidResolutionResult(tier2.first!!)) {
+            return@withContext tier2.first!!
         }
+        if (tier2.second != null) lastStatusReason = tier2.second
 
-        // 4. Try iOS Client InnerTube Player API (Unthrottled iOS signed stream)
-        try {
-            val (iosResult, iosReason) = extractViaInnerTubeIos(videoId, request.preferredQuality)
-            if (iosResult != null && isValidResolutionResult(iosResult)) {
-                return@withContext iosResult
-            }
-            if (iosReason != null) lastStatusReason = iosReason
-        } catch (e: Exception) {
-            LofiQLogger.w(LofiQLogger.Category.RESOLVER, "InnerTube iOS extraction failed for $videoId: ${e.message}")
+        // Tier 3: Authenticated Web clients + Piped/Invidious mirrors under a strict bounded budget
+        val tier3BudgetMs = if (request.allowFallback) 1_100L else 1_800L
+        val tier3 = withTimeoutOrNull(tier3BudgetMs) {
+            val authHeaders = runCatching { authRepository?.getAuthHeaders() ?: emptyMap() }.getOrDefault(emptyMap())
+            raceExtractors(
+                videoId = videoId,
+                extractors = listOf(
+                    "WEB_REMIX" to { extractViaInnerTubeWebRemix(videoId, request.preferredQuality, authHeaders) },
+                    "WEB" to { extractViaInnerTubeWeb(videoId, request.preferredQuality, authHeaders) },
+                    "MIRRORS" to { extractViaPipedFallback(videoId, request.preferredQuality) }
+                )
+            )
         }
-
-        // 5. Try Android TestSuite Client InnerTube Player API
-        try {
-            val (testSuiteResult, testSuiteReason) = extractViaInnerTubeAndroidTestSuite(videoId, request.preferredQuality)
-            if (testSuiteResult != null && isValidResolutionResult(testSuiteResult)) {
-                return@withContext testSuiteResult
-            }
-            if (testSuiteReason != null) lastStatusReason = testSuiteReason
-        } catch (e: Exception) {
-            LofiQLogger.w(LofiQLogger.Category.RESOLVER, "InnerTube Android TestSuite extraction failed for $videoId: ${e.message}")
+        if (tier3?.first != null && isValidResolutionResult(tier3.first!!)) {
+            return@withContext tier3.first!!
         }
-
-        // 6. Try TV Simply Embedded Player InnerTube API
-        try {
-            val (tvEmbeddedResult, tvEmbeddedReason) = extractViaInnerTubeTvSimplyEmbedded(videoId, request.preferredQuality)
-            if (tvEmbeddedResult != null && isValidResolutionResult(tvEmbeddedResult)) {
-                return@withContext tvEmbeddedResult
-            }
-            if (tvEmbeddedReason != null) lastStatusReason = tvEmbeddedReason
-        } catch (e: Exception) {
-            LofiQLogger.w(LofiQLogger.Category.RESOLVER, "InnerTube TV Simply Embedded extraction failed for $videoId: ${e.message}")
-        }
-
-        // 7. Try TVHTML5 Client InnerTube Player API
-        try {
-            val (tvResult, tvReason) = extractViaInnerTubeTvHtml5(videoId, request.preferredQuality)
-            if (tvResult != null && isValidResolutionResult(tvResult)) {
-                return@withContext tvResult
-            }
-            if (tvReason != null) lastStatusReason = tvReason
-        } catch (e: Exception) {
-            LofiQLogger.w(LofiQLogger.Category.RESOLVER, "InnerTube TVHTML5 extraction failed for $videoId: ${e.message}")
-        }
-
-        // 8. Try Public Piped & Invidious Stream Mirror Fallback (strictly bounded so JioSaavn fallback isn't stalled)
-        try {
-            val mirrorBudgetMs = if (request.allowFallback) 1_500L else 3_500L
-            val pipedPair = kotlinx.coroutines.withTimeoutOrNull(mirrorBudgetMs) {
-                extractViaPipedFallback(videoId, request.preferredQuality)
-            }
-            if (pipedPair != null) {
-                val (pipedResult, pipedReason) = pipedPair
-                if (pipedResult != null && isValidResolutionResult(pipedResult)) {
-                    LofiQLogger.i(LofiQLogger.Category.RESOLVER, "Resolved YouTube audio stream via mirror proxy for $videoId")
-                    return@withContext pipedResult
-                }
-                if (pipedReason != null) lastStatusReason = pipedReason
-            }
-        } catch (e: Exception) {
-            LofiQLogger.w(LofiQLogger.Category.RESOLVER, "Mirror stream fallback failed for $videoId: ${e.message}")
-        }
-
-        // 9. Fallback to YouTube Music Web Remix client (load auth headers lazily only if needed)
-        val authHeaders = try {
-            authRepository?.getAuthHeaders() ?: emptyMap()
-        } catch (_: Exception) {
-            emptyMap()
-        }
-        try {
-            val (webResult, webReason) = extractViaInnerTubeWebRemix(videoId, request.preferredQuality, authHeaders)
-            if (webResult != null && isValidResolutionResult(webResult)) {
-                return@withContext webResult
-            }
-            if (webReason != null) lastStatusReason = webReason
-        } catch (e: Exception) {
-            LofiQLogger.w(LofiQLogger.Category.RESOLVER, "InnerTube Web Remix extraction failed for $videoId: ${e.message}")
-        }
-
-        // 10. Fallback to YouTube Web InnerTube endpoint
-        try {
-            val (ytWebResult, ytWebReason) = extractViaInnerTubeWeb(videoId, request.preferredQuality, authHeaders)
-            if (ytWebResult != null && isValidResolutionResult(ytWebResult)) {
-                return@withContext ytWebResult
-            }
-            if (ytWebReason != null) lastStatusReason = ytWebReason
-        } catch (e: Exception) {
-            LofiQLogger.w(LofiQLogger.Category.RESOLVER, "InnerTube YouTube Web extraction failed for $videoId: ${e.message}")
-        }
+        if (tier3?.second != null) lastStatusReason = tier3.second
 
         val structuredReason = when {
             lastStatusReason != null -> "YouTube playback restricted for videoId: $videoId ($lastStatusReason)"
@@ -160,40 +100,43 @@ class YouTubeStreamExtractor @Inject constructor(
         )
     }
 
-    private suspend fun extractFastestInitialClient(
+    private suspend fun raceExtractors(
         videoId: String,
-        preferredQuality: AudioQuality
+        extractors: List<Pair<String, suspend () -> Pair<ResolutionResult?, String?>>>
     ): Pair<ResolutionResult?, String?> = supervisorScope {
-        val dAndroid = async {
-            runCatching { extractViaInnerTubeAndroid(videoId, preferredQuality) }
-                .getOrElse { e ->
-                    LofiQLogger.w(LofiQLogger.Category.RESOLVER, "InnerTube Android extraction failed for $videoId: ${e.message}")
+        val results = Channel<Pair<ResolutionResult?, String?>>(extractors.size)
+        val jobs = extractors.map { (name, block) ->
+            launch {
+                val res = try {
+                    block()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    LofiQLogger.w(LofiQLogger.Category.RESOLVER, "InnerTube $name extraction failed for $videoId: ${e.message}")
                     null to e.message
                 }
+                results.trySend(res)
+            }
         }
-        val dVr = async {
-            runCatching { extractViaInnerTubeAndroidVr(videoId, preferredQuality) }
-                .getOrElse { e ->
-                    LofiQLogger.w(LofiQLogger.Category.RESOLVER, "InnerTube Android VR extraction failed for $videoId: ${e.message}")
-                    null to e.message
+
+        var lastError: String? = null
+        try {
+            repeat(extractors.size) {
+                val pair = results.receive()
+                val candidate = pair.first
+                if (candidate != null && isValidResolutionResult(candidate)) {
+                    jobs.forEach { it.cancel() }
+                    return@supervisorScope pair
                 }
+                if (!pair.second.isNullOrBlank()) {
+                    lastError = pair.second
+                }
+            }
+        } finally {
+            jobs.forEach { it.cancel() }
+            results.close()
         }
-
-        val first = select<Pair<Boolean, Pair<ResolutionResult?, String?>>> {
-            dAndroid.onAwait { true to it }
-            dVr.onAwait { false to it }
-        }
-        val winner = first.second
-        if (winner.first != null && isValidResolutionResult(winner.first!!)) {
-            if (first.first) dVr.cancel() else dAndroid.cancel()
-            return@supervisorScope winner
-        }
-
-        val other = if (first.first) dVr.await() else dAndroid.await()
-        if (other.first != null && isValidResolutionResult(other.first!!)) {
-            return@supervisorScope other
-        }
-        null to (other.second ?: winner.second)
+        null to lastError
     }
 
     private fun getClientCountry(): String = java.util.Locale.getDefault().country.takeIf { it.isNotBlank() } ?: "IN"
@@ -233,7 +176,7 @@ class YouTubeStreamExtractor @Inject constructor(
             .header("X-YouTube-Client-Name", "3")
             .header("X-YouTube-Client-Version", "1.9")
 
-        val response = httpClient.newCall(reqBuilder.build()).execute()
+        val response = httpClient.newCall(reqBuilder.build()).awaitResponse()
         response.use { resp ->
             if (!resp.isSuccessful) return Pair(null, "HTTP ${resp.code}")
             val body = resp.body?.string() ?: return Pair(null, "Empty response body")
@@ -276,7 +219,7 @@ class YouTubeStreamExtractor @Inject constructor(
             .header("X-YouTube-Client-Name", "85")
             .header("X-YouTube-Client-Version", "2.0")
 
-        val response = httpClient.newCall(reqBuilder.build()).execute()
+        val response = httpClient.newCall(reqBuilder.build()).awaitResponse()
         response.use { resp ->
             if (!resp.isSuccessful) return Pair(null, "HTTP ${resp.code}")
             val body = resp.body?.string() ?: return Pair(null, "Empty response body")
@@ -288,150 +231,170 @@ class YouTubeStreamExtractor @Inject constructor(
         PipedMirrorManager(httpClient, json, dispatchers)
     }
 
-    private fun extractViaPipedFallback(
+    private suspend fun extractViaPipedFallback(
         videoId: String,
         preferredQuality: AudioQuality
     ): Pair<ResolutionResult?, String?> {
-        val healthyMirrors = mirrorManager.getHealthyStreamMirrors()
-        for (mirror in healthyMirrors) {
-            val start = System.currentTimeMillis()
-            try {
-                val url = "$mirror/streams/$videoId"
-                val request = Request.Builder()
-                    .url(url)
-                    .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
-                    .build()
-                val response = mirrorManager.fastMirrorClient.newCall(request).execute()
-                val latency = System.currentTimeMillis() - start
-                response.use { resp ->
-                    if (!resp.isSuccessful) {
-                        mirrorManager.recordFailure(mirror, "HTTP ${resp.code}", MirrorCapability.STREAM)
-                        return@use
-                    }
-                    val body = resp.body?.string() ?: return@use
-                    val root = json.parseToJsonElement(body).jsonObject
-                    val audioStreams = root["audioStreams"]?.jsonArray ?: return@use
-                    val extracted = mutableListOf<ExtractedAudioFormat>()
-                    for (stream in audioStreams) {
-                        val obj = stream.jsonObject
-                        val streamUrl = obj["url"]?.jsonPrimitive?.contentOrNull ?: continue
-                        if (!isValidUrl(streamUrl)) continue
-                        val mime = obj["mimeType"]?.jsonPrimitive?.contentOrNull ?: "audio/mp4"
-                        val bitrate = obj["bitrate"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: 128000
-                        val codec = obj["codec"]?.jsonPrimitive?.contentOrNull ?: if (mime.contains("webm")) "opus" else "aac"
-                        val cleanMime = mime.substringBefore(";").trim()
-                        extracted.add(
-                            ExtractedAudioFormat(
-                                url = streamUrl,
-                                mimeType = cleanMime,
-                                bitrate = bitrate,
-                                durationMs = 0L,
-                                codec = codec
-                            )
-                        )
-                    }
-                    if (extracted.isNotEmpty()) {
-                        mirrorManager.recordSuccess(mirror, latency, MirrorCapability.STREAM)
-                        val sorted = extracted.sortedByDescending { it.bitrate }
-                        val selected = when (preferredQuality) {
-                            AudioQuality.DATA_SAVER -> sorted.last()
-                            AudioQuality.STANDARD -> sorted.firstOrNull { it.bitrate in 90_000..140_000 } ?: if (sorted.size > 1) sorted[sorted.size / 2] else sorted.first()
-                            AudioQuality.HIGH, AudioQuality.AUTO -> sorted.first()
-                        }
-                        val result = ResolutionResult(
-                            songId = videoId,
-                            streamUrl = selected.url,
-                            mimeType = selected.mimeType,
-                            durationMs = selected.durationMs,
-                            bitrateKbps = selected.bitrate / 1000,
-                            quality = preferredQuality,
-                            providerId = "piped_proxy",
-                            codec = selected.codec,
-                            sampleRate = selected.sampleRate,
-                            channels = selected.channels,
-                            expiryEpochMs = extractExpiryFromUrl(selected.url),
-                            isCacheable = true
-                        )
-                        return Pair(result, null)
-                    } else {
-                        mirrorManager.recordFailure(mirror, "No audio streams in response", MirrorCapability.STREAM)
-                    }
+        val healthyMirrors = mirrorManager.getHealthyStreamMirrors().take(2)
+        val pipedResult = withTimeoutOrNull(900L) {
+            raceExtractors(
+                videoId = videoId,
+                extractors = healthyMirrors.map { mirror ->
+                    mirror to suspend { fetchFromPipedMirror(mirror, videoId, preferredQuality) }
                 }
-            } catch (e: Exception) {
-                mirrorManager.recordFailure(mirror, e.message, MirrorCapability.STREAM)
-                LofiQLogger.d(LofiQLogger.Category.RESOLVER, "Piped mirror $mirror failed for $videoId: ${e.message}")
-            }
+            )
+        }
+        if (pipedResult?.first != null && isValidResolutionResult(pipedResult.first!!)) {
+            return pipedResult
         }
 
-        // Invidious Fallback Mirrors with fast client and active hosts
+        // Invidious Fallback Mirrors: race top 2 fast hosts in parallel under strict timeout
         val invidiousMirrors = listOf(
             "https://invidious.nerdvpn.de",
-            "https://invidious.drgns.space",
-            "https://invidious.fdn.fr"
+            "https://invidious.drgns.space"
         )
-        for (mirror in invidiousMirrors) {
-            try {
-                val url = "$mirror/api/v1/videos/$videoId"
-                val request = Request.Builder()
-                    .url(url)
-                    .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
-                    .build()
-                val response = mirrorManager.fastMirrorClient.newCall(request).execute()
-                response.use { resp ->
-                    if (!resp.isSuccessful) return@use
-                    val body = resp.body?.string() ?: return@use
-                    val root = json.parseToJsonElement(body).jsonObject
-                    val adaptiveFormats = root["adaptiveFormats"]?.jsonArray ?: return@use
-                    val extracted = mutableListOf<ExtractedAudioFormat>()
-                    for (stream in adaptiveFormats) {
-                        val obj = stream.jsonObject
-                        val type = obj["type"]?.jsonPrimitive?.contentOrNull ?: ""
-                        if (!type.startsWith("audio/")) continue
-                        val streamUrl = obj["url"]?.jsonPrimitive?.contentOrNull ?: continue
-                        if (!isValidUrl(streamUrl)) continue
-                        val bitrate = obj["bitrate"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: 128000
-                        val cleanMime = type.substringBefore(";").trim()
-                        val codec = if (cleanMime.contains("webm")) "opus" else "aac"
-                        extracted.add(
-                            ExtractedAudioFormat(
-                                url = streamUrl,
-                                mimeType = cleanMime,
-                                bitrate = bitrate,
-                                durationMs = 0L,
-                                codec = codec
-                            )
-                        )
-                    }
-                    if (extracted.isNotEmpty()) {
-                        val sorted = extracted.sortedByDescending { it.bitrate }
-                        val selected = when (preferredQuality) {
-                            AudioQuality.DATA_SAVER -> sorted.last()
-                            AudioQuality.STANDARD -> sorted.firstOrNull { it.bitrate in 90_000..140_000 } ?: if (sorted.size > 1) sorted[sorted.size / 2] else sorted.first()
-                            AudioQuality.HIGH, AudioQuality.AUTO -> sorted.first()
-                        }
-                        val result = ResolutionResult(
-                            songId = videoId,
-                            streamUrl = selected.url,
-                            mimeType = selected.mimeType,
-                            durationMs = selected.durationMs,
-                            bitrateKbps = selected.bitrate / 1000,
-                            quality = preferredQuality,
-                            providerId = "invidious_proxy",
-                            codec = selected.codec,
-                            sampleRate = selected.sampleRate,
-                            channels = selected.channels,
-                            expiryEpochMs = extractExpiryFromUrl(selected.url),
-                            isCacheable = true
-                        )
-                        return Pair(result, null)
-                    }
+        val invidiousResult = withTimeoutOrNull(900L) {
+            raceExtractors(
+                videoId = videoId,
+                extractors = invidiousMirrors.map { mirror ->
+                    mirror to suspend { fetchFromInvidiousMirror(mirror, videoId, preferredQuality) }
                 }
-            } catch (e: Exception) {
-                LofiQLogger.d(LofiQLogger.Category.RESOLVER, "Invidious mirror $mirror failed for $videoId: ${e.message}")
-            }
+            )
+        }
+        if (invidiousResult?.first != null && isValidResolutionResult(invidiousResult.first!!)) {
+            return invidiousResult
         }
 
         return Pair(null, "All stream mirrors failed or returned no audio streams")
+    }
+
+    private suspend fun fetchFromPipedMirror(
+        mirror: String,
+        videoId: String,
+        preferredQuality: AudioQuality
+    ): Pair<ResolutionResult?, String?> {
+        val start = System.currentTimeMillis()
+        try {
+            val url = "$mirror/streams/$videoId"
+            val request = Request.Builder()
+                .url(url)
+                .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+                .build()
+            val response = mirrorManager.fastMirrorClient.newCall(request).awaitResponse()
+            val latency = System.currentTimeMillis() - start
+            response.use { resp ->
+                if (!resp.isSuccessful) {
+                    mirrorManager.recordFailure(mirror, "HTTP ${resp.code}", MirrorCapability.STREAM)
+                    return Pair(null, "HTTP ${resp.code}")
+                }
+                val body = resp.body?.string() ?: return Pair(null, "Empty Piped body")
+                val root = json.parseToJsonElement(body).jsonObject
+                val audioStreams = root["audioStreams"]?.jsonArray ?: return Pair(null, "No audioStreams")
+                val extracted = mutableListOf<ExtractedAudioFormat>()
+                for (stream in audioStreams) {
+                    val obj = stream.jsonObject
+                    val streamUrl = obj["url"]?.jsonPrimitive?.contentOrNull ?: continue
+                    if (!isValidUrl(streamUrl)) continue
+                    val mime = obj["mimeType"]?.jsonPrimitive?.contentOrNull ?: "audio/mp4"
+                    val bitrate = obj["bitrate"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: 128000
+                    val codec = obj["codec"]?.jsonPrimitive?.contentOrNull ?: if (mime.contains("webm")) "opus" else "aac"
+                    val cleanMime = mime.substringBefore(";").trim()
+                    extracted.add(
+                        ExtractedAudioFormat(
+                            url = streamUrl,
+                            mimeType = cleanMime,
+                            bitrate = bitrate,
+                            durationMs = 0L,
+                            codec = codec
+                        )
+                    )
+                }
+                if (extracted.isNotEmpty()) {
+                    mirrorManager.recordSuccess(mirror, latency, MirrorCapability.STREAM)
+                    return Pair(buildMirrorResult(videoId, "piped_proxy", extracted, preferredQuality), null)
+                } else {
+                    mirrorManager.recordFailure(mirror, "No audio streams in response", MirrorCapability.STREAM)
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            mirrorManager.recordFailure(mirror, e.message, MirrorCapability.STREAM)
+            LofiQLogger.d(LofiQLogger.Category.RESOLVER, "Piped mirror $mirror failed for $videoId: ${e.message}")
+        }
+        return Pair(null, "Piped mirror failed")
+    }
+
+    private suspend fun fetchFromInvidiousMirror(
+        mirror: String,
+        videoId: String,
+        preferredQuality: AudioQuality
+    ): Pair<ResolutionResult?, String?> {
+        try {
+            val url = "$mirror/api/v1/videos/$videoId"
+            val request = Request.Builder()
+                .url(url)
+                .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+                .build()
+            val response = mirrorManager.fastMirrorClient.newCall(request).awaitResponse()
+            response.use { resp ->
+                if (!resp.isSuccessful) return Pair(null, "HTTP ${resp.code}")
+                val body = resp.body?.string() ?: return Pair(null, "Empty Invidious body")
+                val root = json.parseToJsonElement(body).jsonObject
+                val adaptiveFormats = root["adaptiveFormats"]?.jsonArray ?: return Pair(null, "No adaptiveFormats")
+                val extracted = mutableListOf<ExtractedAudioFormat>()
+                for (stream in adaptiveFormats) {
+                    val obj = stream.jsonObject
+                    val type = obj["type"]?.jsonPrimitive?.contentOrNull ?: ""
+                    if (!type.startsWith("audio/")) continue
+                    val streamUrl = obj["url"]?.jsonPrimitive?.contentOrNull ?: continue
+                    if (!isValidUrl(streamUrl)) continue
+                    val bitrate = obj["bitrate"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: 128000
+                    val cleanMime = type.substringBefore(";").trim()
+                    val codec = if (cleanMime.contains("webm")) "opus" else "aac"
+                    extracted.add(
+                        ExtractedAudioFormat(
+                            url = streamUrl,
+                            mimeType = cleanMime,
+                            bitrate = bitrate,
+                            durationMs = 0L,
+                            codec = codec
+                        )
+                    )
+                }
+                if (extracted.isNotEmpty()) {
+                    return Pair(buildMirrorResult(videoId, "invidious_proxy", extracted, preferredQuality), null)
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            LofiQLogger.d(LofiQLogger.Category.RESOLVER, "Invidious mirror $mirror failed for $videoId: ${e.message}")
+        }
+        return Pair(null, "Invidious mirror failed")
+    }
+
+    private fun buildMirrorResult(
+        videoId: String,
+        providerId: String,
+        extracted: List<ExtractedAudioFormat>,
+        preferredQuality: AudioQuality
+    ): ResolutionResult {
+        val selected = selectPreferredAudioFormat(extracted, preferredQuality)
+        return ResolutionResult(
+            songId = videoId,
+            streamUrl = selected.url,
+            mimeType = selected.mimeType,
+            durationMs = selected.durationMs,
+            bitrateKbps = selected.bitrate / 1000,
+            quality = preferredQuality,
+            providerId = providerId,
+            codec = selected.codec,
+            sampleRate = selected.sampleRate,
+            channels = selected.channels,
+            expiryEpochMs = extractExpiryFromUrl(selected.url),
+            isCacheable = true
+        )
     }
 
     private suspend fun extractViaInnerTubeWebRemix(
@@ -472,7 +435,7 @@ class YouTubeStreamExtractor @Inject constructor(
 
         authHeaders.forEach { (k, v) -> reqBuilder.header(k, v) }
 
-        val response = httpClient.newCall(reqBuilder.build()).execute()
+        val response = httpClient.newCall(reqBuilder.build()).awaitResponse()
         response.use { resp ->
             if (!resp.isSuccessful) return Pair(null, "HTTP ${resp.code}")
             val body = resp.body?.string() ?: return Pair(null, "Empty response body")
@@ -526,7 +489,7 @@ class YouTubeStreamExtractor @Inject constructor(
             }
         }
 
-        val response = httpClient.newCall(reqBuilder.build()).execute()
+        val response = httpClient.newCall(reqBuilder.build()).awaitResponse()
         response.use { resp ->
             if (!resp.isSuccessful) return Pair(null, "HTTP ${resp.code}")
             val body = resp.body?.string() ?: return Pair(null, "Empty response body")
@@ -569,7 +532,7 @@ class YouTubeStreamExtractor @Inject constructor(
             .header("User-Agent", "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip")
             .header("X-YouTube-Client-Name", "28")
 
-        val response = httpClient.newCall(reqBuilder.build()).execute()
+        val response = httpClient.newCall(reqBuilder.build()).awaitResponse()
         response.use { resp ->
             if (!resp.isSuccessful) return Pair(null, "HTTP ${resp.code}")
             val body = resp.body?.string() ?: return Pair(null, "Empty response body")
@@ -610,7 +573,7 @@ class YouTubeStreamExtractor @Inject constructor(
             .header("User-Agent", "com.google.android.apps.youtube.music/7.27.52 (Linux; U; Android 11) gzip")
             .header("X-YouTube-Client-Name", "21")
 
-        val response = httpClient.newCall(reqBuilder.build()).execute()
+        val response = httpClient.newCall(reqBuilder.build()).awaitResponse()
         response.use { resp ->
             if (!resp.isSuccessful) return Pair(null, "HTTP ${resp.code}")
             val body = resp.body?.string() ?: return Pair(null, "Empty response body")
@@ -652,7 +615,7 @@ class YouTubeStreamExtractor @Inject constructor(
             .header("X-YouTube-Client-Name", "3")
             .header("X-YouTube-Client-Version", "21.26.364")
 
-        val response = httpClient.newCall(reqBuilder.build()).execute()
+        val response = httpClient.newCall(reqBuilder.build()).awaitResponse()
         response.use { resp ->
             if (!resp.isSuccessful) return Pair(null, "HTTP ${resp.code}")
             val body = resp.body?.string() ?: return Pair(null, "Empty response body")
@@ -695,7 +658,7 @@ class YouTubeStreamExtractor @Inject constructor(
             .header("User-Agent", "com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 18_1_0 like Mac OS X;)")
             .header("X-YouTube-Client-Name", "5")
 
-        val response = httpClient.newCall(reqBuilder.build()).execute()
+        val response = httpClient.newCall(reqBuilder.build()).awaitResponse()
         response.use { resp ->
             if (!resp.isSuccessful) return Pair(null, "HTTP ${resp.code}")
             val body = resp.body?.string() ?: return Pair(null, "Empty response body")
@@ -734,7 +697,7 @@ class YouTubeStreamExtractor @Inject constructor(
             .header("User-Agent", "Mozilla/5.0 (SmartHub; SMART-TV; U; Linux/SmartTV)")
             .header("X-YouTube-Client-Name", "7")
 
-        val response = httpClient.newCall(reqBuilder.build()).execute()
+        val response = httpClient.newCall(reqBuilder.build()).awaitResponse()
         response.use { resp ->
             if (!resp.isSuccessful) return Pair(null, "HTTP ${resp.code}")
             val body = resp.body?.string() ?: return Pair(null, "Empty response body")
@@ -769,6 +732,7 @@ class YouTubeStreamExtractor @Inject constructor(
 
             // Inspect and filter all received formats
             var totalAudioFormats = 0
+            var cipherFailedThisResponse = false
             val validAudioStreams = mutableListOf<ExtractedAudioFormat>()
 
             for (item in allFormats) {
@@ -781,11 +745,14 @@ class YouTubeStreamExtractor @Inject constructor(
 
                 // Extract stream URL if legitimately available or decipher signatureCipher
                 var streamUrl = formatObj["url"]?.jsonPrimitive?.contentOrNull
-                if (streamUrl.isNullOrBlank() || !isValidUrl(streamUrl)) {
+                if ((streamUrl.isNullOrBlank() || !isValidUrl(streamUrl)) && !cipherFailedThisResponse) {
                     val cipher = formatObj["signatureCipher"]?.jsonPrimitive?.contentOrNull
                         ?: formatObj["cipher"]?.jsonPrimitive?.contentOrNull
                     if (!cipher.isNullOrBlank() && cipherDecipherer != null) {
                         streamUrl = cipherDecipherer.decipher(cipher)
+                        if (streamUrl.isNullOrBlank()) {
+                            cipherFailedThisResponse = true
+                        }
                     }
                 }
 
@@ -872,6 +839,8 @@ class YouTubeStreamExtractor @Inject constructor(
             )
 
             return Pair(result, null)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             LofiQLogger.e(LofiQLogger.Category.RESOLVER, "Error parsing player response: ${e.message}")
             return Pair(null, "Parsing error: ${e.message}")

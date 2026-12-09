@@ -116,7 +116,7 @@ fun SearchScreen(
     val detailState by viewModel.detailState.collectAsStateWithLifecycle()
     val currentSong by viewModel.playbackEngine.currentSongFlow.collectAsStateWithLifecycle()
     val isPlaying by viewModel.playbackEngine.isPlayingFlow.collectAsStateWithLifecycle()
-    val isLiquidGlass = LocalLiquidGlassEnabled.current
+    val isLiquidGlass = isLiquidGlassActive()
     val isPerfMode = LocalPerformanceModeEnabled.current
     val brandColor = LocalBrandColor.current
     val bottomScrollPadding = if (currentSong != null) 220.dp else 155.dp
@@ -396,11 +396,11 @@ fun SearchScreen(
                         Row(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(20.dp))
-                                .background(if (isLiquidGlass) LiquidGlassTokens.PillGlassFill else SurfaceElevated)
-                                .then(
-                                    if (isLiquidGlass) {
-                                        Modifier.border(LiquidGlassTokens.specularBorderStroke(0.20f), RoundedCornerShape(20.dp))
-                                    } else Modifier
+                                .background(if (isLiquidGlass) LiquidGlassTokens.PillGlassFill else LiquidGlassTokens.ClassicCard)
+                                .border(
+                                    if (isLiquidGlass) LiquidGlassTokens.specularBorderStroke(0.20f)
+                                    else androidx.compose.foundation.BorderStroke(0.75.dp, Color.White.copy(alpha = 0.12f)),
+                                    RoundedCornerShape(20.dp)
                                 )
                                 .clickable {
                                     haptics.play(Haptic.Tap)

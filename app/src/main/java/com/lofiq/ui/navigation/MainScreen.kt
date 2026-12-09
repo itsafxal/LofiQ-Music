@@ -72,6 +72,7 @@ import com.lofiq.ui.backdrop.backdrops.layerBackdrop
 import com.lofiq.ui.backdrop.backdrops.rememberLayerBackdrop
 import com.lofiq.ui.components.AmbientAppAtmosphere
 import com.lofiq.ui.components.LocalSongContextMenu
+import com.lofiq.ui.components.LocalTrackDownloadManager
 import com.lofiq.ui.components.SongContextMenuSheet
 import com.lofiq.playback.engine.PlaybackEngine
 import com.lofiq.feature.sync.ListenTogetherBottomSheet
@@ -181,6 +182,7 @@ fun MainScreen(
     var updateInfo by remember { mutableStateOf<com.lofiq.core.update.UpdateInfo?>(null) }
     var isDownloadingUpdate by remember { mutableStateOf(false) }
     var updateDownloadProgress by remember { mutableFloatStateOf(0f) }
+    var isUpdateDialogVisible by remember { mutableStateOf(false) }
     val playbackErrorSnackbarHostState = remember { SnackbarHostState() }
 
     LaunchedEffect(playbackEngine) {
@@ -225,14 +227,53 @@ fun MainScreen(
         }
     }
 
+    var lastUpdateCheckMs by remember { mutableStateOf(0L) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+
     LaunchedEffect(Unit) {
         if (appUpdateManager != null) {
-            val result = appUpdateManager.checkForUpdate(context)
+            lastUpdateCheckMs = System.currentTimeMillis()
+            val result = appUpdateManager.checkForUpdateAndNotify(context)
             result.onSuccess { info ->
                 if (info.hasUpdate && appUpdateManager.shouldPromptAutomaticUpdate(context, info)) {
                     updateInfo = info
-                    appUpdateManager.dismissUpdateNotification(context)
                 }
+            }
+        }
+    }
+
+    // Re-check for updates on foreground return (debounced 5 min) so running instances detect new releases promptly
+    DisposableEffect(lifecycleOwner, appUpdateManager) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME && appUpdateManager != null) {
+                val now = System.currentTimeMillis()
+                if (now - lastUpdateCheckMs >= 5 * 60 * 1000L) {
+                    lastUpdateCheckMs = now
+                    coroutineScope.launch {
+                        appUpdateManager.checkForUpdateAndNotify(context).onSuccess { info ->
+                            if (info.hasUpdate &&
+                                updateInfo == null &&
+                                appUpdateManager.shouldPromptAutomaticUpdate(context, info, isResumeCheck = true)
+                            ) {
+                                updateInfo = info
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    // Surface live FCM / background worker update detections immediately while app is open
+    val liveDetectedUpdate by (appUpdateManager?.liveUpdateFlow?.collectAsStateWithLifecycle()
+        ?: remember { mutableStateOf(null) })
+    LaunchedEffect(liveDetectedUpdate) {
+        val detected = liveDetectedUpdate
+        if (detected != null && detected.hasUpdate && appUpdateManager != null && updateInfo == null) {
+            if (appUpdateManager.shouldPromptAutomaticUpdate(context, detected, isResumeCheck = true)) {
+                updateInfo = detected
             }
         }
     }
@@ -334,7 +375,6 @@ fun MainScreen(
         }
     }
 
-    val lifecycleOwner = LocalLifecycleOwner.current
     var isAppForegroundStarted by remember(lifecycleOwner) {
         mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
     }
@@ -431,6 +471,7 @@ fun MainScreen(
         LocalReducedMotionEnabled provides isReducedMotion,
         LocalAppBackdrop provides appBackdrop,
         LocalSongContextMenu provides { song -> contextMenuSong = song },
+        LocalTrackDownloadManager provides downloadManager,
         LocalAdaptiveNavController provides adaptiveNavController,
         com.lofiq.ui.components.LocalBufferingInteractionReporter provides { reason ->
             bufferingOverlayController.onTransientInteraction(reason)
@@ -470,11 +511,26 @@ fun MainScreen(
         }
         val showCenteredRhythmPulse = bufferingUiState.showCenteredPulse && !isOnboardingVisible
         val supportsRenderEffectBlur = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S
-        val targetBufferingBlur = com.lofiq.ui.components.computeBufferingBlurTargetDp(
+        val bufferingBlurTarget = com.lofiq.ui.components.computeBufferingBlurTargetDp(
             isBuffering = showCenteredRhythmPulse,
             supportsRenderEffectBlur = supportsRenderEffectBlur,
             reduceMotion = effectivePerformanceMode || isReducedMotion
         )
+        val updateModalBlurTarget = if (
+            isUpdateDialogVisible &&
+            !effectivePerformanceMode &&
+            !isReducedMotion &&
+            supportsRenderEffectBlur
+        ) {
+            12.dp
+        } else {
+            0.dp
+        }
+        val targetBufferingBlur = if (updateModalBlurTarget > bufferingBlurTarget) {
+            updateModalBlurTarget
+        } else {
+            bufferingBlurTarget
+        }
         val animatedBufferingBlurState = animateDpAsState(
             targetValue = targetBufferingBlur,
             animationSpec = tween(durationMillis = if (targetBufferingBlur > 0.dp) 260 else 150),
@@ -670,7 +726,9 @@ fun MainScreen(
                     onNavigateToLocalMusic = { navController.navigate("local_music") },
                     onNavigateToAppearance = { navController.navigate("app_icon_theme") },
                     onNavigateToDeveloper = { navController.navigate("developer") },
-                    hasActiveSong = currentSong != null
+                    hasActiveSong = currentSong != null,
+                    viewModel = settingsViewModel,
+                    renderUpdateDialog = false
                 )
             }
             composable("explore") {
@@ -699,7 +757,9 @@ fun MainScreen(
                     onNavigateToSeekbarStyle = { navController.navigate("seekbar_style") },
                     onNavigateToMusicPreferences = { navController.navigate("music_preferences") },
                     onNavigateToDeveloper = { navController.navigate("developer") },
-                    hasActiveSong = currentSong != null
+                    hasActiveSong = currentSong != null,
+                    viewModel = settingsViewModel,
+                    renderUpdateDialog = false
                 )
             }
             composable("music_preferences") {
@@ -883,206 +943,56 @@ fun MainScreen(
             )
         }
 
-        // Automated In-App Update Prompt Dialog on App Launch (Liquid Glass Modal)
-        if (updateInfo != null) {
-            val update = updateInfo!!
-            GlassDialog(
-                onDismissRequest = {
-                    if (!isDownloadingUpdate) {
+        // Unified Official Black Liquid Glass In-App Update Dialog Host (Launch + Settings/Profile checks)
+        GlobalUpdateDialogHost(
+            launchUpdateInfo = updateInfo,
+            isLaunchDownloading = isDownloadingUpdate,
+            launchDownloadProgress = updateDownloadProgress,
+            isPlaying = isPlaying,
+            accentColor = settingsState.activeBrandColor,
+            appUpdateManager = appUpdateManager,
+            settingsViewModel = settingsViewModel,
+            onVisibilityChanged = { visible -> isUpdateDialogVisible = visible },
+            onStartLaunchDownload = { update ->
+                if (appUpdateManager != null) {
+                    val isPlayStore = appUpdateManager.isInstalledViaGooglePlay(context)
+                    if (isPlayStore) {
+                        appUpdateManager.openGooglePlayStore(context)
                         updateInfo = null
-                    }
-                },
-                icon = Icons.Rounded.CloudDownload,
-                title = "New Update Available!",
-                confirmButton = {
-                    val confirmContentColor = if (settingsState.activeBrandColor.luminance() > 0.5f) Color.Black else Color.White
-                    val isPlayStore = appUpdateManager?.isInstalledViaGooglePlay(context) == true
-
-                    GlassButton(
-                        onClick = {
-                            if (appUpdateManager != null) {
-                                if (isPlayStore) {
-                                    appUpdateManager.openGooglePlayStore(context)
-                                    updateInfo = null
-                                } else {
-                                    isDownloadingUpdate = true
-                                    updateDownloadProgress = 0f
-                                    coroutineScope.launch {
-                                        val result = appUpdateManager.downloadApk(
-                                            context = context,
-                                            apkUrl = update.apkUrl,
-                                            expectedChecksum = update.checksum,
-                                            endpointType = update.resolvedEndpoint
-                                        ) { progress ->
-                                            updateDownloadProgress = progress
-                                        }
-                                        result.onSuccess { file ->
-                                            isDownloadingUpdate = false
-                                            updateInfo = null
-                                            appUpdateManager.dismissUpdateNotification(context)
-                                            appUpdateManager.clearDismissedUpdate(context)
-                                            appUpdateManager.installApk(context, file).onFailure { err ->
-                                                Toast.makeText(context, err.message ?: "Installation aborted", Toast.LENGTH_LONG).show()
-                                            }
-                                        }.onFailure {
-                                            isDownloadingUpdate = false
-                                            Toast.makeText(context, "Download failed: ${it.message}", Toast.LENGTH_LONG).show()
-                                        }
-                                    }
-                                }
+                    } else {
+                        isDownloadingUpdate = true
+                        updateDownloadProgress = 0f
+                        coroutineScope.launch {
+                            val result = appUpdateManager.downloadApk(
+                                context = context,
+                                apkUrl = update.apkUrl,
+                                expectedChecksum = update.checksum,
+                                endpointType = update.resolvedEndpoint
+                            ) { progress ->
+                                updateDownloadProgress = progress
                             }
-                        },
-                        enabled = !isDownloadingUpdate,
-                        isPrimary = true,
-                        accentColor = settingsState.activeBrandColor,
-                        modifier = Modifier.height(42.dp)
-                    ) {
-                        if (isDownloadingUpdate) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(18.dp),
-                                strokeWidth = 2.dp,
-                                color = confirmContentColor
-                            )
-                        } else {
-                            Icon(
-                                imageVector = Icons.Rounded.CloudDownload,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp),
-                                tint = confirmContentColor
-                            )
-                        }
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = if (isDownloadingUpdate) "Downloading..." else if (isPlayStore) "Update on Play Store" else "Update Now",
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 13.5.sp,
-                            color = confirmContentColor
-                        )
-                    }
-                },
-                dismissButton = if (!isDownloadingUpdate) {
-                    {
-                        GlassButton(
-                            onClick = {
-                                appUpdateManager?.markUpdateDismissed(context, update.versionName)
+                            result.onSuccess { file ->
+                                isDownloadingUpdate = false
                                 updateInfo = null
-                            },
-                            preset = GlassPreset.SUBTLE,
-                            modifier = Modifier.height(42.dp)
-                        ) {
-                            Text(
-                                text = "Later",
-                                fontWeight = FontWeight.SemiBold,
-                                fontSize = 13.5.sp,
-                                color = TextSecondary
-                            )
-                        }
-                    }
-                } else null
-            ) {
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column {
-                            Text(
-                                text = "LofiQ v${update.versionName}",
-                                color = TextPrimary,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 15.sp
-                            )
-                            Text(
-                                text = "Current: ${com.lofiq.core.common.AppVersionProvider.resolveVersion(context).displayVersion} • Size: ${update.apkSize.ifBlank { "Unknown" }}",
-                                color = TextSecondary,
-                                fontSize = 12.sp
-                            )
-                        }
-                        if (update.releaseDate.isNotBlank()) {
-                            Text(
-                                text = update.releaseDate,
-                                color = TextSecondary,
-                                fontSize = 12.sp
-                            )
-                        }
-                    }
-
-                    if (isPlaying) {
-                        Spacer(modifier = Modifier.height(10.dp))
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .background(Color(0xFF8B5CF6).copy(alpha = 0.15f), RoundedCornerShape(8.dp))
-                                .padding(horizontal = 10.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = "ℹ️ Active music playback will pause when installing this update.",
-                                color = TextSecondary,
-                                fontSize = 11.5.sp
-                            )
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(12.dp))
-                    Text(
-                        text = "What's New:",
-                        color = AccentWhite,
-                        fontWeight = FontWeight.SemiBold,
-                        fontSize = 13.sp
-                    )
-                    Spacer(modifier = Modifier.height(6.dp))
-
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(max = 200.dp)
-                            .verticalScroll(rememberScrollState())
-                    ) {
-                        update.releaseNotes.forEach { note ->
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(vertical = 3.dp)
-                            ) {
-                                Text(
-                                    text = "•",
-                                    color = settingsState.activeBrandColor,
-                                    fontWeight = FontWeight.Bold,
-                                    modifier = Modifier.padding(end = 8.dp)
-                                )
-                                Text(
-                                    text = note,
-                                    color = TextSecondary,
-                                    fontSize = 13.sp,
-                                    lineHeight = 18.sp
-                                )
+                                appUpdateManager.dismissUpdateNotification(context)
+                                appUpdateManager.clearDismissedUpdate(context)
+                                appUpdateManager.installApk(context, file).onFailure { err ->
+                                    Toast.makeText(context, err.message ?: "Installation aborted", Toast.LENGTH_LONG).show()
+                                }
+                            }.onFailure {
+                                isDownloadingUpdate = false
+                                Toast.makeText(context, "Download failed: ${it.message}", Toast.LENGTH_LONG).show()
                             }
                         }
-                    }
-
-                    if (isDownloadingUpdate) {
-                        Spacer(modifier = Modifier.height(16.dp))
-                        LinearProgressIndicator(
-                            progress = { updateDownloadProgress },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(6.dp)
-                                .clip(RoundedCornerShape(3.dp)),
-                            color = settingsState.activeBrandColor,
-                            trackColor = Color.White.copy(alpha = 0.12f)
-                        )
-                        Spacer(modifier = Modifier.height(6.dp))
-                        Text(
-                            text = "Downloading update... ${(updateDownloadProgress * 100).toInt()}%",
-                            color = TextSecondary,
-                            fontSize = 12.sp
-                        )
                     }
                 }
+            },
+            onDismissLaunchUpdate = { update ->
+                appUpdateManager?.markUpdateDismissed(context, update.versionName, update.versionCode)
+                appUpdateManager?.clearLiveUpdatePrompt()
+                updateInfo = null
             }
-        }
+        )
 
         // Global Celebration Pop-up when Background Playlist Import Completes
         if (completedImport != null) {
@@ -1591,4 +1501,58 @@ private fun AdaptiveBottomControlsOverlay(
             }
         }
     }
+}
+
+@Composable
+private fun GlobalUpdateDialogHost(
+    launchUpdateInfo: com.lofiq.core.update.UpdateInfo?,
+    isLaunchDownloading: Boolean,
+    launchDownloadProgress: Float,
+    isPlaying: Boolean,
+    accentColor: Color,
+    appUpdateManager: com.lofiq.core.update.AppUpdateManager?,
+    settingsViewModel: com.lofiq.feature.settings.SettingsViewModel,
+    onVisibilityChanged: (Boolean) -> Unit,
+    onStartLaunchDownload: (com.lofiq.core.update.UpdateInfo) -> Unit,
+    onDismissLaunchUpdate: (com.lofiq.core.update.UpdateInfo) -> Unit
+) {
+    val context = LocalContext.current
+    val settingsState by settingsViewModel.uiState.collectAsStateWithLifecycle()
+
+    val isLaunchActive = launchUpdateInfo != null
+    val activeInfo = launchUpdateInfo ?: settingsState.updateInfo
+    val activeDownloading = if (isLaunchActive) isLaunchDownloading else settingsState.isDownloadingUpdate
+    val activeProgress = if (isLaunchActive) launchDownloadProgress else settingsState.downloadProgress
+    val isPlayStore = appUpdateManager?.isInstalledViaGooglePlay(context) == true
+
+    LaunchedEffect(activeInfo != null) {
+        onVisibilityChanged(activeInfo != null)
+    }
+
+    com.lofiq.ui.components.UpdateAvailableDialog(
+        updateInfo = activeInfo,
+        isDownloading = activeDownloading,
+        downloadProgress = activeProgress,
+        isPlaybackPlaying = isPlaying,
+        isPlayStoreInstall = isPlayStore,
+        accentColor = accentColor,
+        useHostOverlay = true,
+        onUpdateClick = { update ->
+            if (isLaunchActive) {
+                onStartLaunchDownload(update)
+            } else if (isPlayStore) {
+                appUpdateManager?.openGooglePlayStore(context)
+                settingsViewModel.dismissUpdateDialog()
+            } else {
+                settingsViewModel.downloadAndInstallUpdate(context, update)
+            }
+        },
+        onDismiss = {
+            if (isLaunchActive) {
+                launchUpdateInfo?.let(onDismissLaunchUpdate)
+            } else {
+                settingsViewModel.dismissUpdateDialog()
+            }
+        }
+    )
 }

@@ -39,21 +39,10 @@ class TrackDownloadWorker(
             )
             val manager = entryPoint.trackDownloadManager()
 
+            var lastReportedCount = manager.activeAndQueuedCount().coerceAtLeast(1)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 runCatching {
-                    val notification = manager.notificationHelper.buildForegroundSummaryNotification(
-                        activeCount = manager.activeAndQueuedCount().coerceAtLeast(1)
-                    )
-                    val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                        ForegroundInfo(
-                            FOREGROUND_NOTIFICATION_ID,
-                            notification,
-                            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-                        )
-                    } else {
-                        ForegroundInfo(FOREGROUND_NOTIFICATION_ID, notification)
-                    }
-                    setForeground(info)
+                    setForeground(buildForegroundInfo(manager, lastReportedCount))
                 }
             }
 
@@ -64,11 +53,38 @@ class TrackDownloadWorker(
             while (!isStopped && manager.hasActiveDownloads() && waitIterations < 3600) {
                 delay(1_000L)
                 waitIterations++
+                val currentCount = manager.activeAndQueuedCount()
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                    currentCount > 0 &&
+                    currentCount != lastReportedCount &&
+                    waitIterations % 3 == 0
+                ) {
+                    lastReportedCount = currentCount
+                    runCatching { setForeground(buildForegroundInfo(manager, currentCount)) }
+                }
+                if (waitIterations % 5 == 0 && manager.hasUnscheduledQueuedDownloads()) {
+                    manager.drainQueueFromWorker()
+                }
             }
             Result.success()
         } catch (e: Exception) {
             LofiQLogger.w(LofiQLogger.Category.PLAYBACK, "[DOWNLOAD_WORKER] Background worker interrupted: ${e.message}")
             Result.retry()
+        }
+    }
+
+    private fun buildForegroundInfo(manager: TrackDownloadManager, activeCount: Int): ForegroundInfo {
+        val notification = manager.notificationHelper.buildForegroundSummaryNotification(
+            activeCount = activeCount.coerceAtLeast(1)
+        )
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            ForegroundInfo(
+                FOREGROUND_NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            )
+        } else {
+            ForegroundInfo(FOREGROUND_NOTIFICATION_ID, notification)
         }
     }
 

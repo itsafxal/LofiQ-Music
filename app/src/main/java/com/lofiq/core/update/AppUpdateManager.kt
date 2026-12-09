@@ -25,11 +25,15 @@ import com.lofiq.MainActivity
 import com.lofiq.R
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.CacheControl
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import org.json.JSONException
 import org.json.JSONObject
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
@@ -114,6 +118,13 @@ class SanitizedUpdateException(message: String, cause: Throwable? = null) : Exce
 class AppUpdateManager @Inject constructor(
     private val okHttpClient: OkHttpClient
 ) {
+    private val _liveUpdateFlow = MutableStateFlow<UpdateInfo?>(null)
+    val liveUpdateFlow: StateFlow<UpdateInfo?> = _liveUpdateFlow.asStateFlow()
+
+    fun clearLiveUpdatePrompt() {
+        _liveUpdateFlow.value = null
+    }
+
     companion object {
         private const val TAG = "AppUpdateManager"
         const val UPDATE_CHANNEL_ID = "lofiq_app_updates"
@@ -121,6 +132,8 @@ class AppUpdateManager @Inject constructor(
         const val EXTRA_SHOW_UPDATE = "extra_show_update"
         const val EXTRA_START_DOWNLOAD = "extra_start_download"
         const val WORK_NAME_PERIODIC_UPDATE = "lofiq_periodic_update_check"
+        const val TOPIC_UPDATES = "lofiq_updates"
+        const val TOPIC_ALL = "lofiq_all"
         private const val REQUEST_CODE_UPDATE = 4001
         private const val REQUEST_CODE_DOWNLOAD = 4002
 
@@ -540,6 +553,7 @@ class AppUpdateManager @Inject constructor(
         return try {
             val request = Request.Builder()
                 .url(appendNoCacheParam(endpoint.metadataUrl))
+                .cacheControl(CacheControl.FORCE_NETWORK)
                 .header("User-Agent", "LofiQ-Android/${BuildConfig.VERSION_NAME}")
                 .header("Cache-Control", "no-cache, no-store, must-revalidate")
                 .header("Pragma", "no-cache")
@@ -990,14 +1004,29 @@ class AppUpdateManager @Inject constructor(
         return digest.digest().joinToString("") { "%02x".format(it) }
     }
 
-    fun shouldPromptAutomaticUpdate(context: Context, info: UpdateInfo): Boolean {
-        return info.hasUpdate
+    fun shouldPromptAutomaticUpdate(
+        context: Context,
+        info: UpdateInfo,
+        isResumeCheck: Boolean = false
+    ): Boolean {
+        if (!info.hasUpdate) return false
+        if (!isResumeCheck) return true
+        val prefs = context.getSharedPreferences("lofiq_update_prefs", Context.MODE_PRIVATE)
+        val dismissedVersion = prefs.getString("dismissed_version", null)
+        val dismissedCode = prefs.getInt("dismissed_version_code", -1)
+        val dismissedAt = prefs.getLong("dismissed_timestamp", 0L)
+        val sameDismissed = dismissedVersion == info.versionName &&
+            (dismissedCode <= 0 || dismissedCode == info.versionCode)
+        if (!sameDismissed) return true
+        // Suppress automatic resume re-prompt for 6 hours after "Later" tap (cold launch & 24h reminder still apply)
+        return (System.currentTimeMillis() - dismissedAt) >= TimeUnit.HOURS.toMillis(6)
     }
 
-    fun markUpdateDismissed(context: Context, versionName: String) {
+    fun markUpdateDismissed(context: Context, versionName: String, versionCode: Int = -1) {
         val prefs = context.getSharedPreferences("lofiq_update_prefs", Context.MODE_PRIVATE)
         prefs.edit()
             .putString("dismissed_version", versionName)
+            .putInt("dismissed_version_code", versionCode)
             .putLong("dismissed_timestamp", System.currentTimeMillis())
             .apply()
     }
@@ -1006,10 +1035,11 @@ class AppUpdateManager @Inject constructor(
         if (!info.hasUpdate) return false
         val prefs = context.getSharedPreferences("lofiq_update_prefs", Context.MODE_PRIVATE)
         val lastNotifiedVersion = prefs.getString("last_notified_version", null)
+        val lastNotifiedCode = prefs.getInt("last_notified_version_code", -1)
         val lastNotifiedTime = prefs.getLong("last_notified_timestamp", 0L)
         val now = System.currentTimeMillis()
 
-        if (lastNotifiedVersion != info.versionName) {
+        if (lastNotifiedVersion != info.versionName || (lastNotifiedCode > 0 && info.versionCode > lastNotifiedCode)) {
             return true
         }
 
@@ -1065,12 +1095,15 @@ class AppUpdateManager @Inject constructor(
         val result = checkForUpdate(context = context)
         result.onSuccess { info ->
             if (info.hasUpdate) {
-                val isForeground = com.lofiq.LofiQApp.isAppInForeground
-                if (!isForeground && shouldNotifyUpdate(context, info)) {
-                    showUpdateAvailableNotification(context, info)
-                    markNotificationShown(context, info)
+                _liveUpdateFlow.value = info
+                if (shouldNotifyUpdate(context, info)) {
+                    val posted = showUpdateAvailableNotification(context, info)
+                    if (posted) {
+                        markNotificationShown(context, info)
+                    }
                 }
             } else {
+                _liveUpdateFlow.value = null
                 dismissUpdateNotification(context)
                 clearDismissedUpdate(context)
             }
@@ -1103,8 +1136,8 @@ class AppUpdateManager @Inject constructor(
         }
     }
 
-    fun showUpdateAvailableNotification(context: Context, info: UpdateInfo) {
-        if (!info.hasUpdate) return
+    fun showUpdateAvailableNotification(context: Context, info: UpdateInfo): Boolean {
+        if (!info.hasUpdate) return false
 
         createUpdateNotificationChannel(context)
 
@@ -1115,11 +1148,12 @@ class AppUpdateManager @Inject constructor(
                 ) != PackageManager.PERMISSION_GRANTED
             ) {
                 Log.w(TAG, "Cannot show update notification: POST_NOTIFICATIONS permission not granted")
-                return
+                return false
             }
         }
 
-        val notificationManager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+        val notificationManager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            ?: return false
 
         val openIntent = (context.packageManager.getLaunchIntentForPackage(context.packageName) ?: Intent(context, MainActivity::class.java)).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -1147,6 +1181,7 @@ class AppUpdateManager @Inject constructor(
         val laterIntent = Intent(context, UpdateNotificationReceiver::class.java).apply {
             action = UpdateNotificationReceiver.ACTION_DISMISS
             putExtra(UpdateNotificationReceiver.EXTRA_VERSION, info.versionName)
+            putExtra(UpdateNotificationReceiver.EXTRA_VERSION_CODE, info.versionCode)
         }
         val laterPendingIntent = PendingIntent.getBroadcast(
             context,
@@ -1155,20 +1190,29 @@ class AppUpdateManager @Inject constructor(
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val title = "LofiQ Music Update Available"
-        val contentText = "A new version of LofiQ Music is ready. Tap to view the improvements and install."
-
-        val bigText = buildString {
-            append("A new version of LofiQ Music is ready. Tap to view the improvements and install.")
-            if (info.releaseNotes.isNotEmpty()) {
-                append("\n\nWhat's new in v${info.versionName}:\n")
-                info.releaseNotes.take(4).forEach { note ->
-                    val cleanNote = note.trimStart { it == '•' || it == '-' || it == '*' || it.isWhitespace() }
-                    append("• $cleanNote\n")
-                }
+        val installed = runCatching { com.lofiq.core.common.AppVersionProvider.resolveVersion(context) }.getOrNull()
+        val title = "LofiQ v${info.versionName} Available"
+        val contentText = buildString {
+            if (installed != null && installed.versionName.isNotBlank()) {
+                append("v").append(installed.versionName).append(" → v").append(info.versionName)
+            } else {
+                append("Version v").append(info.versionName).append(" is ready to install")
             }
             if (info.apkSize.isNotBlank()) {
-                append("\nDownload size: ${info.apkSize}")
+                append(" • ").append(info.apkSize)
+            }
+        }
+
+        val bigText = buildString {
+            append(contentText)
+            if (info.releaseNotes.isNotEmpty()) {
+                append("\n\nWhat's New:")
+                info.releaseNotes.take(4).forEach { note ->
+                    val cleanNote = note.trimStart { it == '•' || it == '-' || it == '*' || it.isWhitespace() }
+                    if (cleanNote.isNotBlank()) {
+                        append("\n• ").append(cleanNote)
+                    }
+                }
             }
         }.trim()
 
@@ -1177,18 +1221,20 @@ class AppUpdateManager @Inject constructor(
         }.getOrNull()
 
         val notification = NotificationCompat.Builder(context, UPDATE_CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.stat_sys_download_done)
+            .setSmallIcon(R.drawable.ic_widget_music_note)
             .apply {
                 if (largeIcon != null) {
                     setLargeIcon(largeIcon)
                 }
             }
+            .setSubText("App Update")
             .setContentTitle(title)
             .setContentText(contentText)
             .setStyle(NotificationCompat.BigTextStyle().bigText(bigText))
             .setContentIntent(contentPendingIntent)
             .setDeleteIntent(laterPendingIntent)
             .setAutoCancel(true)
+            .setOnlyAlertOnce(false)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setCategory(NotificationCompat.CATEGORY_STATUS)
@@ -1206,11 +1252,13 @@ class AppUpdateManager @Inject constructor(
             )
             .build()
 
-        try {
+        return try {
             notificationManager.notify(UPDATE_NOTIFICATION_ID, notification)
-            Log.i(TAG, "Update notification displayed for version ${info.versionName}")
+            Log.i(TAG, "Update notification displayed for version ${info.versionName} (Build ${info.versionCode})")
+            true
         } catch (e: Exception) {
             Log.e(TAG, "Failed posting update notification: ${e.message}")
+            false
         }
     }
 

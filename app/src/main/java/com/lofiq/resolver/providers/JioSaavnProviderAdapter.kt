@@ -10,6 +10,7 @@ import com.lofiq.resolver.core.ResolveRequest
 import com.lofiq.resolver.core.ResolutionResult
 import com.lofiq.resolver.core.ResolverException
 import com.lofiq.resolver.core.TrackIdentityMatcher
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withContext
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -135,12 +136,14 @@ class JioSaavnProviderAdapter @Inject constructor(
             if (cleanArtist.isNotBlank()) add("$cleanArtist $cleanTitle".trim())
             add(cleanTitle)
             add(request.songTitle)
-        }.filter { it.isNotBlank() }.distinct().take(3)
+        }.filter { it.isNotBlank() }.distinct().take(2)
 
         for (query in queries) {
             val results = try {
                 jioSaavnClient.searchSongs(query, limit = 5)
-            } catch (e: Exception) {
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
                 emptyList()
             }
 

@@ -366,14 +366,14 @@ fun QueueContent(
                         .background(
                             Brush.verticalGradient(
                                 colors = listOf(
-                                    Color.Black.copy(alpha = if (isLiquidGlass) 0.24f else 0.42f),
-                                    Color.Black.copy(alpha = if (isLiquidGlass) 0.34f else 0.54f)
+                                    Color.Black.copy(alpha = if (isLiquidGlass) 0.24f else 0.72f),
+                                    Color.Black.copy(alpha = if (isLiquidGlass) 0.34f else 0.78f)
                                 )
                             )
                         )
                         .border(
                             width = 0.75.dp,
-                            color = Color.White.copy(alpha = if (isLiquidGlass) 0.16f else 0.12f),
+                            color = Color.White.copy(alpha = if (isLiquidGlass) 0.16f else 0.14f),
                             shape = containerShape
                         )
                 } else {
@@ -387,11 +387,12 @@ fun QueueContent(
             modifier = Modifier
                 .fillMaxWidth()
                 .then(if (isImmersiveMode) Modifier.fillMaxSize() else Modifier)
-                .then(if (!isImmersiveMode || isContentExpanded) Modifier.navigationBarsPadding() else Modifier)
-                .padding(bottom = 16.dp),
+                .then(if (!isImmersiveMode || isContentExpanded) Modifier.navigationBarsPadding() else Modifier),
             contentPadding = PaddingValues(
-                horizontal = if (isImmersiveMode) 16.dp else 20.dp,
-                vertical = if (isImmersiveMode) 12.dp else 4.dp
+                start = if (isImmersiveMode) 16.dp else 20.dp,
+                end = if (isImmersiveMode) 16.dp else 20.dp,
+                top = if (isImmersiveMode) 12.dp else 4.dp,
+                bottom = if (isImmersiveMode) 16.dp else 24.dp
             )
         ) {
             // Top Sheet Title & Actions

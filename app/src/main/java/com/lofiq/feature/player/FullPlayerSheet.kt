@@ -495,6 +495,8 @@ fun FullPlayerSheet(
                     AsyncImage(
                         model = ImageRequest.Builder(LocalContext.current)
                             .data(targetUrl)
+                            .size(720, 720)
+                            .precision(coil.size.Precision.INEXACT)
                             .crossfade(250)
                             .build(),
                         contentDescription = "Artwork for ${currentSong.title}",
@@ -749,6 +751,8 @@ fun FullPlayerSheet(
                                                         AsyncImage(
                                                             model = ImageRequest.Builder(LocalContext.current)
                                                                 .data(targetUrl.ifBlank { com.lofiq.R.drawable.app_logo })
+                                                                .size(720, 720)
+                                                                .precision(coil.size.Precision.INEXACT)
                                                                 .crossfade(250)
                                                                 .error(com.lofiq.R.drawable.app_logo)
                                                                 .fallback(com.lofiq.R.drawable.app_logo)
@@ -803,6 +807,8 @@ fun FullPlayerSheet(
                                                     AsyncImage(
                                                         model = ImageRequest.Builder(LocalContext.current)
                                                             .data(targetUrl.ifBlank { com.lofiq.R.drawable.app_logo })
+                                                            .size(720, 720)
+                                                            .precision(coil.size.Precision.INEXACT)
                                                             .crossfade(true)
                                                             .error(com.lofiq.R.drawable.app_logo)
                                                             .fallback(com.lofiq.R.drawable.app_logo)
@@ -918,11 +924,15 @@ fun FullPlayerSheet(
                             ),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.basicMarquee(
-                                iterations = if (playerState.isPlaying && !hasModalOverlay) Int.MAX_VALUE else 0,
-                                repeatDelayMillis = 2200,
-                                velocity = 28.dp
-                            )
+                            modifier = if (reduceMotion || presentation.isOverlayContentActive || !playerState.isPlaying || hasModalOverlay) {
+                                Modifier
+                            } else {
+                                Modifier.basicMarquee(
+                                    iterations = Int.MAX_VALUE,
+                                    repeatDelayMillis = 2200,
+                                    velocity = 28.dp
+                                )
+                            }
                         )
                         Spacer(modifier = Modifier.height(3.dp))
                         Text(

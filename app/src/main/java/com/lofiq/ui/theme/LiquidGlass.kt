@@ -164,7 +164,7 @@ internal fun resolveLiquidGlassRenderSpec(
             resolutionScale = 1f,
             useLensRefraction = false,
             useDirectionalHighlight = false,
-            surfaceTintAlpha = 0.96f,
+            surfaceTintAlpha = 1.0f,
             vibrancySaturation = 1f
         )
     }
@@ -226,10 +226,10 @@ object LiquidGlassTokens {
     val OpticalLightSurfaceBase = Color(0xFFFAFAFA)
 
     // Classic Fills (Opaque / Solid dark theme for Performance Mode)
-    val ClassicSurface = Color(0xFF141418)
-    val ClassicSurfaceElevated = Color(0xFF1C1C20)
-    val ClassicCard = Color(0xFF16161A)
-    val ClassicBorderColor = Color.White.copy(alpha = 0.08f)
+    val ClassicSurface = Color(0xFF141419)
+    val ClassicSurfaceElevated = Color(0xFF1C1C23)
+    val ClassicCard = Color(0xFF16161C)
+    val ClassicBorderColor = Color.White.copy(alpha = 0.12f)
 
     /**
      * Top-down specular reflection border gradient - the signature hallmark of iOS fluid glass.
