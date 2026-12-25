@@ -312,6 +312,7 @@ fun FullPlayerSheet(
     val isReducedMotion = LocalReducedMotionEnabled.current
     val reduceMotion = isPerfMode || isReducedMotion
     val brandColor = LocalBrandColor.current
+    val festiveTheme = com.lofiq.core.theme.LocalFestiveTheme.current
     val activeGlowColor = extractedPalette?.vibrant ?: brandColor
     LaunchedEffect(activeGlowColor) {
         onActiveAccentColorChange?.invoke(activeGlowColor)
@@ -531,6 +532,14 @@ fun FullPlayerSheet(
             }
         }
 
+        // Subtle Seasonal / Festive Atmosphere Overlay Inside Full Player (visible above both artwork modes)
+        com.lofiq.ui.components.FestiveAtmosphereOverlay(
+            festiveTheme = festiveTheme,
+            isActive = !presentation.isOverlayContentActive,
+            glowAlphaScale = 0.55f,
+            particleAlphaScale = 0.85f
+        )
+
         // =========================================================================
         // LAYER 3: Top Status Bar & Header Scrim (Ensures Legibility Over Bright Art)
         // =========================================================================
@@ -603,16 +612,33 @@ fun FullPlayerSheet(
                         .weight(1f)
                         .padding(horizontal = 8.dp)
                 ) {
-                    Text(
-                        text = "NOW PLAYING",
-                        style = MaterialTheme.typography.labelSmall.copy(
-                            fontFamily = FontFamily.SansSerif,
-                            color = Color.White.copy(alpha = 0.85f),
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = 1.2.sp
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        if (festiveTheme.isActive) {
+                            com.lofiq.ui.components.FestiveMiniEmblem(
+                                festiveTheme = festiveTheme,
+                                modifier = Modifier.size(11.dp)
+                            )
+                        }
+                        Text(
+                            text = "NOW PLAYING",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFamily = FontFamily.SansSerif,
+                                color = Color.White.copy(alpha = 0.85f),
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 1.2.sp
+                            )
                         )
-                    )
+                        if (festiveTheme.isActive) {
+                            com.lofiq.ui.components.FestiveMiniEmblem(
+                                festiveTheme = festiveTheme,
+                                modifier = Modifier.size(11.dp)
+                            )
+                        }
+                    }
                     Text(
                         text = if (currentSong.album.isNotBlank()) currentSong.album else "Search",
                         style = MaterialTheme.typography.labelMedium.copy(

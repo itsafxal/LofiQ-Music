@@ -36,6 +36,7 @@ class LofiQFirebaseMessagingService : FirebaseMessagingService() {
         fun homeFeedCacheManager(): HomeFeedCacheManager
         fun appUpdateManager(): AppUpdateManager
         fun secureCredentialStore(): SecureCredentialStore
+        fun festiveThemeManager(): com.lofiq.core.theme.FestiveThemeManager
     }
 
     private fun getEntryPoint(): FcmEntryPoint {
@@ -109,6 +110,13 @@ class LofiQFirebaseMessagingService : FirebaseMessagingService() {
                             // Allow brief edge-CDN propagation window if push arrived seconds after deploy
                             delay(2_500L)
                             entryPoint.appUpdateManager().checkForUpdateAndNotify(applicationContext)
+                        }
+                    }
+
+                    "refresh_theme", "festive_theme", "festive_wish" -> {
+                        val state = entryPoint.festiveThemeManager().fetchAndActivate(force = true)
+                        if (state.isActive) {
+                            entryPoint.festiveThemeManager().notifyCurrentWishIfEligible()
                         }
                     }
 

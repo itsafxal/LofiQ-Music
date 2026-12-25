@@ -68,6 +68,7 @@
 -keep class com.google.firebase.auth.** { *; }
 -keep class com.google.firebase.firestore.** { *; }
 -keep class com.google.firebase.messaging.** { *; }
+-keep class com.google.firebase.remoteconfig.** { *; }
 -keep class com.google.firebase.appcheck.** { *; }
 -keep class androidx.credentials.** { *; }
 -keep class com.google.android.libraries.identity.googleid.** { *; }

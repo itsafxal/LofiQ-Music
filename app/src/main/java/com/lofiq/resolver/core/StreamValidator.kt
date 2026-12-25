@@ -91,7 +91,7 @@ class StreamValidator @Inject constructor(
             url.contains("c=ANDROID_MUSIC") -> "com.google.android.apps.youtube.music/7.27.52 (Linux; U; Android 11) gzip"
             url.contains("c=ANDROID_TESTSUITE") -> "Google-YouTube-Internal-Testing-Suite"
             url.contains("c=ANDROID") -> "com.google.android.youtube/21.26.364 (Linux; U; Android 11) gzip"
-            url.contains("c=IOS") -> "com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 18_1_0 like Mac OS X;)"
+            url.contains("c=IOS") || url.contains("c=EgVo2aDSNQ") -> "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
             url.contains("c=WEB") || url.contains("c=WEB_REMIX") -> "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
             url.contains("googlevideo.com") -> "com.google.android.youtube/21.26.364 (Linux; U; Android 11) gzip"
             else -> "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36"

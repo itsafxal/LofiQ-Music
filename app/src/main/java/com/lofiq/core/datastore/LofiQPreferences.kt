@@ -70,6 +70,8 @@ class LofiQPreferences @Inject constructor(
         val DOWNLOAD_AUTO_RESUME = booleanPreferencesKey("download_auto_resume_v1")
         val LYRICS_TIMING_OFFSETS_JSON = stringPreferencesKey("lyrics_timing_offsets_v1")
         val LYRICS_TRANSLATION_LANGUAGE = stringPreferencesKey("lyrics_translation_lang_v1")
+        val FESTIVE_THEME_ENABLED = booleanPreferencesKey("festive_theme_enabled_v1")
+        val DISMISSED_FESTIVE_EVENT_ID = stringPreferencesKey("dismissed_festive_event_id_v1")
     }
 
     val crossfadeDurationSec: Flow<Int> = dataStore.data
@@ -174,6 +176,14 @@ class LofiQPreferences @Inject constructor(
             prefs[PreferencesKeys.PERFORMANCE_MODE_ENABLED]
                 ?: com.lofiq.core.common.DevicePerformanceManager.shouldDefaultToPerformanceMode(context)
         }
+
+    val festiveThemeEnabled: Flow<Boolean> = dataStore.data
+        .catch { emit(emptyPreferences()) }
+        .map { prefs -> prefs[PreferencesKeys.FESTIVE_THEME_ENABLED] ?: true }
+
+    val dismissedFestiveEventId: Flow<String?> = dataStore.data
+        .catch { emit(emptyPreferences()) }
+        .map { prefs -> prefs[PreferencesKeys.DISMISSED_FESTIVE_EVENT_ID] }
 
     val wasExplicitlyStopped: Flow<Boolean> = dataStore.data
         .catch { emit(emptyPreferences()) }
@@ -348,6 +358,22 @@ class LofiQPreferences @Inject constructor(
     suspend fun setPerformanceModeEnabled(enabled: Boolean) {
         dataStore.edit { prefs ->
             prefs[PreferencesKeys.PERFORMANCE_MODE_ENABLED] = enabled
+        }
+    }
+
+    suspend fun setFestiveThemeEnabled(enabled: Boolean) {
+        dataStore.edit { prefs ->
+            prefs[PreferencesKeys.FESTIVE_THEME_ENABLED] = enabled
+        }
+    }
+
+    suspend fun setDismissedFestiveEventId(eventId: String?) {
+        dataStore.edit { prefs ->
+            if (eventId.isNullOrBlank()) {
+                prefs.remove(PreferencesKeys.DISMISSED_FESTIVE_EVENT_ID)
+            } else {
+                prefs[PreferencesKeys.DISMISSED_FESTIVE_EVENT_ID] = eventId
+            }
         }
     }
 

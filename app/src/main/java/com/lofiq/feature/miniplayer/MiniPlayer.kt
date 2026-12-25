@@ -153,6 +153,7 @@ fun MiniPlayer(
     val isReducedMotion = LocalReducedMotionEnabled.current
     val reduceMotion = isPerfMode || isReducedMotion
     val brandColor = LocalBrandColor.current
+    val festiveTheme = com.lofiq.core.theme.LocalFestiveTheme.current
     val clampedCompact = compactFraction.coerceIn(0f, 1f)
 
     val miniPlayerInteractionSource = remember { MutableInteractionSource() }
@@ -210,11 +211,17 @@ fun MiniPlayer(
     val rowEndPadding = lerp(12.dp, 8.dp, clampedCompact)
     val minContainerHeight = lerp(62.dp, 64.dp, clampedCompact)
     val nextTrackVisibility = (1f - clampedCompact * 2.2f).coerceIn(0f, 1f)
-    val borderBrush = remember(isLiquidGlass) {
-        if (isLiquidGlass) {
-            LiquidGlassTokens.specularBorder(0.42f)
-        } else {
-            Brush.verticalGradient(
+    val borderBrush = remember(isLiquidGlass, festiveTheme.isActive, festiveTheme.primaryColor, festiveTheme.secondaryColor) {
+        when {
+            festiveTheme.isActive -> Brush.horizontalGradient(
+                colors = listOf(
+                    festiveTheme.primaryColor.copy(alpha = 0.48f),
+                    Color.White.copy(alpha = 0.34f),
+                    festiveTheme.secondaryColor.copy(alpha = 0.44f)
+                )
+            )
+            isLiquidGlass -> LiquidGlassTokens.specularBorder(0.42f)
+            else -> Brush.verticalGradient(
                 colors = listOf(
                     Color.White.copy(alpha = 0.20f),
                     Color.White.copy(alpha = 0.06f)
@@ -222,7 +229,7 @@ fun MiniPlayer(
             )
         }
     }
-    val backgroundBrush = remember(isLiquidGlass) {
+    val backgroundBrush = remember(isLiquidGlass, festiveTheme.isActive, festiveTheme.primaryColor, festiveTheme.secondaryColor) {
         if (isLiquidGlass) {
             Brush.verticalGradient(
                 colors = listOf(
@@ -249,14 +256,22 @@ fun MiniPlayer(
     val settledShadowEnabled = clampedCompact !in 0.02f..0.98f
 
     val miniSurfaceModifier = if (hasFullLevelAGlass) {
-        Modifier.liquidGlass(
-            shape = outerShape,
-            backdrop = backdrop,
-            tintAlpha = LiquidGlassOptics.DEFAULT_SURFACE_OPACITY,
-            enableShadow = settledShadowEnabled,
-            shadowElevationDp = 16f,
-            classicSurfaceColor = Color(0xFF15151B)
-        )
+        Modifier
+            .liquidGlass(
+                shape = outerShape,
+                backdrop = backdrop,
+                tintAlpha = LiquidGlassOptics.DEFAULT_SURFACE_OPACITY,
+                enableShadow = settledShadowEnabled,
+                shadowElevationDp = 16f,
+                classicSurfaceColor = Color(0xFF15151B)
+            )
+            .then(
+                if (festiveTheme.isActive) {
+                    Modifier.border(width = 1.dp, brush = borderBrush, shape = outerShape)
+                } else {
+                    Modifier
+                }
+            )
     } else {
         Modifier
             .shadow(
@@ -316,7 +331,22 @@ fun MiniPlayer(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(min = minContainerHeight),
+                .heightIn(min = minContainerHeight)
+                .then(
+                    if (festiveTheme.isActive) {
+                        Modifier.background(
+                            Brush.horizontalGradient(
+                                listOf(
+                                    festiveTheme.primaryColor.copy(alpha = 0.12f),
+                                    Color.Transparent,
+                                    festiveTheme.secondaryColor.copy(alpha = 0.10f)
+                                )
+                            )
+                        )
+                    } else {
+                        Modifier
+                    }
+                ),
             contentAlignment = Alignment.CenterStart
         ) {
             Row(
@@ -343,6 +373,15 @@ fun MiniPlayer(
                         size = artworkSize,
                         shape = artworkShape
                     )
+                    if (festiveTheme.isActive) {
+                        com.lofiq.ui.components.FestiveOrnamentBadge(
+                            festiveTheme = festiveTheme,
+                            size = lerp(18.dp, 15.dp, clampedCompact),
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .offset(x = 5.dp, y = (-5).dp)
+                        )
+                    }
                 }
 
                 Spacer(modifier = Modifier.width(lerp(12.dp, 8.dp, clampedCompact)))
@@ -448,12 +487,18 @@ private fun MiniPlayerProgress(
     modifier: Modifier = Modifier
 ) {
     val progressState by playbackEngine.playbackProgress.collectAsState()
+    val festiveTheme = com.lofiq.core.theme.LocalFestiveTheme.current
+    val activeColor = if (festiveTheme.isActive) {
+        androidx.compose.ui.graphics.lerp(AccentWhite, festiveTheme.primaryColor, 0.32f)
+    } else {
+        AccentWhite.copy(alpha = 0.90f)
+    }
     LinearProgressIndicator(
         progress = { progressState.progressFraction },
         modifier = modifier
             .fillMaxWidth()
             .height(2.5.dp),
-        color = AccentWhite.copy(alpha = 0.90f),
+        color = activeColor,
         trackColor = Color.White.copy(alpha = 0.10f)
     )
 }

@@ -91,7 +91,8 @@ class YouTubeResolver private constructor(
 
         var lastException: Exception? = null
         var index = 0
-        val maxCandidates = if (request.allowFallback) 2 else 3
+        var didFallbackSearch = false
+        val maxCandidates = 3
         while (index < candidates.size && index < maxCandidates) {
             val candidateRef = candidates[index]
             val candidateId = candidateRef.videoId
@@ -125,8 +126,17 @@ class YouTubeResolver private constructor(
                 LofiQLogger.w(LofiQLogger.Category.RESOLVER, "Candidate $candidateId failed: ${e.message}, trying next candidate...")
 
                 // If direct video ID candidate failed and fallback search is allowed, search strictly via identity verification
-                if (candidates.size <= 1 && request.allowFallback && query.isNotBlank()) {
+                if (!didFallbackSearch && candidates.size <= 1 && request.allowFallback && query.isNotBlank()) {
+                    didFallbackSearch = true
                     searchAndAddCandidates(query, request, candidates)
+                    if (candidates.size <= 1) {
+                        val cleanTitle = TrackIdentityMatcher.normalize(request.songTitle)
+                        val primaryArtist = TrackIdentityMatcher.extractArtistNames(request.artistName).firstOrNull().orEmpty()
+                        val cleanQuery = "$cleanTitle $primaryArtist".trim()
+                        if (cleanQuery.isNotBlank() && !cleanQuery.equals(query, ignoreCase = true)) {
+                            searchAndAddCandidates(cleanQuery, request, candidates)
+                        }
+                    }
                 }
             }
             index++

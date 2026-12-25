@@ -27,8 +27,8 @@ android {
         applicationId = "com.sargamify.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 78
-        versionName = "2.0.3"
+        versionCode = 79
+        versionName = "2.0.4"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         multiDexEnabled = true
@@ -214,6 +214,7 @@ dependencies {
     implementation(libs.firebase.auth)
     implementation(libs.firebase.firestore)
     implementation(libs.firebase.messaging)
+    implementation(libs.firebase.config)
     implementation(libs.firebase.appcheck.playintegrity)
     debugImplementation(libs.firebase.appcheck.debug)
     implementation(libs.play.services.auth)

@@ -128,7 +128,7 @@ class HomeViewModel @Inject constructor(
         const val MAX_ACTIVE_HYDRATED_SHELVES = ContinuousDiscoveryPager.MAX_ACTIVE_HYDRATED_SHELVES
         const val MAX_CACHED_SHELVES = HomeFeedCacheManager.MAX_CACHED_SHELVES
         const val MAX_SESSION_DISCOVERY_SHELVES = ContinuousDiscoveryPager.MAX_SESSION_SAFETY_SHELVES
-        const val MAX_CONCURRENT_PREFETCH = 3
+        const val MAX_CONCURRENT_PREFETCH = 5
         const val MAX_RECENTLY_PLAYED_HOME = 16
         private const val MIN_DEDUP_SHELF_SONGS = 4
 
@@ -446,21 +446,32 @@ class HomeViewModel @Inject constructor(
             lastResolvedArtistSignature = ""
 
             if (playbackEngine.isOnlineNow()) {
-                // Bound initial blocking wait cleanly so slow providers never freeze HomeScreen
-                kotlinx.coroutines.withTimeoutOrNull(7_000L) {
-                    fetchFeedBatch(0, forceRefresh = true)
+                val lastPublishMs = java.util.concurrent.atomic.AtomicLong(0L)
+                try {
+                    // Bound initial blocking wait cleanly so slow providers never freeze HomeScreen
+                    kotlinx.coroutines.withTimeoutOrNull(6_000L) {
+                        fetchFeedBatch(0, forceRefresh = true) {
+                            publishIncrementalShelvesIfReady(lastPublishMs, clearCreatingFlag = true)
+                        }
+                    }
+                    rebuildShelves()
+                } finally {
+                    _uiState.update {
+                        it.copy(
+                            isCreatingPersonalizedFeed = false,
+                            isInitialLoading = false
+                        )
+                    }
                 }
-                rebuildShelves()
             } else {
                 pendingFeedRecovery = true
-                _uiState.update { it.copy(isOfflineMode = true) }
-            }
-
-            _uiState.update {
-                it.copy(
-                    isCreatingPersonalizedFeed = false,
-                    isInitialLoading = false
-                )
+                _uiState.update {
+                    it.copy(
+                        isOfflineMode = true,
+                        isCreatingPersonalizedFeed = false,
+                        isInitialLoading = false
+                    )
+                }
             }
         }
     }
@@ -1017,8 +1028,17 @@ class HomeViewModel @Inject constructor(
             if (shelfCache.isEmpty() && _uiState.value.shelves.isEmpty()) {
                 _uiState.update { it.copy(isInitialLoading = true, isOfflineMode = false, errorMessage = null) }
                 isShowingWarmSnapshot = false
-                fetchFeedBatch(0, forceRefresh = false)
-                _uiState.update { it.copy(isInitialLoading = false) }
+                val lastPublishMs = java.util.concurrent.atomic.AtomicLong(0L)
+                try {
+                    kotlinx.coroutines.withTimeoutOrNull(6_000L) {
+                        fetchFeedBatch(0, forceRefresh = false) {
+                            publishIncrementalShelvesIfReady(lastPublishMs, clearCreatingFlag = false)
+                        }
+                    }
+                    rebuildShelves()
+                } finally {
+                    _uiState.update { it.copy(isInitialLoading = false) }
+                }
             } else {
                 _uiState.update { it.copy(isInitialLoading = false, isOfflineMode = false, errorMessage = null) }
                 checkAndPerformLiveRefresh(force = false)
@@ -1268,7 +1288,32 @@ class HomeViewModel @Inject constructor(
         }
     }
 
-    private suspend fun fetchFeedBatch(batch: Int, forceRefresh: Boolean): BatchExecutionResult = withContext(Dispatchers.Default) {
+    private fun publishIncrementalShelvesIfReady(
+        lastPublishMs: java.util.concurrent.atomic.AtomicLong,
+        clearCreatingFlag: Boolean
+    ) {
+        val now = System.currentTimeMillis()
+        val prev = lastPublishMs.get()
+        if ((now - prev >= 160L || _uiState.value.shelves.isEmpty()) &&
+            lastPublishMs.compareAndSet(prev, now)
+        ) {
+            rebuildShelves()
+            if (_uiState.value.shelves.isNotEmpty()) {
+                _uiState.update { state ->
+                    state.copy(
+                        isInitialLoading = false,
+                        isCreatingPersonalizedFeed = if (clearCreatingFlag) false else state.isCreatingPersonalizedFeed
+                    )
+                }
+            }
+        }
+    }
+
+    private suspend fun fetchFeedBatch(
+        batch: Int,
+        forceRefresh: Boolean,
+        onShelfPopulated: (() -> Unit)? = null
+    ): BatchExecutionResult = withContext(Dispatchers.Default) {
         val profile = recomputeTasteProfile()
         val currentYear = Calendar.getInstance().get(Calendar.YEAR)
         val existingSpecs = plannedSpecsByCategory.getOrPut("All") { CopyOnWriteArrayList() }
@@ -1287,7 +1332,12 @@ class HomeViewModel @Inject constructor(
         if (batch == 0) {
             updateDynamicArtists(profile)
         }
-        val novelAdded = executePlannedSpecs(category = "All", specs = specs, forceRefresh = forceRefresh)
+        val novelAdded = executePlannedSpecs(
+            category = "All",
+            specs = specs,
+            forceRefresh = forceRefresh,
+            onShelfPopulated = onShelfPopulated
+        )
         rebuildShelves()
         return@withContext BatchExecutionResult(plannedCount = specs.size, novelShelfCount = novelAdded)
     }
@@ -1319,7 +1369,8 @@ class HomeViewModel @Inject constructor(
     private suspend fun executePlannedSpecs(
         category: String,
         specs: List<PlannedShelfSpec>,
-        forceRefresh: Boolean
+        forceRefresh: Boolean,
+        onShelfPopulated: (() -> Unit)? = null
     ): Int {
         if (specs.isEmpty()) return 0
         val profile = currentTasteProfile
@@ -1386,6 +1437,7 @@ class HomeViewModel @Inject constructor(
                         ) {
                             novelShelfYield++
                         }
+                        onShelfPopulated?.invoke()
                     }
                 }
             }.awaitAll()

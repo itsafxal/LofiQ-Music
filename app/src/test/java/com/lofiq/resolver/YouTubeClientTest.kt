@@ -37,7 +37,7 @@ class YouTubeClientTest {
             testClient(videoId, "ANDROID_VR", "1.61.48", "Mozilla/5.0 (Linux; Android 12; Quest 3) AppleWebKit/537.36", 32)
             testClient(videoId, "TVHTML5_SIMPLY_EMBEDDED_PLAYER", "2.0", "Mozilla/5.0 (SMART-TV; Linux; Tizen 5.0) AppleWebKit/538.1", null)
             testClient(videoId, "WEB_EMBEDDED_PLAYER", "1.20240901.01.00", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36", null)
-            testClient(videoId, "IOS", "19.45.4", "com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X)", null)
+            testClient(videoId, "IOS", "20.10.4", "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)", null)
             testClient(videoId, "ANDROID_MUSIC", "7.21.50", "com.google.android.apps.youtube.music/7.21.50 (Linux; U; Android 14)", 34)
         }
     }

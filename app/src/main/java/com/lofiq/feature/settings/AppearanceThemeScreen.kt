@@ -28,6 +28,7 @@ import androidx.compose.ui.unit.sp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.lofiq.core.common.AppIconTheme
+import com.lofiq.core.theme.LocalFestiveTheme
 import com.lofiq.ui.components.glass.*
 import com.lofiq.ui.haptics.Haptic
 import com.lofiq.ui.haptics.rememberHaptics
@@ -368,6 +369,27 @@ fun AppearanceThemeScreen(
                 onCheckedChange = {
                     haptics.play(Haptic.Tap)
                     viewModel.setPerformanceModeEnabled(it)
+                },
+                isLiquidGlass = isLiquidGlass
+            )
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            val activeFestive = LocalFestiveTheme.current
+            val festiveThemeEnabled by viewModel.festiveThemeEnabled.collectAsStateWithLifecycle()
+            // Toggle 5: Seasonal & Festive UI Themes (Remote Config)
+            ThemeToggleCard(
+                icon = Icons.Rounded.Celebration,
+                title = "Seasonal & Festive Themes",
+                subtitle = when {
+                    !festiveThemeEnabled -> "Disabled • Pure year-round Black Liquid Glass"
+                    activeFestive.isActive -> "Active (${activeFestive.badgeLabel}) • Subtle holiday accents & gentle atmosphere"
+                    else -> "Enabled • Automatically displays subtle accents on special holidays"
+                },
+                checked = festiveThemeEnabled,
+                onCheckedChange = {
+                    haptics.play(Haptic.Tap)
+                    viewModel.setFestiveThemeEnabled(it)
                 },
                 isLiquidGlass = isLiquidGlass
             )

@@ -168,7 +168,7 @@ class ResolverManager @Inject constructor(
                             } else {
                                 maxOf(6_500L, minOf(10_000L, currentRemaining))
                             }
-                            else -> minOf(4_000L, maxOf(2_000L, currentRemaining))
+                            else -> minOf(7_000L, maxOf(2_500L, currentRemaining))
                         }
 
                         LofiQLogger.i(

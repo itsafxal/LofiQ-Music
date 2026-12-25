@@ -107,6 +107,7 @@ fun MainScreen(
     spotifyImportHelper: com.lofiq.data.spotify.SpotifyImportHelper? = null,
     databaseHealthTracker: com.lofiq.core.database.safety.DatabaseHealthTracker? = null,
     databaseRecoveryManager: com.lofiq.core.database.safety.DatabaseRecoveryManager? = null,
+    festiveThemeManager: com.lofiq.core.theme.FestiveThemeManager? = null,
     pendingUpdatePrompt: Boolean = false,
     autoStartDownload: Boolean = false,
     onClearUpdateIntent: () -> Unit = {},
@@ -171,6 +172,16 @@ fun MainScreen(
             .distinctUntilChanged()
     }
     val settingsState by visualSettingsFlow.collectAsStateWithLifecycle(initialValue = MainVisualSettings())
+    val festiveThemeEnabled by settingsViewModel.festiveThemeEnabled.collectAsStateWithLifecycle()
+    val dismissedFestiveEventId by settingsViewModel.dismissedFestiveEventId.collectAsStateWithLifecycle()
+    val rawFestiveTheme by (festiveThemeManager?.themeState
+        ?: remember { kotlinx.coroutines.flow.MutableStateFlow(com.lofiq.core.theme.FestiveThemeState.NONE) })
+        .collectAsStateWithLifecycle()
+    val effectiveFestiveTheme = if (festiveThemeEnabled) {
+        rawFestiveTheme
+    } else {
+        com.lofiq.core.theme.FestiveThemeState.NONE
+    }
     var isFullPlayerVisible by remember { mutableStateOf(false) }
     var contextMenuSong by remember { mutableStateOf<com.lofiq.core.model.Song?>(null) }
     var showListenTogetherSheet by remember { mutableStateOf(false) }
@@ -245,17 +256,20 @@ fun MainScreen(
     // Re-check for updates on foreground return (debounced 5 min) so running instances detect new releases promptly
     DisposableEffect(lifecycleOwner, appUpdateManager) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME && appUpdateManager != null) {
-                val now = System.currentTimeMillis()
-                if (now - lastUpdateCheckMs >= 5 * 60 * 1000L) {
-                    lastUpdateCheckMs = now
-                    coroutineScope.launch {
-                        appUpdateManager.checkForUpdateAndNotify(context).onSuccess { info ->
-                            if (info.hasUpdate &&
-                                updateInfo == null &&
-                                appUpdateManager.shouldPromptAutomaticUpdate(context, info, isResumeCheck = true)
-                            ) {
-                                updateInfo = info
+            if (event == Lifecycle.Event.ON_RESUME) {
+                festiveThemeManager?.refreshOnForegroundResume()
+                if (appUpdateManager != null) {
+                    val now = System.currentTimeMillis()
+                    if (now - lastUpdateCheckMs >= 5 * 60 * 1000L) {
+                        lastUpdateCheckMs = now
+                        coroutineScope.launch {
+                            appUpdateManager.checkForUpdateAndNotify(context).onSuccess { info ->
+                                if (info.hasUpdate &&
+                                    updateInfo == null &&
+                                    appUpdateManager.shouldPromptAutomaticUpdate(context, info, isResumeCheck = true)
+                                ) {
+                                    updateInfo = info
+                                }
                             }
                         }
                     }
@@ -466,6 +480,7 @@ fun MainScreen(
         LocalFullScreenArtworkEnabled provides settingsState.fullScreenArtworkEnabled,
         LocalAppIconTheme provides settingsState.appIconTheme,
         LocalBrandColor provides AccentWhite,
+        com.lofiq.core.theme.LocalFestiveTheme provides effectiveFestiveTheme,
         LocalSeekbarStyle provides settingsState.seekbarStyle,
         LocalPerformanceModeEnabled provides effectivePerformanceMode,
         LocalReducedMotionEnabled provides isReducedMotion,
@@ -603,6 +618,12 @@ fun MainScreen(
             isActive = !isFullPlayerVisible && isAppForegroundStarted
         )
 
+        // Subtle Remote-Config / Date-Driven Festive Atmosphere Layer across all tabs & refracted by Liquid Glass
+        com.lofiq.ui.components.FestiveAtmosphereOverlay(
+            festiveTheme = effectiveFestiveTheme,
+            isActive = !isFullPlayerVisible && isAppForegroundStarted
+        )
+
         // Fullscreen edge-to-edge content: screens scroll seamlessly behind floating controls
         NavHost(
             navController = navController,
@@ -695,7 +716,11 @@ fun MainScreen(
                     onNavigateToLocalMusic = {
                         navController.navigate("local_music")
                     },
-                    personalizationUpdate = personalizationUpdate
+                    personalizationUpdate = personalizationUpdate,
+                    dismissedFestiveEventId = dismissedFestiveEventId,
+                    onDismissFestiveBanner = { eventId ->
+                        settingsViewModel.dismissFestiveBanner(eventId)
+                    }
                 )
             }
             composable(NavScreen.LIBRARY.route) {

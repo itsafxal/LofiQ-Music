@@ -48,6 +48,9 @@ class LofiQApp : Application(), ImageLoaderFactory {
     @Inject
     lateinit var homeFeedCacheManager: dagger.Lazy<com.lofiq.data.repository.HomeFeedCacheManager>
 
+    @Inject
+    lateinit var festiveThemeManager: dagger.Lazy<com.lofiq.core.theme.FestiveThemeManager>
+
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     companion object {
@@ -136,6 +139,14 @@ class LofiQApp : Application(), ImageLoaderFactory {
             runCatching {
                 appUpdateManager.createUpdateNotificationChannel(this@LofiQApp)
                 com.lofiq.core.fcm.LofiQFirebaseMessagingService.subscribeToDefaultTopics()
+            }
+
+            // Initialize Firebase Remote Config for seasonal/festive UI themes & wish notifications (0 Firestore reads, 0 Vercel hits)
+            runCatching {
+                com.lofiq.core.theme.FestiveWishNotificationManager.createNotificationChannel(this@LofiQApp)
+                festiveThemeManager.get().initialize()
+                com.lofiq.core.theme.FestiveWishWorker.schedulePeriodicWishCheck(this@LofiQApp)
+                com.lofiq.core.theme.FestiveWishWorker.scheduleUpcomingHolidayWish(this@LofiQApp)
             }
 
             // Ensure background periodic update check is always active via WorkManager

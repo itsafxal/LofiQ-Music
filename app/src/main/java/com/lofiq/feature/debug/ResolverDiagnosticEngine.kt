@@ -282,7 +282,7 @@ class ResolverDiagnosticEngine @Inject constructor(
         log: (String) -> Unit
     ): ClientExtractionResult {
         val start = System.currentTimeMillis()
-        val apiKey = if (clientName == "IOS") "AIzaSyB-63vPrdThhKuerbB2N_l7Kwwcxj6yUAc" else "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8"
+        val apiKey = "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8"
         val baseUrl = if (clientName == "WEB_REMIX") "https://music.youtube.com/youtubei/v1/player" else "https://www.youtube.com/youtubei/v1/player"
         val url = "$baseUrl?key=$apiKey&prettyPrint=false"
         val (clientPayload, userAgent) = when (clientName) {
@@ -412,12 +412,12 @@ class ResolverDiagnosticEngine @Inject constructor(
                     putJsonObject("context") {
                         putJsonObject("client") {
                             put("clientName", "IOS")
-                            put("clientVersion", "19.45.4")
+                            put("clientVersion", "20.10.4")
                             put("deviceMake", "Apple")
                             put("platform", "MOBILE")
                             put("deviceModel", "iPhone16,2")
                             put("osName", "iPhone")
-                            put("osVersion", "18.1.0.22B83")
+                            put("osVersion", "18.3.2.22D82")
                             put("hl", getClientLanguage())
                             put("gl", getClientCountry())
                         }
@@ -431,7 +431,7 @@ class ResolverDiagnosticEngine @Inject constructor(
                         }
                     }
                 },
-                "com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 18_1_0 like Mac OS X;)"
+                "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
             )
         }
 
@@ -455,7 +455,7 @@ class ResolverDiagnosticEngine @Inject constructor(
             reqBuilder.header("X-YouTube-Client-Version", "21.26.364")
         } else if (clientName == "IOS") {
             reqBuilder.header("X-YouTube-Client-Name", "5")
-            reqBuilder.header("X-YouTube-Client-Version", "19.45.4")
+            reqBuilder.header("X-YouTube-Client-Version", "20.10.4")
         }
 
         if (clientName == "WEB_REMIX") {

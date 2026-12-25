@@ -242,15 +242,24 @@ fun SearchScreen(
                 .statusBarsPadding()
         ) {
             // Screen Header
-            Text(
-                text = "Search",
-                style = MaterialTheme.typography.displayLarge.copy(
-                    fontSize = 28.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = AccentWhite
-                ),
-                modifier = Modifier.padding(start = 20.dp, end = 20.dp, top = 8.dp, bottom = 12.dp)
-            )
+            val festiveTheme = com.lofiq.core.theme.LocalFestiveTheme.current
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 20.dp, end = 20.dp, top = 8.dp, bottom = 12.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Search",
+                    style = MaterialTheme.typography.displayLarge.copy(
+                        fontSize = 28.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = AccentWhite
+                    )
+                )
+                com.lofiq.ui.components.FestiveHeaderPill(festiveTheme = festiveTheme)
+            }
 
             // Search Text Field (Liquid Glass Input) with Optional User-Initiated Voice Search
             GlassInput(

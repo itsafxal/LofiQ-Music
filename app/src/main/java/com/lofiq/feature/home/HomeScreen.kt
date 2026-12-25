@@ -125,6 +125,8 @@ fun HomeScreen(
     onNavigateToDownloads: () -> Unit = {},
     onNavigateToLocalMusic: () -> Unit = {},
     personalizationUpdate: Pair<Int, Pair<List<com.lofiq.feature.home.discovery.MusicLanguage>, List<String>>>? = null,
+    dismissedFestiveEventId: String? = null,
+    onDismissFestiveBanner: (String) -> Unit = {},
     viewModel: HomeViewModel = hiltViewModel(),
     modifier: Modifier = Modifier
 ) {
@@ -403,6 +405,7 @@ fun HomeScreen(
         ) {
             // Header: Logo + "Listen Now" on Left; Profile Avatar on Right
             item {
+                val festiveTheme = com.lofiq.core.theme.LocalFestiveTheme.current
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -414,11 +417,16 @@ fun HomeScreen(
                     Column(
                         verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        Image(
-                            painter = painterResource(id = R.drawable.app_logo_transparent),
-                            contentDescription = "LofiQ Logo",
-                            modifier = Modifier.size(34.dp)
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            FestiveBrandLogo(
+                                size = 34.dp,
+                                festiveTheme = festiveTheme
+                            )
+                            FestiveHeaderPill(festiveTheme = festiveTheme)
+                        }
                         Text(
                             text = "Listen Now",
                             style = MaterialTheme.typography.headlineMedium.copy(
@@ -472,6 +480,21 @@ fun HomeScreen(
                 }
             }
 
+
+            // Dismissible Festive Greeting Banner (active only during holidays / Remote Config events)
+            item {
+                val festiveTheme = com.lofiq.core.theme.LocalFestiveTheme.current
+                if (festiveTheme.isActive &&
+                    festiveTheme.showGreetingBanner &&
+                    festiveTheme.eventId != dismissedFestiveEventId
+                ) {
+                    FestiveGreetingBanner(
+                        festiveTheme = festiveTheme,
+                        onDismiss = { onDismissFestiveBanner(festiveTheme.eventId) },
+                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp)
+                    )
+                }
+            }
 
             // Connect YouTube Music Card (Sleek horizontal card with top-right dismiss affordance)
             if (!userAccount.isLoggedIn && !isYouTubePermanentlyDismissed && !isYouTubeSessionDismissed) {

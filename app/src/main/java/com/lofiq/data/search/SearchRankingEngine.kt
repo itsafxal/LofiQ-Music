@@ -126,6 +126,7 @@ object SearchRankingEngine {
         // Prefer structured metadata & high quality
         if (song.durationSeconds > 30L) score += 5.0
         if (song.artworkUrl.isNotBlank()) score += 3.0
+        if (song.providerId == "jiosaavn") score += 2.5
         if (song.id in localHistoryIds) score += 6.0 // Strictly bounded tie-breaker
 
         return score

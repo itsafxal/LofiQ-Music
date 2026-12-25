@@ -119,6 +119,7 @@ fun BottomNavBar(
     val isReducedMotion = LocalReducedMotionEnabled.current
     val reduceMotion = isPerfMode || isReducedMotion
     val brandColor = LocalBrandColor.current
+    val festiveTheme = com.lofiq.core.theme.LocalFestiveTheme.current
     val density = LocalDensity.current
 
     val clampedCompact = compactFraction.coerceIn(0f, 1f)
@@ -148,11 +149,17 @@ fun BottomNavBar(
             clampedCompact <= 0.02f -> EXPANDED_NAV_SHAPE
             else -> RoundedCornerShape(lerp(34.dp, COMPACT_HOME_BUTTON_SIZE / 2, clampedCompact))
         }
-        val navBorderBrush = remember(isLiquidGlass) {
-            if (isLiquidGlass) {
-                LiquidGlassTokens.specularBorder(0.42f)
-            } else {
-                Brush.verticalGradient(
+        val navBorderBrush = remember(isLiquidGlass, festiveTheme.isActive, festiveTheme.primaryColor, festiveTheme.secondaryColor) {
+            when {
+                festiveTheme.isActive -> Brush.horizontalGradient(
+                    colors = listOf(
+                        festiveTheme.primaryColor.copy(alpha = 0.44f),
+                        Color.White.copy(alpha = 0.34f),
+                        festiveTheme.secondaryColor.copy(alpha = 0.40f)
+                    )
+                )
+                isLiquidGlass -> LiquidGlassTokens.specularBorder(0.42f)
+                else -> Brush.verticalGradient(
                     colors = listOf(
                         Color.White.copy(alpha = 0.22f),
                         Color.White.copy(alpha = 0.06f)
@@ -205,6 +212,13 @@ fun BottomNavBar(
                         enableShadow = settledShadowEnabled,
                         shadowElevationDp = 16f,
                         classicSurfaceColor = Color(0xFF141418)
+                    )
+                    .then(
+                        if (festiveTheme.isActive) {
+                            Modifier.border(width = 1.dp, brush = navBorderBrush, shape = capsuleShape)
+                        } else {
+                            Modifier
+                        }
                     )
             } else {
                 val settledShadowElevation = when {

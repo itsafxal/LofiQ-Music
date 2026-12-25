@@ -332,6 +332,8 @@ class PlaybackEngine @Inject constructor(
     private var activePlaybackId: String = ""
     private var consecutiveFailures = 0
     private var currentSongRetryCount = 0
+    private var currentNetworkRetryAttempt = 0
+    private var activePlaybackFailedProvider: String? = null
     private var audioTrackRetryCount = 0
     private var crossfadeSeconds: Int = 8
     private var userWifiAudioQuality: AudioQuality = AudioQuality.AUTO
@@ -398,6 +400,20 @@ class PlaybackEngine @Inject constructor(
             if (sec.playbackState != Player.STATE_IDLE || sec.mediaItemCount > 0) {
                 sec.stop()
                 sec.clearMediaItems()
+            }
+        }
+    }
+
+    private fun stopStaleActiveMediaIfMismatched(expectedSongId: String?) {
+        val active = activePlayer
+        val loadedId = active.currentMediaItem?.mediaId
+        if (expectedSongId != null && loadedId == expectedSongId) return
+        if (active.playbackState != Player.STATE_IDLE || active.mediaItemCount > 0 || active.isPlaying || active.playWhenReady) {
+            runCatching {
+                active.playWhenReady = false
+                active.pause()
+                active.stop()
+                active.clearMediaItems()
             }
         }
     }
@@ -689,17 +705,21 @@ class PlaybackEngine @Inject constructor(
                     isActive = isFromActiveSlot()
                 )
                 if (isFromActiveSlot()) {
-                    _isPlayingFlow.value = slotPlayer.isPlaying && playWhenReady
-                    if (!playWhenReady && playbackIntent == PlaybackIntent.PLAY && !isTransitioning && !isHandoverInProgress) {
-                        diagnosticLogger.logTermination(
-                            PlaybackDiagnosticLogger.CATEGORY_UNEXPECTED_PLAYWHENREADY_FALSE,
-                            "Active player unexpectedly cleared playWhenReady while intent was PLAY (reason=$reason)",
-                            currentSong?.id ?: ""
-                        )
-                        // Preserve intended playback continuity
-                        slotPlayer.playWhenReady = true
-                        if (slotPlayer.playbackState == Player.STATE_READY) {
-                            slotPlayer.play()
+                    val expectedSongId = currentSong?.id
+                    val isCurrentItemLoaded = expectedSongId == null || slotPlayer.currentMediaItem?.mediaId == expectedSongId
+                    if (isCurrentItemLoaded) {
+                        _isPlayingFlow.value = slotPlayer.isPlaying && playWhenReady
+                        if (!playWhenReady && playbackIntent == PlaybackIntent.PLAY && !isTransitioning && !isHandoverInProgress) {
+                            diagnosticLogger.logTermination(
+                                PlaybackDiagnosticLogger.CATEGORY_UNEXPECTED_PLAYWHENREADY_FALSE,
+                                "Active player unexpectedly cleared playWhenReady while intent was PLAY (reason=$reason)",
+                                expectedSongId ?: ""
+                            )
+                            // Preserve intended playback continuity
+                            slotPlayer.playWhenReady = true
+                            if (slotPlayer.playbackState == Player.STATE_READY) {
+                                slotPlayer.play()
+                            }
                         }
                     }
                 }
@@ -716,9 +736,13 @@ class PlaybackEngine @Inject constructor(
                     reason = "onIsPlayingChanged"
                 )
                 if (isFromActiveSlot()) {
-                    LofiQLogger.i(LofiQLogger.Category.PLAYBACK, "[MEDIA3][id=$activePlaybackId][slot=${if (isSlotA) "A" else "B"}] IS_PLAYING=$isPlaying")
-                    _isPlayingFlow.value = isPlaying
-                    updateState()
+                    val expectedSongId = currentSong?.id
+                    val isCurrentItemLoaded = expectedSongId == null || slotPlayer.currentMediaItem?.mediaId == expectedSongId
+                    if (isCurrentItemLoaded) {
+                        LofiQLogger.i(LofiQLogger.Category.PLAYBACK, "[MEDIA3][id=$activePlaybackId][slot=${if (isSlotA) "A" else "B"}] IS_PLAYING=$isPlaying")
+                        _isPlayingFlow.value = isPlaying
+                        updateState()
+                    }
                 } else if (isPlaying && !isTransitioning && !isHandoverInProgress) {
                     // Safety invariant: secondary player must never output audio before transition begins
                     LofiQLogger.w(LofiQLogger.Category.PREFETCH, "[SECONDARY_PLAYER] Guard triggered: pausing premature secondary playback")
@@ -830,6 +854,11 @@ class PlaybackEngine @Inject constructor(
                         }
                     }
                     Player.STATE_READY -> {
+                        val expectedSongId = currentSong?.id
+                        val isCurrentItemLoaded = expectedSongId == null || slotPlayer.currentMediaItem?.mediaId == expectedSongId
+                        if (!isCurrentItemLoaded) {
+                            return
+                        }
                         if (activePlaybackStartEpochMs > 0L) {
                             val elapsedMs = (System.currentTimeMillis() - activePlaybackStartEpochMs).coerceAtLeast(0L)
                             activePlaybackStartEpochMs = 0L
@@ -842,6 +871,8 @@ class PlaybackEngine @Inject constructor(
                         offlineBufferingWatchdogJob = null
                         consecutiveFailures = 0
                         currentSongRetryCount = 0
+                        currentNetworkRetryAttempt = 0
+                        activePlaybackFailedProvider = null
                         wakeLockManager.releasePlaybackWakeLock()
                         if (playbackIntent == PlaybackIntent.PLAY && !slotPlayer.isPlaying && slotPlayer.playWhenReady) {
                             slotPlayer.play()
@@ -986,10 +1017,34 @@ class PlaybackEngine @Inject constructor(
                     return
                 }
 
-                // 2. Classify network-induced interruption vs stream fallback
+                // 2. First attempt fallback provider stream resolution when online BEFORE waiting for network
+                // (e.g., GoogleVideo HTTP 403/410 CDN rejection switches cleanly to JioSaavn instead of looping).
                 val isCurrentOfflinePlayable = current != null &&
                     com.lofiq.core.common.OfflinePlayabilityChecker.isSongPlayableOffline(context, current)
                 val isOnlineValidated = isOnlineNow()
+
+                if (isOnlineValidated && currentSongRetryCount < 2 && current != null) {
+                    currentSongRetryCount++
+                    activePlaybackFailedProvider = current.providerId.takeIf { it.isNotBlank() }
+                        ?: _playerState.value.activeProviderId
+                    val savedPos = slotPlayer.currentPosition.coerceAtLeast(0L)
+                    LofiQLogger.w(
+                        LofiQLogger.Category.PLAYBACK,
+                        "[PLAYBACK_RECOVERY] Retrying same track '${current.title}' with fallback stream at ${savedPos}ms (attempt=${currentSongRetryCount + 1}, failedProvider=$activePlaybackFailedProvider)"
+                    )
+                    engineScope.launch(dispatchers.io) {
+                        resolutionCache.invalidate("${current.id}_${current.quality.name}")
+                    }
+                    startPlaybackInternal(
+                        song = current,
+                        retryCount = currentSongRetryCount,
+                        initialSeekMs = savedPos,
+                        networkRetryAttempt = currentNetworkRetryAttempt
+                    )
+                    return
+                }
+
+                // 3. Classify network-induced interruption when offline or after stream retries are exhausted
                 val shouldWaitForNetwork = current != null &&
                     PlaybackNetworkRecoveryPolicy.shouldEnterWaitingForNetwork(
                         isTrackPlayableOffline = isCurrentOfflinePlayable,
@@ -997,52 +1052,26 @@ class PlaybackEngine @Inject constructor(
                         playbackIntent = playbackIntent,
                         error = error
                     )
+                val canEnterBoundedOnlineWait = !isOnlineValidated ||
+                    com.lofiq.core.common.BoundedNetworkRetryPolicy.canRetry(currentNetworkRetryAttempt)
 
-                if ((shouldWaitForNetwork || !isOnlineValidated) && current != null && !isCurrentOfflinePlayable) {
+                if ((shouldWaitForNetwork || !isOnlineValidated) && current != null && !isCurrentOfflinePlayable && canEnterBoundedOnlineWait) {
                     val savedPos = slotPlayer.currentPosition.coerceAtLeast(0L)
                     LofiQLogger.w(
                         LofiQLogger.Category.PLAYBACK,
-                        "[PLAYBACK_RECOVERY] Network interruption during '${current.title}' at ${savedPos}ms (online=$isOnlineValidated) -> waiting for connection"
+                        "[PLAYBACK_RECOVERY] Network interruption during '${current.title}' at ${savedPos}ms (online=$isOnlineValidated, netAttempt=$currentNetworkRetryAttempt) -> waiting for connection"
                     )
                     engineScope.launch {
                         commandMutex.withLock {
                             enterWaitingForNetworkLocked(
                                 song = current,
                                 resumePositionMs = savedPos,
-                                retryAttempt = if (!isOnlineValidated) 0 else currentSongRetryCount,
+                                retryAttempt = if (!isOnlineValidated) 0 else currentNetworkRetryAttempt,
                                 statusMessage = if (!isOnlineValidated) {
                                     "Waiting for internet connection…"
                                 } else {
                                     "Connection unstable. Reconnecting…"
                                 }
-                            )
-                        }
-                    }
-                    return
-                }
-
-                // First attempt recovery by resolving alternative stream for the SAME track when online
-                if (currentSongRetryCount < 2 && current != null) {
-                    currentSongRetryCount++
-                    val savedPos = slotPlayer.currentPosition.coerceAtLeast(0L)
-                    LofiQLogger.w(
-                        LofiQLogger.Category.PLAYBACK,
-                        "[PLAYBACK_RECOVERY] Retrying same track '${current.title}' with fallback stream at ${savedPos}ms (attempt=${currentSongRetryCount + 1})"
-                    )
-                    startPlaybackInternal(current, retryCount = currentSongRetryCount, initialSeekMs = savedPos)
-                    return
-                }
-
-                if (shouldWaitForNetwork) {
-                    val waitingSong = current!!
-                    val savedPos = slotPlayer.currentPosition.coerceAtLeast(0L)
-                    engineScope.launch {
-                        commandMutex.withLock {
-                            enterWaitingForNetworkLocked(
-                                song = waitingSong,
-                                resumePositionMs = savedPos,
-                                retryAttempt = currentSongRetryCount,
-                                statusMessage = "Connection unstable. Reconnecting…"
                             )
                         }
                     }
@@ -1325,20 +1354,22 @@ class PlaybackEngine @Inject constructor(
                     return@withLock
                 }
 
+                val nextNetworkAttempt = pending.retryAttempt + 1
                 networkRecoveryJob?.cancel()
                 pendingNetworkRecovery = null
                 _isWaitingForNetworkFlow.value = false
                 LofiQLogger.i(
                     LofiQLogger.Category.PLAYBACK,
-                    "[PLAYBACK_RECOVERY] Restoring '${pending.song.title}' from ${pending.resumePositionMs}ms on validated internet"
+                    "[PLAYBACK_RECOVERY] Restoring '${pending.song.title}' from ${pending.resumePositionMs}ms on validated internet (netAttempt=$nextNetworkAttempt)"
                 )
                 engineScope.launch(dispatchers.io) {
                     resolutionCache.invalidate("${pending.song.id}_${pending.song.quality.name}")
                 }
                 startPlaybackInternal(
                     song = pending.song,
-                    retryCount = 0,
-                    initialSeekMs = pending.resumePositionMs
+                    retryCount = currentSongRetryCount,
+                    initialSeekMs = pending.resumePositionMs,
+                    networkRetryAttempt = nextNetworkAttempt
                 )
             }
         }
@@ -1474,7 +1505,9 @@ class PlaybackEngine @Inject constructor(
                 var trackerDelay = 200L
                 runCatching {
                     val active = activePlayer
-                    if (active.isPlaying) {
+                    val current = currentSong
+                    val isCurrentInPlayer = current != null && active.currentMediaItem?.mediaId == current.id
+                    if (active.isPlaying && isCurrentInPlayer) {
                         val pos = active.currentPosition.coerceAtLeast(0L)
                         val rawExoDur = active.duration.coerceAtLeast(0L)
                         val songDur = currentSong?.durationMs ?: 0L
@@ -2017,6 +2050,7 @@ class PlaybackEngine @Inject constructor(
 
                 if (currentSong?.id == song.id &&
                     !isTransitioning &&
+                    activePlayer.currentMediaItem?.mediaId == song.id &&
                     activePlayer.playbackState != Player.STATE_IDLE &&
                     activePlayer.playbackState != Player.STATE_ENDED
                 ) {
@@ -2098,6 +2132,7 @@ class PlaybackEngine @Inject constructor(
 
                 if (currentSong?.id == targetSong.id &&
                     !isTransitioning &&
+                    activePlayer.currentMediaItem?.mediaId == targetSong.id &&
                     currentQueue.size == songs.size &&
                     currentQueue.indices.all { idx -> currentQueue[idx].song.id == songs[idx].id } &&
                     activePlayer.playbackState != Player.STATE_IDLE &&
@@ -2354,9 +2389,14 @@ class PlaybackEngine @Inject constructor(
         val active = activePlayer
         val secondary = secondaryPlayer
         val song = currentSong
-        if ((active.playbackState == Player.STATE_IDLE || active.playbackState == Player.STATE_ENDED || active.mediaItemCount == 0) && song != null) {
+        val isSameMediaLoaded = song != null && active.currentMediaItem?.mediaId == song.id
+        if ((active.playbackState == Player.STATE_IDLE || active.playbackState == Player.STATE_ENDED || active.mediaItemCount == 0 || !isSameMediaLoaded) && song != null) {
             _playbackSessionGeneration.update { it + 1L }
-            val resumePosMs = if (active.playbackState == Player.STATE_ENDED) 0L else _playerState.value.currentPositionMs
+            val resumePosMs = if (active.playbackState == Player.STATE_ENDED) {
+                0L
+            } else {
+                _playerState.value.currentPositionMs.takeIf { _playerState.value.currentSong?.id == song.id } ?: 0L
+            }
             startPlaybackInternal(song, initialSeekMs = resumePosMs)
         } else {
             LofiQLogger.i(LofiQLogger.Category.PLAYBACK, "[PLAYBACK][id=$activePlaybackId] PLAY_REQUESTED ($reason)")
@@ -2699,9 +2739,21 @@ class PlaybackEngine @Inject constructor(
                 if (isTransitioning) {
                     cancelFadeAndRestoreVolume(clearPreload = true)
                 }
+                val current = currentSong
+                val active = activePlayer
+                if (current != null && active.currentMediaItem?.mediaId != current.id) {
+                    LofiQLogger.w(
+                        LofiQLogger.Category.PLAYBACK,
+                        "[PLAYBACK][id=$activePlaybackId] Ignoring player seek because loaded media (${active.currentMediaItem?.mediaId}) != currentSong (${current.id})"
+                    )
+                    _playerState.update { it.copy(currentPositionMs = positionMs) }
+                    _playbackProgress.update { it.copy(positionMs = positionMs) }
+                    return@withLock
+                }
                 LofiQLogger.i(LofiQLogger.Category.PLAYBACK, "[PLAYBACK][id=$activePlaybackId] SEEK_REQUESTED to ${positionMs}ms")
-                activePlayer.seekTo(positionMs)
+                active.seekTo(positionMs)
                 _playerState.update { it.copy(currentPositionMs = positionMs) }
+                _playbackProgress.update { it.copy(positionMs = positionMs) }
             }
         }
     }
@@ -3803,8 +3855,18 @@ class PlaybackEngine @Inject constructor(
                 .ifBlank { song.artist }
 
             val effectiveQuality = qualityOverride ?: networkQualityMonitor.getEffectiveQuality(preferredQualityForActiveTransport())
+            if (retryCount > 0) {
+                resolutionCache.invalidate("${song.id}_${effectiveQuality.name}")
+            }
+            val failedProvider = activePlaybackFailedProvider
             val resolvedHint = when {
-                retryCount > 0 -> "youtube"
+                retryCount > 0 -> when {
+                    failedProvider == "youtube" ||
+                        song.providerId == "youtube" ||
+                        com.lofiq.resolver.core.TrackIdentityMatcher.extractYouTubeVideoId(song.id) != null -> "jiosaavn"
+                    failedProvider == "jiosaavn" || song.providerId == "jiosaavn" -> "youtube"
+                    else -> "jiosaavn"
+                }
                 song.providerId == "jiosaavn" || song.providerId == "youtube" -> song.providerId
                 com.lofiq.resolver.core.TrackIdentityMatcher.extractYouTubeVideoId(song.id) != null -> "youtube"
                 else -> null
@@ -4036,11 +4098,17 @@ class PlaybackEngine @Inject constructor(
         song: Song,
         retryCount: Int = 0,
         initialSeekMs: Long = 0L,
-        allowAutoSkipOnFailure: Boolean = false
+        allowAutoSkipOnFailure: Boolean = false,
+        networkRetryAttempt: Int = 0
     ) {
         clearPendingNetworkRecoveryLocked()
         pausedBySystemAudioFocus = false
         audioTrackRetryCount = 0
+        currentSongRetryCount = retryCount
+        currentNetworkRetryAttempt = networkRetryAttempt
+        if (retryCount == 0 && networkRetryAttempt == 0) {
+            activePlaybackFailedProvider = null
+        }
         playbackIntent = PlaybackIntent.PLAY
         val reqId = java.util.UUID.randomUUID().toString().take(8)
         activePlaybackId = reqId
@@ -4066,6 +4134,7 @@ class PlaybackEngine @Inject constructor(
                 retryCount = retryCount,
                 initialSeekMs = initialSeekMs,
                 allowAutoSkipOnFailure = allowAutoSkipOnFailure,
+                networkRetryAttempt = networkRetryAttempt,
                 reqId = reqId,
                 expectedSessionGen = expectedSessionGen
             )
@@ -4077,6 +4146,7 @@ class PlaybackEngine @Inject constructor(
         retryCount: Int = 0,
         initialSeekMs: Long = 0L,
         allowAutoSkipOnFailure: Boolean = false,
+        networkRetryAttempt: Int = 0,
         reqId: String = java.util.UUID.randomUUID().toString().take(8),
         expectedSessionGen: Long = _playbackSessionGeneration.value
     ) {
@@ -4117,6 +4187,13 @@ class PlaybackEngine @Inject constructor(
         updateState()
 
         try {
+            // Stop and clear any previous track before async resolution so old audio can never
+            // keep playing or desync UI progress/seekbar if the new track fails or stalls.
+            withContext(dispatchers.main) {
+                if (activePlaybackId == reqId && _playbackSessionGeneration.value == expectedSessionGen) {
+                    stopStaleActiveMediaIfMismatched(expectedSongId = song.id)
+                }
+            }
             val (mediaItem, activeProvider) = resolveMediaItemForSong(song, reqId, retryCount)
             var staleOrPaused = false
             commandMutex.withLock {
@@ -4349,7 +4426,10 @@ class PlaybackEngine @Inject constructor(
 
                 val isOfflinePlayable = com.lofiq.core.common.OfflinePlayabilityChecker.isSongPlayableOffline(context, song)
                 val isOnlineValidated = isOnlineNow()
-                if (PlaybackNetworkRecoveryPolicy.shouldEnterWaitingForNetwork(
+                val canEnterBoundedOnlineWait = !isOnlineValidated ||
+                    com.lofiq.core.common.BoundedNetworkRetryPolicy.canRetry(networkRetryAttempt)
+                if (canEnterBoundedOnlineWait &&
+                    PlaybackNetworkRecoveryPolicy.shouldEnterWaitingForNetwork(
                         isTrackPlayableOffline = isOfflinePlayable,
                         isOnlineValidated = isOnlineValidated,
                         playbackIntent = playbackIntent,
@@ -4358,12 +4438,12 @@ class PlaybackEngine @Inject constructor(
                 ) {
                     LofiQLogger.w(
                         LofiQLogger.Category.PLAYBACK,
-                        "[PLAYBACK_RECOVERY] Entering waiting-for-network state for '${song.title}' at ${initialSeekMs}ms"
+                        "[PLAYBACK_RECOVERY] Entering waiting-for-network state for '${song.title}' at ${initialSeekMs}ms (netAttempt=$networkRetryAttempt)"
                     )
                     enterWaitingForNetworkLocked(
                         song = song,
                         resumePositionMs = initialSeekMs.coerceAtLeast(activePlayer.currentPosition.coerceAtLeast(0L)),
-                        retryAttempt = retryCount,
+                        retryAttempt = if (!isOnlineValidated) 0 else networkRetryAttempt,
                         statusMessage = if (isOnlineValidated) "Connection unstable. Reconnecting…" else "Waiting for internet connection…"
                     )
                     updateState()
@@ -4407,12 +4487,14 @@ class PlaybackEngine @Inject constructor(
                 }
                 _isPlayingFlow.value = false
                 _isWaitingForNetworkFlow.value = false
+                _playbackProgress.value = PlaybackProgress(0L, song.durationMs, 0L)
                 _playerState.update {
                     it.copy(
                         isBuffering = false,
                         isPlaying = false,
                         isReady = false,
                         isWaitingForNetwork = false,
+                        currentPositionMs = 0L,
                         playbackIntent = playbackIntent,
                         errorMessage = friendlyError
                     )
@@ -4425,6 +4507,13 @@ class PlaybackEngine @Inject constructor(
             }
 
             if (shouldReturnEarly) return
+            if (nextAutoSkipCandidate == null && !shouldFetchInfinite) {
+                withContext(dispatchers.main) {
+                    if (activePlaybackId == reqId && _playbackSessionGeneration.value == expectedSessionGen) {
+                        stopStaleActiveMediaIfMismatched(expectedSongId = null)
+                    }
+                }
+            }
             if (nextAutoSkipCandidate != null && nextAutoSkipReqId != null) {
                 loadAndPlaySong(
                     song = nextAutoSkipCandidate!!,
@@ -4591,12 +4680,12 @@ class PlaybackEngine @Inject constructor(
 
     private fun updateStateDirect() {
         val active = activePlayer
-        val isExoPlaying = active.isPlaying
-        val isResolvingPlayback = playbackJob?.isActive == true && playbackIntent == PlaybackIntent.PLAY
-        val isBuffering = active.playbackState == Player.STATE_BUFFERING || isResolvingPlayback
-        val isReady = active.playbackState == Player.STATE_READY
         val current = if (currentIndex in currentQueue.indices) currentQueue[currentIndex].song else null
-        val isCurrentInPlayer = active.currentMediaItem?.mediaId == current?.id
+        val isCurrentInPlayer = current != null && active.currentMediaItem?.mediaId == current.id
+        val isExoPlaying = isCurrentInPlayer && active.isPlaying
+        val isResolvingPlayback = playbackJob?.isActive == true && playbackIntent == PlaybackIntent.PLAY
+        val isBuffering = (isCurrentInPlayer && active.playbackState == Player.STATE_BUFFERING) || isResolvingPlayback
+        val isReady = isCurrentInPlayer && active.playbackState == Player.STATE_READY
         val pos = if (isCurrentInPlayer) active.currentPosition.coerceAtLeast(0L) else 0L
         val dur = if (isCurrentInPlayer && active.duration > 0) active.duration else current?.durationMs ?: 0L
         val sessionId = active.audioSessionId

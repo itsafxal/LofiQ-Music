@@ -101,11 +101,13 @@ class MusicRepository @Inject constructor(
                     }
             }
             val ytDeferred = async {
-                runCatching { youTubeMetadataProvider.searchSongsPaginated(trimmedQuery, limit = limit, continuationToken = null) }
-                    .getOrElse { e ->
-                        if (e is CancellationException) throw e
-                        com.lofiq.resolver.providers.youtube.YtSearchSongPage(emptyList(), null)
-                    }
+                kotlinx.coroutines.withTimeoutOrNull(3_200L) {
+                    runCatching { youTubeMetadataProvider.searchSongsPaginated(trimmedQuery, limit = limit, continuationToken = null) }
+                        .getOrElse { e ->
+                            if (e is CancellationException) throw e
+                            com.lofiq.resolver.providers.youtube.YtSearchSongPage(emptyList(), null)
+                        }
+                } ?: com.lofiq.resolver.providers.youtube.YtSearchSongPage(emptyList(), null)
             }
             saavnDeferred.await() to ytDeferred.await()
         }
@@ -119,7 +121,7 @@ class MusicRepository @Inject constructor(
             )
         }
 
-        val combined = ytPage.songs + saavnPage.songs
+        val combined = saavnPage.songs + ytPage.songs
         SearchRankingEngine.rankAndDeduplicateSongs(
             query = trimmedQuery,
             candidates = combined,
@@ -146,12 +148,14 @@ class MusicRepository @Inject constructor(
                     }
             }
             val ytDeferred = async {
-                runCatching { youTubeMetadataProvider.searchSongsPaginated(trimmedQuery, limit = limit, continuationToken = null) }
-                    .getOrElse { e ->
-                        if (e is CancellationException) throw e
-                        errors["youtube"] = e.message ?: "Unavailable"
-                        com.lofiq.resolver.providers.youtube.YtSearchSongPage(emptyList(), null)
-                    }
+                kotlinx.coroutines.withTimeoutOrNull(3_200L) {
+                    runCatching { youTubeMetadataProvider.searchSongsPaginated(trimmedQuery, limit = limit, continuationToken = null) }
+                        .getOrElse { e ->
+                            if (e is CancellationException) throw e
+                            errors["youtube"] = e.message ?: "Unavailable"
+                            com.lofiq.resolver.providers.youtube.YtSearchSongPage(emptyList(), null)
+                        }
+                } ?: com.lofiq.resolver.providers.youtube.YtSearchSongPage(emptyList(), null)
             }
             saavnDeferred.await() to ytDeferred.await()
         }
@@ -160,7 +164,7 @@ class MusicRepository @Inject constructor(
         val nextYt = ytPage.continuationToken?.takeIf { it.isNotBlank() }
         val ranked = SearchRankingEngine.rankAndDeduplicateSongs(
             query = trimmedQuery,
-            candidates = ytPage.songs + saavnPage.songs,
+            candidates = saavnPage.songs + ytPage.songs,
             limit = limit
         )
 
@@ -203,7 +207,9 @@ class MusicRepository @Inject constructor(
             } else null
 
             val ytSongsDef = if (needSongs) async {
-                runCatching { youTubeMetadataProvider.searchSongsPaginated(trimmed, limit = limit, continuationToken = null) }
+                kotlinx.coroutines.withTimeoutOrNull(3_200L) {
+                    runCatching { youTubeMetadataProvider.searchSongsPaginated(trimmed, limit = limit, continuationToken = null) }
+                } ?: Result.success(com.lofiq.resolver.providers.youtube.YtSearchSongPage(emptyList(), null))
             } else null
 
             val saavnAutoDef = async {
@@ -281,9 +287,9 @@ class MusicRepository @Inject constructor(
 
             val localHistoryIds = localHistorySongs.map { it.id }.toSet()
             val rawSongs = buildList {
-                ytSongsPage?.songs?.let { addAll(it) }
                 saavnSongsPage?.songs?.let { addAll(it) }
                 if (needSongs) addAll(saavnAuto.songs)
+                ytSongsPage?.songs?.let { addAll(it) }
             }
             val rankedSongs = if (needSongs) {
                 SearchRankingEngine.rankAndDeduplicateSongs(
@@ -1033,6 +1039,8 @@ class SettingsRepository @Inject constructor(
     val customBrandColor: Flow<String?> = preferences.customBrandColor
     val seekbarStyle: Flow<com.lofiq.core.model.SeekbarStyle> = preferences.seekbarStyle
     val performanceModeEnabled: Flow<Boolean> = preferences.performanceModeEnabled
+    val festiveThemeEnabled: Flow<Boolean> = preferences.festiveThemeEnabled
+    val dismissedFestiveEventId: Flow<String?> = preferences.dismissedFestiveEventId
 
     suspend fun setAudioQuality(quality: AudioQuality) {
         preferences.setAudioQuality(quality)
@@ -1088,6 +1096,14 @@ class SettingsRepository @Inject constructor(
 
     suspend fun setPerformanceModeEnabled(enabled: Boolean) {
         preferences.setPerformanceModeEnabled(enabled)
+    }
+
+    suspend fun setFestiveThemeEnabled(enabled: Boolean) {
+        preferences.setFestiveThemeEnabled(enabled)
+    }
+
+    suspend fun setDismissedFestiveEventId(eventId: String?) {
+        preferences.setDismissedFestiveEventId(eventId)
     }
 
     val crossfadeDurationSec: Flow<Int> = preferences.crossfadeDurationSec

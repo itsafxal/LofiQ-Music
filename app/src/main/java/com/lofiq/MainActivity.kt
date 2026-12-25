@@ -76,6 +76,9 @@ class MainActivity : ComponentActivity() {
     @Inject
     lateinit var audioPipelineMonitor: com.lofiq.playback.engine.AudioPipelineMonitor
 
+    @Inject
+    lateinit var festiveThemeManager: com.lofiq.core.theme.FestiveThemeManager
+
     private var pendingUpdatePrompt by mutableStateOf(false)
     private var autoStartDownload by mutableStateOf(false)
 
@@ -85,6 +88,7 @@ class MainActivity : ComponentActivity() {
         if (isGranted) {
             lifecycleScope.launch(Dispatchers.IO) {
                 runCatching { appUpdateManager.checkForUpdateAndNotify(applicationContext) }
+                runCatching { festiveThemeManager.notifyCurrentWishIfEligible() }
             }
         }
     }
@@ -137,6 +141,7 @@ class MainActivity : ComponentActivity() {
                     spotifyImportHelper = spotifyImportHelper,
                     databaseHealthTracker = databaseHealthTracker,
                     databaseRecoveryManager = databaseRecoveryManager,
+                    festiveThemeManager = festiveThemeManager,
                     pendingUpdatePrompt = pendingUpdatePrompt,
                     autoStartDownload = autoStartDownload,
                     onClearUpdateIntent = {

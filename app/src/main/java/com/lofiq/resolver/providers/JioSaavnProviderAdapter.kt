@@ -34,6 +34,19 @@ class JioSaavnProviderAdapter @Inject constructor(
         private val PIPE_DASH_SPLIT_REGEX = Regex("(?i)[|\\-–—]")
         private val VIDEO_WORDS_REGEX = Regex("(?i)\\b(full\\s*video\\s*song|full\\s*video|full\\s*song|video\\s*song|audio\\s*song|lyrical\\s*video|lyric\\s*video|official\\s*video|official\\s*audio|4k\\s*ultra\\s*hd|4k|hd)\\b")
         private val MULTI_SPACE_REGEX = Regex("\\s+")
+        private val ALBUM_NOISE_REGEX = Regex("(?i)\\s*[\\[(](original\\s*motion\\s*picture\\s*soundtrack|soundtrack|ost|deluxe.*?|single|ep|from\\s+[\"'].*?[\"'])[\\])]|\\s*-\\s*(single|ep)\\s*$")
+        private val ARTIST_QUERY_SPLIT_REGEX = Regex("(?i)\\s*[,/&;+|•~]\\s*|\\s+(feat\\.?|ft\\.?|featuring|with|and)\\s+")
+
+        internal fun decodeBasicHtmlEntities(text: String): String {
+            if (!text.contains('&')) return text
+            return text
+                .replace("&quot;", "\"")
+                .replace("&amp;", "&")
+                .replace("&#039;", "'")
+                .replace("&apos;", "'")
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+        }
     }
 
     override val providerId: String = "jiosaavn"
@@ -119,28 +132,11 @@ class JioSaavnProviderAdapter @Inject constructor(
         }
 
         // 2. Search by cleaned title & artist for high-fidelity 320kbps stream match
-        val cleanArtist = request.artistName.replace(
-            LABEL_OR_NOISE_ARTIST_REGEX,
-            ""
-        ).replace(DURATION_SUFFIX_REGEX, "").trim()
-        val cleanTitle = cleanSongTitle(request.songTitle, preserveSpecialVersion = userWantsSpecialVersion)
-
-        // Priority order: Explicit Title (if versioned) / Clean Title + Artist > Title + Album > Clean Title
-        val queries = buildList {
-            if (userWantsSpecialVersion && request.songTitle.isNotBlank()) {
-                if (cleanArtist.isNotBlank()) add("${request.songTitle} $cleanArtist".trim())
-                add(request.songTitle.trim())
-            }
-            if (cleanArtist.isNotBlank()) add("$cleanTitle $cleanArtist".trim())
-            if (request.albumName.isNotBlank()) add("$cleanTitle ${request.albumName}".trim())
-            if (cleanArtist.isNotBlank()) add("$cleanArtist $cleanTitle".trim())
-            add(cleanTitle)
-            add(request.songTitle)
-        }.filter { it.isNotBlank() }.distinct().take(2)
+        val queries = buildSearchQueries(request, userWantsSpecialVersion)
 
         for (query in queries) {
             val results = try {
-                jioSaavnClient.searchSongs(query, limit = 5)
+                jioSaavnClient.searchSongs(query, limit = 10)
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
@@ -264,6 +260,60 @@ class JioSaavnProviderAdapter @Inject constructor(
             }
         }
         return true
+    }
+
+    internal fun buildSearchQueries(
+        request: ResolveRequest,
+        userWantsSpecialVersion: Boolean
+    ): List<String> {
+        val decodedTitle = decodeBasicHtmlEntities(request.songTitle).trim()
+        val decodedArtist = decodeBasicHtmlEntities(request.artistName)
+            .replace(LABEL_OR_NOISE_ARTIST_REGEX, "")
+            .replace(DURATION_SUFFIX_REGEX, "")
+            .trim()
+        val decodedAlbum = decodeBasicHtmlEntities(request.albumName).trim()
+
+        val cleanTitle = cleanSongTitle(decodedTitle, preserveSpecialVersion = userWantsSpecialVersion)
+            .ifBlank { decodedTitle.lowercase() }
+        val cleanAlbum = cleanAlbumTitle(decodedAlbum)
+
+        val artistTokens = decodedArtist
+            .split(ARTIST_QUERY_SPLIT_REGEX)
+            .map { it.trim() }
+            .filter { token ->
+                token.isNotBlank() && !TrackIdentityMatcher.isGenericArtist(token)
+            }
+        val primaryArtist = artistTokens.firstOrNull().orEmpty()
+        val compactMultiArtist = artistTokens.take(2).joinToString(" ").trim()
+
+        // JioSaavn search accuracy degrades when `&`, commas, or soundtrack suffixes pollute `q`;
+        // query cleanly with primary artist first, then clean album, and always keep clean title fallback.
+        return buildList {
+            if (userWantsSpecialVersion && decodedTitle.isNotBlank()) {
+                if (primaryArtist.isNotBlank()) add("$decodedTitle $primaryArtist".trim())
+                add(decodedTitle)
+            }
+            if (primaryArtist.isNotBlank()) add("$cleanTitle $primaryArtist".trim())
+            if (cleanAlbum.isNotBlank() && !cleanAlbum.equals(cleanTitle, ignoreCase = true)) {
+                add("$cleanTitle $cleanAlbum".trim())
+            }
+            if (compactMultiArtist.isNotBlank() && !compactMultiArtist.equals(primaryArtist, ignoreCase = true)) {
+                add("$cleanTitle $compactMultiArtist".trim())
+            }
+            add(cleanTitle)
+            if (decodedTitle.isNotBlank() && !decodedTitle.equals(cleanTitle, ignoreCase = true)) {
+                add(decodedTitle)
+            }
+        }.filter { it.isNotBlank() }.distinctBy { it.lowercase() }.take(4)
+    }
+
+    private fun cleanAlbumTitle(album: String): String {
+        if (album.isBlank()) return ""
+        return album
+            .replace(FROM_MOVIE_BRACKET_REGEX, "")
+            .replace(ALBUM_NOISE_REGEX, "")
+            .replace(MULTI_SPACE_REGEX, " ")
+            .trim()
     }
 
     private fun cleanSongTitle(title: String, preserveSpecialVersion: Boolean = false): String {

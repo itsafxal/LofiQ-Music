@@ -627,17 +627,17 @@ class YouTubeStreamExtractor @Inject constructor(
         videoId: String,
         preferredQuality: AudioQuality
     ): Pair<ResolutionResult?, String?> {
-        val url = "https://www.youtube.com/youtubei/v1/player?key=AIzaSyB-63vPrdThhKuerbB2N_l7Kwwcxj6yUAc&prettyPrint=false"
+        val url = "https://www.youtube.com/youtubei/v1/player?key=AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8&prettyPrint=false"
         val payload = buildJsonObject {
             putJsonObject("context") {
                 putJsonObject("client") {
                     put("clientName", "IOS")
-                    put("clientVersion", "19.45.4")
+                    put("clientVersion", "20.10.4")
                     put("deviceMake", "Apple")
                     put("platform", "MOBILE")
                     put("deviceModel", "iPhone16,2")
                     put("osName", "iPhone")
-                    put("osVersion", "18.1.0.22B83")
+                    put("osVersion", "18.3.2.22D82")
                     put("hl", getClientLanguage())
                     put("gl", getClientCountry())
                 }
@@ -655,14 +655,15 @@ class YouTubeStreamExtractor @Inject constructor(
         val reqBuilder = Request.Builder()
             .url(url)
             .post(payload.toString().toRequestBody(jsonMediaType))
-            .header("User-Agent", "com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 18_1_0 like Mac OS X;)")
+            .header("User-Agent", "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)")
             .header("X-YouTube-Client-Name", "5")
+            .header("X-YouTube-Client-Version", "20.10.4")
 
         val response = httpClient.newCall(reqBuilder.build()).awaitResponse()
         response.use { resp ->
             if (!resp.isSuccessful) return Pair(null, "HTTP ${resp.code}")
             val body = resp.body?.string() ?: return Pair(null, "Empty response body")
-            return parseInnerTubePlayerResponse(videoId, body, preferredQuality)
+            return parseInnerTubePlayerResponse(videoId, body, preferredQuality, sourceClientTag = "IOS")
         }
     }
 
@@ -705,10 +706,11 @@ class YouTubeStreamExtractor @Inject constructor(
         }
     }
 
-    private suspend fun parseInnerTubePlayerResponse(
+    internal suspend fun parseInnerTubePlayerResponse(
         videoId: String,
         jsonStr: String,
-        preferredQuality: AudioQuality
+        preferredQuality: AudioQuality,
+        sourceClientTag: String = ""
     ): Pair<ResolutionResult?, String?> {
         try {
             val root = json.parseToJsonElement(jsonStr).jsonObject
@@ -803,8 +805,8 @@ class YouTubeStreamExtractor @Inject constructor(
                 selected.url.contains("c=ANDROID") || selected.url.contains("c=ANDROID_TESTSUITE") -> mapOf(
                     "User-Agent" to "com.google.android.youtube/21.26.364 (Linux; U; Android 11) gzip"
                 )
-                selected.url.contains("c=IOS") -> mapOf(
-                    "User-Agent" to "com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 18_1_0 like Mac OS X;)"
+                sourceClientTag == "IOS" || selected.url.contains("c=IOS") || selected.url.contains("c=EgVo2aDSNQ") -> mapOf(
+                    "User-Agent" to "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
                 )
                 selected.url.contains("c=WEB_REMIX") -> mapOf(
                     "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"

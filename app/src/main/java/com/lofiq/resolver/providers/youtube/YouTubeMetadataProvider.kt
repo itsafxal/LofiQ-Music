@@ -153,9 +153,11 @@ class YouTubeMetadataProvider @Inject constructor(
             }
         }
 
-        // 3. Fallback: YouTube standard public search endpoint
+        // 3. Fallback: YouTube standard public search endpoint (strictly bounded)
         try {
-            val publicResults = searchPublicHtml(query, limit).filter { isValidSong(it) }
+            val publicResults = withTimeoutOrNull(2_000L) {
+                searchPublicHtml(query, limit).filter { isValidSong(it) }
+            }.orEmpty()
             if (publicResults.isNotEmpty()) {
                 return@withContext YtSearchSongPage(publicResults, null)
             }
@@ -206,7 +208,7 @@ class YouTubeMetadataProvider @Inject constructor(
                 .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
                 .build()
 
-            httpClient.newCall(request).awaitResponse().use { response ->
+            mirrorManager.fastMirrorClient.newCall(request).awaitResponse().use { response ->
                 if (response.isSuccessful) {
                     val body = response.body?.string() ?: return@withContext emptyList()
                     val rootArray = json.parseToJsonElement(body).jsonArray
@@ -1504,7 +1506,7 @@ class YouTubeMetadataProvider @Inject constructor(
             .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
             .build()
 
-        httpClient.newCall(request).awaitResponse().use { response ->
+        mirrorManager.fastMirrorClient.newCall(request).awaitResponse().use { response ->
             if (!response.isSuccessful) return emptyList()
 
             val html = response.body?.string() ?: return emptyList()

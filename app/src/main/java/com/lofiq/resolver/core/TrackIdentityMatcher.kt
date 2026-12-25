@@ -545,7 +545,8 @@ object TrackIdentityMatcher {
 
         val isTitleAccepted = titleScore >= 0.62
         val isDurationAccepted = requestedDurationSec <= 0 || candidate.durationSeconds <= 0 ||
-                (durationDiff <= 45 && (durationDiff <= 25 || titleScore >= 0.85))
+                (durationDiff <= 45 && (durationDiff <= 25 || titleScore >= 0.85)) ||
+                (durationDiff <= 60 && titleScore >= 0.92 && (isArtistMatch || isTrustedChannelMatch))
 
         if (isContradictory) {
             return MatchEvaluation(

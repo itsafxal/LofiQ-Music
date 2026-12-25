@@ -88,7 +88,6 @@ class PipedMirrorManager @Inject constructor(
             }
             .sortedBy { if (it.latencyMs > 0) it.latencyMs else 9999L }
             .map { it.url }
-            .ifEmpty { DEFAULT_MIRRORS.take(2) }
     }
 
     fun getHealthyStreamMirrors(): List<String> {
@@ -100,7 +99,6 @@ class PipedMirrorManager @Inject constructor(
             }
             .sortedBy { if (it.latencyMs > 0) it.latencyMs else 9999L }
             .map { it.url }
-            .ifEmpty { DEFAULT_MIRRORS.take(2) }
     }
 
     fun recordSuccess(url: String, latencyMs: Long, capability: MirrorCapability = MirrorCapability.BOTH) {

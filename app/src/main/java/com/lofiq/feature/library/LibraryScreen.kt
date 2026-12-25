@@ -461,18 +461,19 @@ private fun LibraryHomeScreen(
                     .statusBarsPadding()
                     .padding(start = 20.dp, end = 20.dp, top = 6.dp, bottom = 10.dp)
             ) {
+                val festiveTheme = com.lofiq.core.theme.LocalFestiveTheme.current
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(bottom = 8.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Image(
-                        painter = painterResource(id = R.drawable.app_logo_transparent),
-                        contentDescription = "LofiQ Logo",
-                        modifier = Modifier.size(34.dp)
+                    com.lofiq.ui.components.FestiveBrandLogo(
+                        size = 34.dp,
+                        festiveTheme = festiveTheme
                     )
+                    com.lofiq.ui.components.FestiveHeaderPill(festiveTheme = festiveTheme)
                 }
 
                 Text(

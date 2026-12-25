@@ -54,7 +54,7 @@ object PlaybackModule {
                     val ua = when {
                         urlStr.contains("c=ANDROID_VR") -> "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
                         urlStr.contains("c=ANDROID_MUSIC") -> "com.google.android.apps.youtube.music/7.27.52 (Linux; U; Android 11) gzip"
-                        urlStr.contains("c=IOS") -> "com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 18_1_0 like Mac OS X;)"
+                        urlStr.contains("c=IOS") || urlStr.contains("c=EgVo2aDSNQ") -> "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
                         urlStr.contains("c=WEB") || urlStr.contains("c=WEB_REMIX") -> "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
                         else -> "com.google.android.youtube/21.26.364 (Linux; U; Android 11) gzip"
                     }
@@ -77,9 +77,161 @@ object PlaybackModule {
         val extractorsFactory = androidx.media3.extractor.DefaultExtractorsFactory()
             .setConstantBitrateSeekingEnabled(true)
 
-        val dataSourceFactory = androidx.media3.datasource.DefaultDataSource.Factory(context, httpDataSourceFactory)
+        val chunkedGoogleVideoFactory = ChunkedGoogleVideoDataSourceFactory(httpDataSourceFactory)
+        val dataSourceFactory = androidx.media3.datasource.DefaultDataSource.Factory(context, chunkedGoogleVideoFactory)
 
         return DefaultMediaSourceFactory(dataSourceFactory, extractorsFactory)
+    }
+
+    /**
+     * Wraps GoogleVideo progressive URLs with bounded Byte-Range requests (448 KB chunks)
+     * so clients such as YouTube IOS do not immediately reject open-ended `Range: bytes=0-` with HTTP 403.
+     */
+    private class ChunkedGoogleVideoDataSourceFactory(
+        private val upstreamFactory: androidx.media3.datasource.HttpDataSource.Factory
+    ) : androidx.media3.datasource.DataSource.Factory {
+        override fun createDataSource(): androidx.media3.datasource.DataSource =
+            ChunkedGoogleVideoDataSource(upstreamFactory.createDataSource())
+    }
+
+    private class ChunkedGoogleVideoDataSource(
+        private val upstream: androidx.media3.datasource.HttpDataSource
+    ) : androidx.media3.datasource.DataSource {
+        companion object {
+            private const val CHUNK_SIZE_BYTES = 448_000L
+        }
+
+        private var baseDataSpec: androidx.media3.datasource.DataSpec? = null
+        private var chunkedMode: Boolean = false
+        private var currentPosition: Long = 0L
+        private var remainingRequested: Long = C.LENGTH_UNSET.toLong()
+        private var totalContentLength: Long = C.LENGTH_UNSET.toLong()
+        private var currentChunkRemaining: Long = 0L
+        private var openedUpstream: Boolean = false
+
+        override fun addTransferListener(transferListener: androidx.media3.datasource.TransferListener) {
+            upstream.addTransferListener(transferListener)
+        }
+
+        override fun open(dataSpec: androidx.media3.datasource.DataSpec): Long {
+            baseDataSpec = dataSpec
+            currentPosition = dataSpec.position
+            remainingRequested = dataSpec.length
+            totalContentLength = C.LENGTH_UNSET.toLong()
+            currentChunkRemaining = 0L
+
+            val isGoogleVideo = dataSpec.uri.host?.contains("googlevideo.com", ignoreCase = true) == true
+            chunkedMode = isGoogleVideo &&
+                (dataSpec.length == C.LENGTH_UNSET.toLong() || dataSpec.length > CHUNK_SIZE_BYTES)
+
+            if (!chunkedMode) {
+                openedUpstream = true
+                return upstream.open(dataSpec)
+            }
+
+            if (!openNextChunk()) {
+                return 0L
+            }
+            return when {
+                dataSpec.length != C.LENGTH_UNSET.toLong() -> dataSpec.length
+                totalContentLength != C.LENGTH_UNSET.toLong() ->
+                    (totalContentLength - dataSpec.position).coerceAtLeast(0L)
+                else -> C.LENGTH_UNSET.toLong()
+            }
+        }
+
+        private fun openNextChunk(): Boolean {
+            val spec = baseDataSpec ?: return false
+            if (remainingRequested == 0L) return false
+            if (totalContentLength != C.LENGTH_UNSET.toLong() && currentPosition >= totalContentLength) {
+                return false
+            }
+
+            closeUpstreamQuietly()
+            val maxByRemaining = if (remainingRequested != C.LENGTH_UNSET.toLong()) {
+                minOf(CHUNK_SIZE_BYTES, remainingRequested)
+            } else {
+                CHUNK_SIZE_BYTES
+            }
+            val maxByTotal = if (totalContentLength != C.LENGTH_UNSET.toLong()) {
+                minOf(maxByRemaining, (totalContentLength - currentPosition).coerceAtLeast(0L))
+            } else {
+                maxByRemaining
+            }
+            if (maxByTotal <= 0L) return false
+
+            val chunkSpec = spec.buildUpon()
+                .setPosition(currentPosition)
+                .setLength(maxByTotal)
+                .build()
+
+            val openedLen = upstream.open(chunkSpec)
+            openedUpstream = true
+
+            // Parse total object size from Content-Range: bytes start-end/total (case-insensitive for HTTP/2)
+            if (totalContentLength == C.LENGTH_UNSET.toLong()) {
+                val contentRange = upstream.responseHeaders.entries
+                    .firstOrNull { it.key.equals("Content-Range", ignoreCase = true) }
+                    ?.value
+                    ?.firstOrNull()
+                val slashTotal = contentRange?.substringAfter('/', "")?.trim()?.toLongOrNull()
+                if (slashTotal != null && slashTotal > 0L) {
+                    totalContentLength = slashTotal
+                }
+            }
+
+            currentChunkRemaining = if (openedLen != C.LENGTH_UNSET.toLong()) openedLen else maxByTotal
+            return currentChunkRemaining > 0L || openedLen == C.LENGTH_UNSET.toLong()
+        }
+
+        override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+            if (!chunkedMode) return upstream.read(buffer, offset, length)
+            if (length == 0) return 0
+            if (remainingRequested == 0L) return C.RESULT_END_OF_INPUT
+
+            while (true) {
+                val toRead = if (remainingRequested != C.LENGTH_UNSET.toLong()) {
+                    minOf(length.toLong(), remainingRequested).toInt()
+                } else {
+                    length
+                }
+                val bytesRead = upstream.read(buffer, offset, toRead)
+                if (bytesRead > 0) {
+                    currentPosition += bytesRead
+                    if (remainingRequested != C.LENGTH_UNSET.toLong()) {
+                        remainingRequested = (remainingRequested - bytesRead).coerceAtLeast(0L)
+                    }
+                    if (currentChunkRemaining > 0L) {
+                        currentChunkRemaining = (currentChunkRemaining - bytesRead).coerceAtLeast(0L)
+                    }
+                    return bytesRead
+                }
+                if (bytesRead == C.RESULT_END_OF_INPUT) {
+                    if (!openNextChunk()) {
+                        return C.RESULT_END_OF_INPUT
+                    }
+                } else {
+                    return bytesRead
+                }
+            }
+        }
+
+        override fun getUri(): android.net.Uri? = upstream.uri ?: baseDataSpec?.uri
+
+        override fun getResponseHeaders(): Map<String, List<String>> = upstream.responseHeaders
+
+        override fun close() {
+            closeUpstreamQuietly()
+            baseDataSpec = null
+            chunkedMode = false
+        }
+
+        private fun closeUpstreamQuietly() {
+            if (openedUpstream) {
+                openedUpstream = false
+                runCatching { upstream.close() }
+            }
+        }
     }
 
     private fun createDspRenderersFactory(

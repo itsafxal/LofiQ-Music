@@ -180,6 +180,20 @@ class SettingsViewModel @Inject constructor(
         initialValue = SettingsUiState()
     )
 
+    val festiveThemeEnabled: StateFlow<Boolean> = settingsRepository.festiveThemeEnabled
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000),
+            initialValue = true
+        )
+
+    val dismissedFestiveEventId: StateFlow<String?> = settingsRepository.dismissedFestiveEventId
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000),
+            initialValue = null
+        )
+
     val currentLauncherIcon: AppIconTheme
         get() = appIconManager.getCurrentActiveIconTheme()
 
@@ -343,6 +357,19 @@ class SettingsViewModel @Inject constructor(
     fun setPerformanceModeEnabled(enabled: Boolean) {
         viewModelScope.launch {
             settingsRepository.setPerformanceModeEnabled(enabled)
+        }
+    }
+
+    fun setFestiveThemeEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            settingsRepository.setFestiveThemeEnabled(enabled)
+        }
+    }
+
+    fun dismissFestiveBanner(eventId: String) {
+        if (eventId.isBlank()) return
+        viewModelScope.launch {
+            settingsRepository.setDismissedFestiveEventId(eventId)
         }
     }
 
