@@ -184,14 +184,21 @@ class JioSaavnClient @Inject constructor(
             ?: obj["title"]?.jsonPrimitive?.content ?: return null
 
         val moreInfo = obj["more_info"]?.jsonObject
+        val artistMap = moreInfo?.get("artistMap")?.jsonObject
+        val mapPrimaryArtists = extractArtistMapNames(artistMap, "primary_artists")
+        val mapFeaturedArtists = extractArtistMapNames(artistMap, "featured_artists")
         val primaryArtists = obj["primary_artists"]?.jsonPrimitive?.contentOrNull
         val singers = moreInfo?.get("singers")?.jsonPrimitive?.contentOrNull
         val music = moreInfo?.get("music")?.jsonPrimitive?.contentOrNull
         val subtitle = obj["subtitle"]?.jsonPrimitive?.contentOrNull
 
-        val artistList = listOfNotNull(primaryArtists, singers, music, subtitle)
-            .flatMap { it.split(",", "&", "/", ";") }
-            .map { it.trim() }
+        val artistList = (
+            mapPrimaryArtists +
+                mapFeaturedArtists +
+                listOfNotNull(primaryArtists, singers, music, subtitle)
+                    .flatMap { it.split(",", "&", "/", ";") }
+            )
+            .map { cleanHtmlEntities(it).trim() }
             .filter { it.isNotBlank() && !it.equals("Unknown Artist", ignoreCase = true) }
             .distinct()
 
@@ -237,6 +244,14 @@ class JioSaavnClient @Inject constructor(
             language = cleanHtmlEntities(language),
             label = cleanHtmlEntities(label)
         )
+    }
+
+    private fun extractArtistMapNames(artistMap: JsonObject?, field: String): List<String> {
+        val entries = artistMap?.get(field) as? JsonArray ?: return emptyList()
+        return entries.mapNotNull { elem ->
+            val obj = elem as? JsonObject ?: return@mapNotNull null
+            obj["name"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotBlank() }
+        }
     }
 
     suspend fun getAutocomplete(query: String): Pair<List<com.lofiq.core.model.Song>, List<String>> {

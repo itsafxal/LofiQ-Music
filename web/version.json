@@ -1,32 +1,32 @@
 {
-  "versionCode": 79,
-  "versionName": "2.0.4",
+  "versionCode": 80,
+  "versionName": "2.0.5",
   "minSupportedVersion": 1,
-  "releaseDate": "2026-12-25",
+  "releaseDate": "2026-12-29",
   "apkUrl": "/downloads/LofiQ.apk",
   "apkSize": "8.9 MB",
-  "checksum": "379240588448accb9f01455026a45c9acab0975b2dde34e7b6f7143467b6c26c",
+  "checksum": "3e674395b6dae140836042f3325fb149bf49a35c42bd692f4947b9d3e1f8fce0",
   "releaseNotes": [
-    "Official Production Release (v2.0.4 - Build 79)",
-    "Reliable Playback & Seamless Stream Recovery: Eliminated infinite 'Waiting for connection' loops and HTTP 403 stalls via bounded chunked YouTube streaming, automatic 320kbps JioSaavn fallback, and strict audio-UI sync.",
-    "Instant Home Discovery & Search Availability: Removed dead mirror delays for near-instant Home loading and improved Home/Search match playback reliability across languages.",
-    "Dynamic Festive Liquid Glass Theme & Holiday Wishes: Added Remote Config-driven festive visuals (Christmas, New Year, Eid, Onam presets) and automatic holiday wish notifications."
+    "Major Bug Fix & Stability Release (v2.0.5 - Build 80)",
+    "Major Mobile Playback Fix: Resolved the YouTube 1 MB mid-song HTTP 403 cutoff, eliminated endless buffering/loading and 'Connection unstable' retry loops, and fixed JioSaavn 320kbps artist matching (artistMap) for uninterrupted playback.",
+    "Zero AudioFocus Stalls: Removed background WebView audio-focus theft so playback continues smoothly without unexpected pauses or 10-second freezes.",
+    "Major Android TV Remote & Playback Fix: Added full D-pad remote navigation, high-contrast luminous TV focus highlights across cards/tabs/player controls, clickable TV Play/Pause/Next controls, and horizontal carousel remote scrolling."
   ],
   "android": {
-    "versionCode": 79,
-    "versionName": "2.0.4",
+    "versionCode": 80,
+    "versionName": "2.0.5",
     "minSupportedVersion": 1,
-    "releaseDate": "2026-12-25",
+    "releaseDate": "2026-12-29",
     "apkUrl": "/downloads/LofiQ.apk",
     "apkSize": "8.9 MB",
-    "checksum": "379240588448accb9f01455026a45c9acab0975b2dde34e7b6f7143467b6c26c",
+    "checksum": "3e674395b6dae140836042f3325fb149bf49a35c42bd692f4947b9d3e1f8fce0",
     "releaseNotes": [
-      "Official Production Release (v2.0.4 - Build 79)",
-      "Reliable Playback & Seamless Stream Recovery: Eliminated infinite 'Waiting for connection' loops and HTTP 403 stalls via bounded chunked YouTube streaming, automatic 320kbps JioSaavn fallback, and strict audio-UI sync.",
-      "Instant Home Discovery & Search Availability: Removed dead mirror delays for near-instant Home loading and improved Home/Search match playback reliability across languages.",
-      "Dynamic Festive Liquid Glass Theme & Holiday Wishes: Added Remote Config-driven festive visuals (Christmas, New Year, Eid, Onam presets) and automatic holiday wish notifications."
+      "Major Bug Fix & Stability Release (v2.0.5 - Build 80)",
+      "Major Mobile Playback Fix: Resolved the YouTube 1 MB mid-song HTTP 403 cutoff, eliminated endless buffering/loading and 'Connection unstable' retry loops, and fixed JioSaavn 320kbps artist matching (artistMap) for uninterrupted playback.",
+      "Zero AudioFocus Stalls: Removed background WebView audio-focus theft so playback continues smoothly without unexpected pauses or 10-second freezes.",
+      "Major Android TV Remote & Playback Fix: Added full D-pad remote navigation, high-contrast luminous TV focus highlights across cards/tabs/player controls, clickable TV Play/Pause/Next controls, and horizontal carousel remote scrolling."
     ],
-    "apkSizeBytes": 9291009
+    "apkSizeBytes": 9291005
   },
   "windows": {
     "versionName": "1.0.5",
@@ -61,5 +61,5 @@
       "⌨️ Windows System Media Transport Controls (SMTC), Hardware Media Keys & LRCLIB Lyrics"
     ]
   },
-  "apkSizeBytes": 9291009
+  "apkSizeBytes": 9291005
 }

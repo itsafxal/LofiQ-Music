@@ -109,11 +109,14 @@ class ResolverManager @Inject constructor(
 
             // Priority preserves user-selected source first (exact YouTube ID for YouTube tracks,
             // direct JioSaavn 320kbps ID/match for JioSaavn tracks), falling back strictly via identity verification.
+            // If a provider already failed during playback (failedProviderId), keep it as a final PO-Token/retry fallback
+            // behind un-failed providers instead of removing it completely.
             val eligibleProviders = providers
                 .filter { it.canHandle(request) }
                 .sortedWith(
                     compareBy { provider ->
                         when {
+                            request.failedProviderId != null && provider.providerId == request.failedProviderId -> 20
                             request.providerHint != null && provider.providerId == request.providerHint -> 0
                             isExplicitYtId && provider.providerId == "youtube" -> 1
                             isJioSaavnId && provider.providerId == "jiosaavn" -> 1
@@ -163,10 +166,10 @@ class ResolverManager @Inject constructor(
                     try {
                         val currentRemaining = request.timeoutMs - (System.currentTimeMillis() - pipelineStart)
                         val providerTimeout = when (provider.providerId) {
-                            "youtube" -> if (hasRemainingFallback) {
-                                minOf(5_000L, maxOf(3_500L, currentRemaining - 2_500L))
-                            } else {
-                                maxOf(6_500L, minOf(10_000L, currentRemaining))
+                            "youtube" -> when {
+                                request.forceYouTubePoToken -> maxOf(9_000L, minOf(12_000L, currentRemaining))
+                                hasRemainingFallback -> minOf(5_000L, maxOf(3_500L, currentRemaining - 2_500L))
+                                else -> maxOf(6_500L, minOf(10_000L, currentRemaining))
                             }
                             else -> minOf(7_000L, maxOf(2_500L, currentRemaining))
                         }
@@ -279,6 +282,12 @@ class ResolverManager @Inject constructor(
             cached.songId == TrackIdentityMatcher.extractYouTubeVideoId(request.songId)
         if (!songIdMatches) return false
         if (cached.isExpired || cached.cachePolicyVersion < ResolutionResult.CURRENT_POLICY_VERSION) return false
+        if (request.forceYouTubePoToken &&
+            cached.providerId == "youtube" &&
+            !cached.streamUrl.contains("pot=", ignoreCase = true)
+        ) {
+            return false
+        }
         if (!request.allowFallback && request.providerHint != null && cached.providerId != request.providerHint) {
             return false
         }

@@ -203,8 +203,9 @@ fun SearchScreen(
         }
     }
 
+    val isTvDevice = LocalIsTvDevice.current
     LaunchedEffect(Unit) {
-        if (initialQuery.isNullOrBlank()) {
+        if (!isTvDevice && initialQuery.isNullOrBlank()) {
             delay(280L)
             focusRequester.requestFocus()
             keyboardController?.show()

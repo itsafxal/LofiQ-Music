@@ -4,18 +4,28 @@ import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.border
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.contentDescription
@@ -29,7 +39,7 @@ import androidx.compose.ui.unit.dp
 /**
  * LofiQ hairline scrubber: a sleek capsule with no bulky thumb knob,
  * which dynamically thickens under the finger and smoothly settles back when released.
- * Accurately seeks on tap and horizontal drag.
+ * Accurately seeks on tap, horizontal drag, and D-pad Left/Right remote navigation.
  */
 @Composable
 fun ThinSlider(
@@ -44,9 +54,11 @@ fun ThinSlider(
 ) {
     var dragging by remember { mutableStateOf(false) }
     var internalFraction by remember(value) { mutableFloatStateOf(value.coerceIn(0f, 1f)) }
+    val focusInteractionSource = remember { MutableInteractionSource() }
+    val isFocused by focusInteractionSource.collectIsFocusedAsState()
 
     val height by animateDpAsState(
-        targetValue = if (dragging) activeHeight else idleHeight,
+        targetValue = if (dragging || isFocused) activeHeight else idleHeight,
         animationSpec = spring(
             dampingRatio = Spring.DampingRatioMediumBouncy,
             stiffness = Spring.StiffnessMediumLow,
@@ -63,6 +75,34 @@ fun ThinSlider(
         modifier = modifier
             .fillMaxWidth()
             .heightIn(min = 48.dp)
+            .then(
+                if (isFocused) {
+                    Modifier.border(2.dp, Color.White.copy(alpha = 0.92f), RoundedCornerShape(12.dp))
+                } else {
+                    Modifier
+                }
+            )
+            .focusable(interactionSource = focusInteractionSource)
+            .onKeyEvent { keyEvent ->
+                if (keyEvent.type != KeyEventType.KeyDown) return@onKeyEvent false
+                when (keyEvent.key) {
+                    Key.DirectionLeft, Key.MediaRewind -> {
+                        val next = (displayFraction - 0.05f).coerceIn(0f, 1f)
+                        internalFraction = next
+                        currentOnValueChange(next)
+                        currentOnValueChangeFinished?.invoke()
+                        true
+                    }
+                    Key.DirectionRight, Key.MediaFastForward -> {
+                        val next = (displayFraction + 0.05f).coerceIn(0f, 1f)
+                        internalFraction = next
+                        currentOnValueChange(next)
+                        currentOnValueChangeFinished?.invoke()
+                        true
+                    }
+                    else -> false
+                }
+            }
             .semantics {
                 contentDescription = "Playback position"
                 stateDescription = "${(displayFraction * 100f).toInt()}%"

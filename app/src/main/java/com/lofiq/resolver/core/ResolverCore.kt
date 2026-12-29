@@ -53,7 +53,9 @@ data class ResolveRequest(
     val allowFallback: Boolean = true,
     val timeoutMs: Long = 15_000L,
     val requestId: String? = null,
-    val language: String = ""
+    val language: String = "",
+    val forceYouTubePoToken: Boolean = false,
+    val failedProviderId: String? = null
 )
 
 @Serializable

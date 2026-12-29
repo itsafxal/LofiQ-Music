@@ -6,6 +6,7 @@ import androidx.compose.animation.*
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -21,6 +22,9 @@ import androidx.compose.ui.draw.BlurredEdgeTreatment
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.ExperimentalComposeUiApi
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asComposeRenderEffect
@@ -128,6 +132,10 @@ fun MainScreen(
     val navBackStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = navBackStackEntry?.destination?.route ?: NavScreen.HOME.route
     val adaptiveNavController = rememberAdaptiveNavigationController()
+    val isTvDevice = LocalIsTvDevice.current
+    LaunchedEffect(isTvDevice) {
+        adaptiveNavController.updateTvMode(isTvDevice)
+    }
     val isImeVisible = WindowInsets.ime.getBottom(density) > 0
 
     val completedImport by (spotifyImportHelper?.lastCompletedImport ?: remember { kotlinx.coroutines.flow.flowOf(null) }).collectAsState(initial = null)
@@ -593,14 +601,16 @@ fun MainScreen(
 
         val focusManager = LocalFocusManager.current
         val keyboardController = LocalSoftwareKeyboardController.current
-        LaunchedEffect(isFullPlayerVisible, isOnboardingVisible) {
-            if (isFullPlayerVisible || isOnboardingVisible) {
+        val isModalOrPlayerCoveringBackground = isFullPlayerVisible || isOnboardingVisible || isUpdateDialogVisible || showListenTogetherSheet
+        LaunchedEffect(isModalOrPlayerCoveringBackground) {
+            if (isModalOrPlayerCoveringBackground) {
                 focusManager.clearFocus(force = true)
                 keyboardController?.hide()
             }
         }
 
         // Shared Level A Backdrop Source: Ambient atmosphere + primary page content (never wraps floating overlays)
+        @OptIn(ExperimentalComposeUiApi::class)
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -608,7 +618,18 @@ fun MainScreen(
                     if (shouldRecordAppBackdrop) Modifier.layerBackdrop(appBackdrop) else Modifier
                 )
                 .then(
-                    if (isFullPlayerVisible || isOnboardingVisible) Modifier.clearAndSetSemantics {} else Modifier
+                    if (isModalOrPlayerCoveringBackground) {
+                        Modifier
+                            .clearAndSetSemantics {}
+                            .focusGroup()
+                            .focusProperties {
+                                canFocus = false
+                                @Suppress("DEPRECATION")
+                                enter = { FocusRequester.Cancel }
+                            }
+                    } else {
+                        Modifier
+                    }
                 )
                 .then(backgroundBlurModifier)
         ) {

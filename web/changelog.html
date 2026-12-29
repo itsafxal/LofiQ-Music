@@ -129,7 +129,36 @@
     <!-- CHANGELOG FEED -->
     <section style="max-width: 900px; margin: 0 auto; padding: 0 24px 80px 24px;">
       
-      <!-- RELEASE 1: Android v2.0.4 (Latest Stable) -->
+      <!-- RELEASE 1: Android & TV v2.0.5 (Latest Stable) -->
+      <article class="changelog-card liquid-glass-card" style="margin-bottom: 32px;">
+        <div class="changelog-header">
+          <div>
+            <div class="changelog-tag" style="background: rgba(255, 255, 255, 0.12); color: #fff;">Android &amp; TV Release</div>
+            <h2 class="changelog-title" style="font-size: 1.4rem;">v2.0.5 (Build 80) — Major Playback Stability Fix &amp; Android TV Remote Control Upgrade</h2>
+            <p class="changelog-date">December 29, 2026</p>
+          </div>
+          <div class="changelog-version-wrap">
+            <span class="version-chip dynamic-version">v2.0.5</span>
+            <span class="version-stable">Latest Stable</span>
+          </div>
+        </div>
+
+        <ul class="changelog-list">
+          <li><span class="bullet">&#10022;</span> 🚀 <strong>Major Bug Fix &amp; Stability Release (v2.0.5 - Build 80):</strong> Resolves critical YouTube mid-stream playback interruptions on mobile and delivers complete D-pad remote control support on Android TV &amp; Google TV.</li>
+          <li><span class="bullet">&#10022;</span> 🎵 <strong>YouTube 1 MB Cutoff &amp; Infinite Loop Fix:</strong> Prevented retry counters from resetting at the exact 403 byte barrier, excluded HTTP 403 stream rejections from endless offline reconnect loops, fixed JioSaavn <code>artistMap</code> primary-artist extraction for seamless 320kbps AAC failover, and eliminated background WebView <code>AUDIOFOCUS_LOSS</code> interruptions.</li>
+          <li><span class="bullet">&#10022;</span> 📺 <strong>Full Android TV Remote &amp; D-Pad Fix:</strong> Added visible high-contrast TV focus highlights across cards, tabs, MiniPlayer, and Full Player controls, replaced touch-only player tap detectors with D-pad focusable buttons, unlocked left/right remote scrolling across Home carousels, and fixed modal scrim focus traps.</li>
+        </ul>
+
+        <div style="margin-top: 20px; display: flex; gap: 12px; align-items: center; flex-wrap: wrap;">
+          <a href="/downloads/LofiQ.apk" download="LofiQ.apk" class="liquid-btn-primary dynamic-download-btn" style="text-decoration: none; padding: 8px 18px; font-size: 0.85rem;">
+            <span>Download APK (<span class="dynamic-size">8.9 MB</span>)</span>
+          </a>
+          <a href="/android-download" style="color: var(--text-silver); text-decoration: none; font-size: 0.85rem;">Android &rarr;</a>
+          <a href="/tv-download" style="color: var(--text-silver); text-decoration: none; font-size: 0.85rem;">Android TV &rarr;</a>
+        </div>
+      </article>
+
+      <!-- RELEASE 2: Android v2.0.4 -->
       <article class="changelog-card liquid-glass-card" style="margin-bottom: 32px;">
         <div class="changelog-header">
           <div>
@@ -138,8 +167,7 @@
             <p class="changelog-date">December 25, 2026</p>
           </div>
           <div class="changelog-version-wrap">
-            <span class="version-chip dynamic-version">v2.0.4</span>
-            <span class="version-stable">Latest Stable</span>
+            <span class="version-chip">v2.0.4</span>
           </div>
         </div>
 

@@ -27,8 +27,8 @@ android {
         applicationId = "com.sargamify.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 79
-        versionName = "2.0.4"
+        versionCode = 80
+        versionName = "2.0.5"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         multiDexEnabled = true

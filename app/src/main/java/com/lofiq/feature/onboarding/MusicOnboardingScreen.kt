@@ -61,6 +61,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.semantics.Role
@@ -87,6 +88,7 @@ import com.lofiq.ui.navigation.LockCompactNavigationWhileActive
 import com.lofiq.ui.theme.AccentWhite
 import com.lofiq.ui.theme.BackgroundBlack
 import com.lofiq.ui.theme.LiquidGlassTokens
+import com.lofiq.ui.theme.LocalIsTvDevice
 import com.lofiq.ui.theme.isLiquidGlassActive
 import com.lofiq.ui.theme.TextPrimary
 import com.lofiq.ui.theme.TextSecondary
@@ -115,11 +117,13 @@ fun MusicOnboardingScreen(
 
     val scrimInteractionSource = remember { MutableInteractionSource() }
     val cardInteractionSource = remember { MutableInteractionSource() }
+    val isTvDevice = LocalIsTvDevice.current
 
     Box(
         modifier = modifier
             .fillMaxSize()
             .background(Color.Black.copy(alpha = 0.56f))
+            .focusProperties { canFocus = false }
             .clickable(
                 interactionSource = scrimInteractionSource,
                 indication = null
@@ -139,6 +143,8 @@ fun MusicOnboardingScreen(
                 .fillMaxWidth()
                 .widthIn(max = 520.dp)
                 .heightIn(max = 660.dp)
+                .then(if (isTvDevice) Modifier.heightIn(max = 480.dp) else Modifier)
+                .focusProperties { canFocus = false }
                 .clickable(
                     interactionSource = cardInteractionSource,
                     indication = null

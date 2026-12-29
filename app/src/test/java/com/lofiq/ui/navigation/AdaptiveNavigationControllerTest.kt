@@ -217,4 +217,19 @@ class AdaptiveNavigationControllerTest {
         assertEquals(initialHomeSignal, controller.homeReturnSignal)
         assertEquals(initialLibSignal, controller.libraryReturnSignal)
     }
+
+    @Test
+    fun `TV mode preserves expanded primary navigation during vertical D-pad scrolling`() {
+        val controller = newController()
+        controller.updateTvMode(true)
+        controller.updateEnvironment(route = NavScreen.HOME.route, fullPlayerVisible = false, imeVisible = false)
+
+        // Downward scroll past collapse threshold must keep EXPANDED on TV so D-pad tabs remain reachable
+        controller.scrollTracker.onVerticalScroll(deltaX = 0f, deltaY = -120f, isCompactLocked = controller.isCompactLocked)
+        assertEquals(AdaptiveNavMode.EXPANDED, controller.currentMode)
+
+        // FullPlayer still hides bottom controls on TV
+        controller.updateEnvironment(route = NavScreen.HOME.route, fullPlayerVisible = true, imeVisible = false)
+        assertEquals(AdaptiveNavMode.HIDDEN, controller.currentMode)
+    }
 }

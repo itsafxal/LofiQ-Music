@@ -98,7 +98,11 @@ class YouTubeResolver private constructor(
             val candidateId = candidateRef.videoId
             try {
                 val updatedRequest = request.copy(songId = candidateId)
-                val perCandidateTimeoutMs = if (request.allowFallback) 4_500L else 6_000L
+                val perCandidateTimeoutMs = when {
+                    request.forceYouTubePoToken -> 11_500L
+                    request.allowFallback -> 4_500L
+                    else -> 6_000L
+                }
                 val result = kotlinx.coroutines.withTimeoutOrNull(perCandidateTimeoutMs) {
                     streamExtractor.extractAudioStream(updatedRequest)
                 } ?: throw ResolverException.Timeout(perCandidateTimeoutMs)

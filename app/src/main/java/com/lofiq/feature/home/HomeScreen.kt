@@ -1398,6 +1398,18 @@ private fun HomeRecentlyPlayedCarouselShelf(
     val carouselSongs = remember(shelf.songs) { shelf.songs }
     if (carouselSongs.isEmpty()) return
 
+    if (LocalIsTvDevice.current) {
+        HomeCarouselShelf(
+            shelf = shelf,
+            currentSongId = currentSongId,
+            isPlaying = isPlaying,
+            onSongClick = onSongClick,
+            onShelfClick = onShelfClick,
+            modifier = modifier
+        )
+        return
+    }
+
     val context = LocalContext.current
     val contextMenuTrigger = LocalSongContextMenu.current
     val haptics = rememberHaptics()

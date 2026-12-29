@@ -129,7 +129,7 @@ class Bug3YouTube403AndRecoveryLoopTest {
     private lateinit var slotA: FakeSlot
     private lateinit var slotB: FakeSlot
     private lateinit var resolverManager: ResolverManager
-    private lateinit var engine: PlaybackEngine
+    private var engine: PlaybackEngine? = null
 
     private fun createEngine(): PlaybackEngine {
         val context = mockk<Context>(relaxed = true)
@@ -189,28 +189,28 @@ class Bug3YouTube403AndRecoveryLoopTest {
         slotA = FakeSlot()
         slotB = FakeSlot()
         resolverManager = mockk(relaxed = true)
-        engine = createEngine()
     }
 
     @After
     fun tearDown() {
-        runCatching { engine.release() }
+        runCatching { engine?.release() }
         unmockkStatic(Uri::class)
         unmockkStatic(Environment::class)
         tempDir.deleteRecursively()
     }
 
-    private fun runEngineTest(block: suspend TestScope.() -> Unit) = runTest(testDispatcher) {
+    private fun runEngineTest(block: suspend TestScope.(PlaybackEngine) -> Unit) = runTest(testDispatcher) {
+        val created = createEngine().also { engine = it }
         try {
-            block()
+            block(created)
         } finally {
-            engine.release()
+            created.release()
             runCurrent()
         }
     }
 
     @Test
-    fun `online ExoPlayer 403 on YouTube immediately switches to JioSaavn instead of Waiting for connection loop`() = runEngineTest {
+    fun `online ExoPlayer 403 on YouTube immediately switches to JioSaavn instead of Waiting for connection loop`() = runEngineTest { engine ->
         val song = Song(
             id = "FO9rBogdRRQ",
             title = "Channa Mereya",
@@ -279,7 +279,7 @@ class Bug3YouTube403AndRecoveryLoopTest {
     }
 
     @Test
-    fun `bounded online waiting retries increment attempt and terminate instead of looping forever`() = runEngineTest {
+    fun `bounded online waiting retries increment attempt and terminate instead of looping forever`() = runEngineTest { engine ->
         val song = Song(
             id = "yt_only_broken",
             title = "Broken Track",
@@ -348,5 +348,122 @@ class Bug3YouTube403AndRecoveryLoopTest {
             limit = 10
         )
         assertEquals("jiosaavn", compositeRanked.first().providerId)
+    }
+
+    @Test
+    fun `mid-stream READY at retry position does NOT reset retry counter into infinite 403 loop`() = runEngineTest { engine ->
+        val song = Song(
+            id = "EjlLdjzE7dg",
+            title = "Real Life",
+            artist = "The Weeknd",
+            durationSeconds = 224L,
+            providerId = "youtube"
+        )
+        val observedRequests = mutableListOf<ResolveRequest>()
+        coEvery { resolverManager.resolve(any()) } answers {
+            val req = firstArg<ResolveRequest>()
+            observedRequests += req
+            ResolutionResult(
+                songId = song.id,
+                streamUrl = "https://rr1---sn.googlevideo.com/videoplayback?c=IOS",
+                mimeType = "audio/webm",
+                bitrateKbps = 145,
+                providerId = "youtube"
+            )
+        }
+
+        engine.playSong(song)
+        runCurrent()
+
+        slotA.positionMs = 54_193L
+        slotA.playbackState = Player.STATE_READY
+        slotA.updateIsPlaying()
+        slotA.listeners.toList().forEach { it.onPlaybackStateChanged(Player.STATE_READY) }
+        runCurrent()
+
+        val http403 = HttpDataSource.InvalidResponseCodeException(
+            403,
+            "Forbidden",
+            null,
+            emptyMap(),
+            DataSpec(mockk(relaxed = true)),
+            ByteArray(0)
+        )
+        val playbackError = PlaybackException(
+            "Source error",
+            http403,
+            PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS
+        )
+
+        // Fire 3 consecutive mid-stream 403 errors where ExoPlayer briefly emits STATE_READY at 54193ms without advancing
+        repeat(3) {
+            slotA.positionMs = 54_193L
+            slotA.listeners.toList().forEach { it.onPlayerError(playbackError) }
+            runCurrent()
+            slotA.playbackState = Player.STATE_READY
+            slotA.updateIsPlaying()
+            slotA.listeners.toList().forEach { it.onPlaybackStateChanged(Player.STATE_READY) }
+            runCurrent()
+        }
+
+        // First retry sets forceYouTubePoToken=true (after initial resolve), and total resolves stay strictly bounded (<= 3, NOT infinite)
+        assertTrue(observedRequests.size <= 3)
+        assertTrue(observedRequests.drop(1).all { it.forceYouTubePoToken })
+    }
+
+    @Test
+    fun `exhausted HTTP 403 when internet is online does NOT enter infinite waitingForNetwork loop`() = runEngineTest { engine ->
+        val ytOnlySong = Song(
+            id = "jqfT7nZFZ3I",
+            title = "Rainy Night Train",
+            artist = "Zyra Music",
+            durationSeconds = 3600L,
+            providerId = "youtube"
+        )
+        var resolveCount = 0
+        coEvery { resolverManager.resolve(any()) } answers {
+            resolveCount++
+            ResolutionResult(
+                songId = ytOnlySong.id,
+                streamUrl = "https://rr2---sn-5np5oxu-ug86.googlevideo.com/videoplayback?c=ANDROID_VR",
+                mimeType = "audio/webm",
+                bitrateKbps = 174,
+                providerId = "youtube"
+            )
+        }
+
+        engine.playSong(ytOnlySong)
+        runCurrent()
+
+        slotA.playbackState = Player.STATE_READY
+        slotA.updateIsPlaying()
+        slotA.listeners.toList().forEach { it.onPlaybackStateChanged(Player.STATE_READY) }
+        runCurrent()
+
+        val http403 = HttpDataSource.InvalidResponseCodeException(
+            403,
+            "Forbidden",
+            null,
+            emptyMap(),
+            DataSpec(mockk(relaxed = true)),
+            ByteArray(0)
+        )
+        val playbackError = PlaybackException(
+            "Source error",
+            http403,
+            PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS
+        )
+
+        repeat(3) {
+            slotA.positionMs = 49_113L
+            slotA.listeners.toList().forEach { it.onPlayerError(playbackError) }
+            runCurrent()
+        }
+
+        assertFalse(
+            "Online HTTP 403 after stream retries exhausted must never trap user in waitingForNetwork loop",
+            engine.isWaitingForNetworkFlow.value
+        )
+        assertTrue("Resolve calls stay capped at <= 3 instead of looping through network waits", resolveCount <= 3)
     }
 }

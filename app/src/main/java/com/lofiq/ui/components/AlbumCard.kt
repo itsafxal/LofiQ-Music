@@ -2,6 +2,7 @@ package com.lofiq.ui.components
 
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.border
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -67,14 +68,14 @@ fun AlbumCard(
                 if (onLongClick != null) {
                     Modifier.combinedClickable(
                         interactionSource = interactionSource,
-                        indication = ripple(),
+                        indication = LocalIndication.current,
                         onClick = onClick,
                         onLongClick = onLongClick
                     )
                 } else {
                     Modifier.clickable(
                         interactionSource = interactionSource,
-                        indication = ripple(),
+                        indication = LocalIndication.current,
                         onClick = onClick
                     )
                 }
@@ -312,14 +313,14 @@ fun CompactSongRowCard(
                 if (onLongClick != null) {
                     Modifier.combinedClickable(
                         interactionSource = interactionSource,
-                        indication = ripple(),
+                        indication = LocalIndication.current,
                         onClick = onClick,
                         onLongClick = onLongClick
                     )
                 } else {
                     Modifier.clickable(
                         interactionSource = interactionSource,
-                        indication = ripple(),
+                        indication = LocalIndication.current,
                         onClick = onClick
                     )
                 }
@@ -514,14 +515,14 @@ fun FeaturedLargeAlbumCard(
                 if (onLongClick != null) {
                     Modifier.combinedClickable(
                         interactionSource = interactionSource,
-                        indication = ripple(),
+                        indication = LocalIndication.current,
                         onClick = onClick,
                         onLongClick = onLongClick
                     )
                 } else {
                     Modifier.clickable(
                         interactionSource = interactionSource,
-                        indication = ripple(),
+                        indication = LocalIndication.current,
                         onClick = onClick
                     )
                 }

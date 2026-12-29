@@ -51,11 +51,12 @@ object PlaybackModule {
                     reqBuilder.removeHeader("Referer")
                     reqBuilder.removeHeader("Origin")
 
-                    val ua = when {
+                    val customHeaders = com.lofiq.resolver.providers.youtube.GoogleVideoStreamHeaderStore.get(urlStr)
+                    val ua = customHeaders?.get("User-Agent")?.takeIf { it.isNotBlank() } ?: when {
                         urlStr.contains("c=ANDROID_VR") -> "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
                         urlStr.contains("c=ANDROID_MUSIC") -> "com.google.android.apps.youtube.music/7.27.52 (Linux; U; Android 11) gzip"
                         urlStr.contains("c=IOS") || urlStr.contains("c=EgVo2aDSNQ") -> "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
-                        urlStr.contains("c=WEB") || urlStr.contains("c=WEB_REMIX") -> "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+                        urlStr.contains("c=WEB") || urlStr.contains("c=WEB_REMIX") || urlStr.contains("c=MWEB") -> "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
                         else -> "com.google.android.youtube/21.26.364 (Linux; U; Android 11) gzip"
                     }
                     reqBuilder.header("User-Agent", ua)
@@ -120,8 +121,17 @@ object PlaybackModule {
             totalContentLength = C.LENGTH_UNSET.toLong()
             currentChunkRemaining = 0L
 
+            val uriStr = dataSpec.uri.toString()
             val isGoogleVideo = dataSpec.uri.host?.contains("googlevideo.com", ignoreCase = true) == true
+            val hasPoToken = !dataSpec.uri.getQueryParameter("pot").isNullOrBlank()
+            val alreadyHasRangeParam = dataSpec.uri.getQueryParameter("range") != null
+            val isChunkTargetClient = uriStr.contains("c=IOS") ||
+                uriStr.contains("c=EgVo2aDSNQ") ||
+                uriStr.contains("c=ANDROID")
             chunkedMode = isGoogleVideo &&
+                !hasPoToken &&
+                !alreadyHasRangeParam &&
+                isChunkTargetClient &&
                 (dataSpec.length == C.LENGTH_UNSET.toLong() || dataSpec.length > CHUNK_SIZE_BYTES)
 
             if (!chunkedMode) {

@@ -334,6 +334,8 @@ class PlaybackEngine @Inject constructor(
     private var currentSongRetryCount = 0
     private var currentNetworkRetryAttempt = 0
     private var activePlaybackFailedProvider: String? = null
+    @Volatile
+    private var retryBaselinePositionMs: Long = -1L
     private var audioTrackRetryCount = 0
     private var crossfadeSeconds: Int = 8
     private var userWifiAudioQuality: AudioQuality = AudioQuality.AUTO
@@ -870,9 +872,11 @@ class PlaybackEngine @Inject constructor(
                         offlineBufferingWatchdogJob?.cancel()
                         offlineBufferingWatchdogJob = null
                         consecutiveFailures = 0
-                        currentSongRetryCount = 0
-                        currentNetworkRetryAttempt = 0
-                        activePlaybackFailedProvider = null
+                        if (retryBaselinePositionMs < 0L) {
+                            currentSongRetryCount = 0
+                            currentNetworkRetryAttempt = 0
+                            activePlaybackFailedProvider = null
+                        }
                         wakeLockManager.releasePlaybackWakeLock()
                         if (playbackIntent == PlaybackIntent.PLAY && !slotPlayer.isPlaying && slotPlayer.playWhenReady) {
                             slotPlayer.play()
@@ -1022,12 +1026,16 @@ class PlaybackEngine @Inject constructor(
                 val isCurrentOfflinePlayable = current != null &&
                     com.lofiq.core.common.OfflinePlayabilityChecker.isSongPlayableOffline(context, current)
                 val isOnlineValidated = isOnlineNow()
+                val savedPos = slotPlayer.currentPosition.coerceAtLeast(0L)
+                val isStuckAtSameHttpRejectionPos = currentSongRetryCount >= 1 &&
+                    isHttpRejectionError(error) &&
+                    retryBaselinePositionMs >= 0L &&
+                    savedPos <= retryBaselinePositionMs + 1_000L
 
-                if (isOnlineValidated && currentSongRetryCount < 2 && current != null) {
+                if (isOnlineValidated && currentSongRetryCount < 2 && current != null && !isStuckAtSameHttpRejectionPos) {
                     currentSongRetryCount++
                     activePlaybackFailedProvider = current.providerId.takeIf { it.isNotBlank() }
                         ?: _playerState.value.activeProviderId
-                    val savedPos = slotPlayer.currentPosition.coerceAtLeast(0L)
                     LofiQLogger.w(
                         LofiQLogger.Category.PLAYBACK,
                         "[PLAYBACK_RECOVERY] Retrying same track '${current.title}' with fallback stream at ${savedPos}ms (attempt=${currentSongRetryCount + 1}, failedProvider=$activePlaybackFailedProvider)"
@@ -1044,8 +1052,12 @@ class PlaybackEngine @Inject constructor(
                     return
                 }
 
-                // 3. Classify network-induced interruption when offline or after stream retries are exhausted
+                // 3. Classify network-induced interruption when offline or after stream retries are exhausted.
+                // Note: If internet IS validated and stream retries already failed with HTTP 403/410/404/401,
+                // do not enter "Connection unstable. Reconnecting..." (which caused an endless reconnect loop).
+                val isExhaustedHttpStatusRejection = isOnlineValidated && isHttpRejectionError(error)
                 val shouldWaitForNetwork = current != null &&
+                    !isExhaustedHttpStatusRejection &&
                     PlaybackNetworkRecoveryPolicy.shouldEnterWaitingForNetwork(
                         isTrackPlayableOffline = isCurrentOfflinePlayable,
                         isOnlineValidated = isOnlineValidated,
@@ -1055,7 +1067,12 @@ class PlaybackEngine @Inject constructor(
                 val canEnterBoundedOnlineWait = !isOnlineValidated ||
                     com.lofiq.core.common.BoundedNetworkRetryPolicy.canRetry(currentNetworkRetryAttempt)
 
-                if ((shouldWaitForNetwork || !isOnlineValidated) && current != null && !isCurrentOfflinePlayable && canEnterBoundedOnlineWait) {
+                if (!isExhaustedHttpStatusRejection &&
+                    (shouldWaitForNetwork || !isOnlineValidated) &&
+                    current != null &&
+                    !isCurrentOfflinePlayable &&
+                    canEnterBoundedOnlineWait
+                ) {
                     val savedPos = slotPlayer.currentPosition.coerceAtLeast(0L)
                     LofiQLogger.w(
                         LofiQLogger.Category.PLAYBACK,
@@ -1078,16 +1095,17 @@ class PlaybackEngine @Inject constructor(
                     return
                 }
 
-                // 3. If current track retries are exhausted, advance to next track
+                // 3. If current track retries are exhausted, advance to next track cleanly (capped by consecutiveFailures)
                 engineScope.launch {
                     commandMutex.withLock {
-                        if (currentIndex < currentQueue.size - 1 && consecutiveFailures < 3) {
+                        consecutiveFailures++
+                        if (currentIndex < currentQueue.size - 1 && consecutiveFailures <= 3) {
                             currentIndex++
-                            LofiQLogger.w(LofiQLogger.Category.PLAYBACK, "[PLAYBACK_RECOVERY] Advancing to next track after player error on '${current?.title}'")
+                            LofiQLogger.w(LofiQLogger.Category.PLAYBACK, "[PLAYBACK_RECOVERY] Advancing to next track after player error on '${current?.title}' (failures=$consecutiveFailures)")
                             startPlaybackInternal(currentQueue[currentIndex].song, retryCount = 0)
                             checkAndReplenishQueue()
-                        } else if (_isSmartAutoplay.value && consecutiveFailures < 3) {
-                            LofiQLogger.w(LofiQLogger.Category.PLAYBACK, "[PLAYBACK_RECOVERY] Fetching infinite track after player error")
+                        } else if (_isSmartAutoplay.value && consecutiveFailures <= 3) {
+                            LofiQLogger.w(LofiQLogger.Category.PLAYBACK, "[PLAYBACK_RECOVERY] Fetching infinite track after player error (failures=$consecutiveFailures)")
                             fetchAndPlayNextInfiniteTrack(retryCount = 0)
                         } else {
                             wakeLockManager.releasePlaybackWakeLock()
@@ -1540,6 +1558,15 @@ class PlaybackEngine @Inject constructor(
 
                         val effectiveCrossfadeMs = computeEffectiveCrossfadeMs(crossfadeSeconds, effectiveDur)
                         val preloadTriggerMs = computePreloadTriggerMs(effectiveDur, effectiveCrossfadeMs)
+
+                        // Reset error-recovery counters ONLY after active playback genuinely advances 5s+ past failure point
+                        val baselinePos = retryBaselinePositionMs
+                        if (baselinePos >= 0L && pos >= baselinePos + 5_000L) {
+                            retryBaselinePositionMs = -1L
+                            currentSongRetryCount = 0
+                            currentNetworkRetryAttempt = 0
+                            activePlaybackFailedProvider = null
+                        }
 
                         // Reset per-track prefetch flags upon track change
                         val curTrackId = currentSong?.id
@@ -3871,6 +3898,11 @@ class PlaybackEngine @Inject constructor(
                 com.lofiq.resolver.core.TrackIdentityMatcher.extractYouTubeVideoId(song.id) != null -> "youtube"
                 else -> null
             }
+            val forcePoToken = retryCount > 0 && (
+                failedProvider == "youtube" ||
+                    song.providerId == "youtube" ||
+                    com.lofiq.resolver.core.TrackIdentityMatcher.extractYouTubeVideoId(song.id) != null
+                )
             val request = ResolveRequest(
                 songId = song.id,
                 songTitle = song.title,
@@ -3879,7 +3911,9 @@ class PlaybackEngine @Inject constructor(
                 durationSeconds = song.durationSeconds,
                 preferredQuality = effectiveQuality,
                 providerHint = resolvedHint,
-                language = song.language
+                language = song.language,
+                forceYouTubePoToken = forcePoToken,
+                failedProviderId = failedProvider
             )
             val resolution = resolverManager.resolve(request)
             streamTelemetryBySongId[song.id] = StreamTelemetryHint(
@@ -4108,6 +4142,9 @@ class PlaybackEngine @Inject constructor(
         currentNetworkRetryAttempt = networkRetryAttempt
         if (retryCount == 0 && networkRetryAttempt == 0) {
             activePlaybackFailedProvider = null
+            retryBaselinePositionMs = -1L
+        } else {
+            retryBaselinePositionMs = initialSeekMs.coerceAtLeast(0L)
         }
         playbackIntent = PlaybackIntent.PLAY
         val reqId = java.util.UUID.randomUUID().toString().take(8)
@@ -4863,5 +4900,26 @@ class PlaybackEngine @Inject constructor(
             prefetchedArtworkUrls.clear()
         }
         engineScope.cancel()
+    }
+
+    private fun isHttpRejectionError(error: androidx.media3.common.PlaybackException): Boolean {
+        var cur: Throwable? = error
+        var depth = 0
+        while (cur != null && depth < 8) {
+            if (cur is androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException) {
+                if (cur.responseCode in listOf(401, 403, 404, 410)) return true
+            }
+            val msg = cur.message?.lowercase().orEmpty()
+            if (msg.contains("response code: 403") ||
+                msg.contains("response code: 410") ||
+                msg.contains("response code: 404") ||
+                msg.contains("http 403")
+            ) {
+                return true
+            }
+            cur = cur.cause
+            depth++
+        }
+        return false
     }
 }

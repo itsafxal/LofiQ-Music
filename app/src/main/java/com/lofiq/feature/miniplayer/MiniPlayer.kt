@@ -11,6 +11,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -322,7 +323,7 @@ fun MiniPlayer(
             .clickable(
                 enabled = !isDismissed,
                 interactionSource = miniPlayerInteractionSource,
-                indication = ripple()
+                indication = LocalIndication.current
             ) {
                 haptics.play(Haptic.Expand)
                 onClick()

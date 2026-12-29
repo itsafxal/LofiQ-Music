@@ -29,13 +29,35 @@ class YouTubeStreamExtractor @Inject constructor(
     private val json: Json,
     private val dispatchers: DispatcherProvider,
     private val authRepository: AuthRepository? = null,
-    private val cipherDecipherer: YouTubeCipherDecipherer? = null
+    private val cipherDecipherer: YouTubeCipherDecipherer? = null,
+    private val webViewStreamResolver: YouTubeWebViewStreamResolver? = null
 ) {
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
     suspend fun extractAudioStream(request: ResolveRequest): ResolutionResult = withContext(dispatchers.io) {
         val videoId = com.lofiq.resolver.core.TrackIdentityMatcher.extractYouTubeVideoId(request.songId) ?: request.songId
         var lastStatusReason: String? = null
+
+        if (request.forceYouTubePoToken && webViewStreamResolver != null) {
+            val sessionPo = webViewStreamResolver.getFreshSessionPoToken()
+            if (sessionPo != null) {
+                val quickPoResult = extractViaInnerTubeWithSessionPoToken(videoId, request.preferredQuality, sessionPo)
+                if (quickPoResult != null && isValidResolutionResult(quickPoResult)) {
+                    return@withContext quickPoResult
+                }
+            }
+            val poResult = webViewStreamResolver.extractPotVerifiedStream(videoId, request.preferredQuality)
+            if (poResult != null && isValidResolutionResult(poResult)) {
+                return@withContext poResult
+            }
+            val freshSessionPo = webViewStreamResolver.getFreshSessionPoToken()
+            if (freshSessionPo != null) {
+                val postPoResult = extractViaInnerTubeWithSessionPoToken(videoId, request.preferredQuality, freshSessionPo)
+                if (postPoResult != null && isValidResolutionResult(postPoResult)) {
+                    return@withContext postPoResult
+                }
+            }
+        }
 
         // Tier 1: Race primary InnerTube clients including TV_EMBED & ANDROID in 1 RTT
         val tier1 = raceExtractors(
@@ -83,6 +105,13 @@ class YouTubeStreamExtractor @Inject constructor(
             return@withContext tier3.first!!
         }
         if (tier3?.second != null) lastStatusReason = tier3.second
+
+        if (!request.forceYouTubePoToken && webViewStreamResolver != null) {
+            val poFallback = webViewStreamResolver.extractPotVerifiedStream(videoId, request.preferredQuality)
+            if (poFallback != null && isValidResolutionResult(poFallback)) {
+                return@withContext poFallback
+            }
+        }
 
         val structuredReason = when {
             lastStatusReason != null -> "YouTube playback restricted for videoId: $videoId ($lastStatusReason)"
@@ -137,6 +166,72 @@ class YouTubeStreamExtractor @Inject constructor(
             results.close()
         }
         null to lastError
+    }
+
+    private suspend fun extractViaInnerTubeWithSessionPoToken(
+        videoId: String,
+        preferredQuality: AudioQuality,
+        sessionPo: SessionPoToken
+    ): ResolutionResult? {
+        return try {
+            val url = "https://www.youtube.com/youtubei/v1/player?key=AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8&prettyPrint=false"
+            val payload = buildJsonObject {
+                putJsonObject("context") {
+                    putJsonObject("client") {
+                        put("clientName", "IOS")
+                        put("clientVersion", "20.10.4")
+                        put("deviceMake", "Apple")
+                        put("platform", "MOBILE")
+                        put("deviceModel", "iPhone16,2")
+                        put("osName", "iPhone")
+                        put("osVersion", "18.3.2.22D82")
+                        put("hl", getClientLanguage())
+                        put("gl", getClientCountry())
+                        if (sessionPo.visitorData.isNotBlank()) {
+                            put("visitorData", sessionPo.visitorData)
+                        }
+                    }
+                }
+                put("videoId", videoId)
+                put("contentCheckOk", true)
+                put("racyCheckOk", true)
+                putJsonObject("serviceIntegrityDimensions") {
+                    put("poToken", sessionPo.poToken)
+                }
+                putJsonObject("playbackContext") {
+                    putJsonObject("contentPlaybackContext") {
+                        put("html5Preference", "HTML5_PREF_WANTS")
+                    }
+                }
+            }
+            val reqBuilder = Request.Builder()
+                .url(url)
+                .post(payload.toString().toRequestBody(jsonMediaType))
+                .header("User-Agent", "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)")
+                .header("X-YouTube-Client-Name", "5")
+                .header("X-YouTube-Client-Version", "20.10.4")
+            if (sessionPo.visitorData.isNotBlank()) {
+                reqBuilder.header("X-Goog-Visitor-Id", sessionPo.visitorData)
+            }
+            httpClient.newCall(reqBuilder.build()).awaitResponse().use { resp ->
+                if (!resp.isSuccessful) return null
+                val body = resp.body?.string() ?: return null
+                val (parsed, _) = parseInnerTubePlayerResponse(videoId, body, preferredQuality, sourceClientTag = "IOS")
+                if (parsed == null) return null
+                val finalUrl = if (!parsed.streamUrl.contains("pot=", ignoreCase = true)) {
+                    val sep = if (parsed.streamUrl.contains("?")) "&" else "?"
+                    "${parsed.streamUrl}${sep}pot=${android.net.Uri.encode(sessionPo.poToken)}"
+                } else {
+                    parsed.streamUrl
+                }
+                parsed.copy(streamUrl = finalUrl)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            LofiQLogger.w(LofiQLogger.Category.RESOLVER, "[WEBVIEW_POT] InnerTube poToken call failed: ${e.message}")
+            null
+        }
     }
 
     private fun getClientCountry(): String = java.util.Locale.getDefault().country.takeIf { it.isNotBlank() } ?: "IN"

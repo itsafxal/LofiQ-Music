@@ -53,6 +53,11 @@
 -keep class com.lofiq.core.audio.pipeline.** { *; }
 -dontwarn androidx.media3.**
 
+# Preserve WebView JavascriptInterface bridges in release builds
+-keepclassmembers class * {
+    @android.webkit.JavascriptInterface <methods>;
+}
+
 # OkHttp & Conscrypt/TLS
 -dontwarn okhttp3.**
 -dontwarn okio.**

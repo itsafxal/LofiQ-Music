@@ -33,6 +33,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
@@ -200,6 +201,7 @@ fun UpdateAvailableDialog(
             modifier = Modifier
                 .fillMaxSize()
                 .background(Color.Black.copy(alpha = 0.56f))
+                .focusProperties { canFocus = false }
                 .clickable(
                     interactionSource = scrimInteraction,
                     indication = null
@@ -225,10 +227,12 @@ fun UpdateAvailableDialog(
                 useLiveOpticalBackdrop = true,
                 onUpdateClick = onUpdateClick,
                 onDismiss = onDismiss,
-                modifier = Modifier.clickable(
-                    interactionSource = cardInteraction,
-                    indication = null
-                ) {}
+                modifier = Modifier
+                    .focusProperties { canFocus = false }
+                    .clickable(
+                        interactionSource = cardInteraction,
+                        indication = null
+                    ) {}
             )
         }
     }

@@ -2,6 +2,7 @@ package com.lofiq.ui.components
 
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -70,7 +71,7 @@ fun SongRow(
             .background(animatedBg)
             .combinedClickable(
                 interactionSource = interactionSource,
-                indication = ripple(),
+                indication = LocalIndication.current,
                 onClick = onClick,
                 onLongClick = effectiveLongClick
             )

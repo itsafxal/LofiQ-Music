@@ -11,6 +11,7 @@ import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkHorizontally
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -343,7 +344,7 @@ fun BottomNavBar(
                                             .clickable(
                                                 enabled = !isCompactMode,
                                                 interactionSource = tabInteractionSource,
-                                                indication = null
+                                                indication = LocalIndication.current
                                             ) {
                                                 haptics.play(Haptic.Select)
                                                 onNavigate(screen)
@@ -452,7 +453,7 @@ fun BottomNavBar(
                                     enabled = isCompactMode,
                                     role = Role.Button,
                                     interactionSource = compactInteraction,
-                                    indication = ripple(bounded = true, color = Color.White.copy(alpha = 0.24f))
+                                    indication = LocalIndication.current
                                 ) {
                                     haptics.play(Haptic.Select)
                                     (onCompactHomeClick ?: { onNavigate(compactTarget) }).invoke()
@@ -580,7 +581,7 @@ fun CompactSearchNavButton(
                     enabled = isCompactMode,
                     role = Role.Button,
                     interactionSource = interactionSource,
-                    indication = ripple(bounded = true, color = Color.White.copy(alpha = 0.24f))
+                    indication = LocalIndication.current
                 ) {
                     haptics.play(Haptic.Select)
                     onClick()

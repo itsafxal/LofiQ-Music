@@ -3,12 +3,13 @@ package com.lofiq.ui.animation
 import androidx.compose.animation.*
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -31,7 +32,6 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.disabled
@@ -122,7 +122,8 @@ fun Modifier.liquidPressEffect(
     val isPerfMode = LocalPerformanceModeEnabled.current
     val reduceMotion = isPerfMode || LocalReducedMotionEnabled.current
     val haptics = rememberHaptics()
-    var isPressed by remember { mutableStateOf(false) }
+    val interactionSource = remember { MutableInteractionSource() }
+    val isPressed by interactionSource.collectIsPressedAsState()
 
     val animatedScale by animateFloatAsState(
         targetValue = if (isPressed && !reduceMotion) targetScaleOnPress else 1.0f,
@@ -148,19 +149,14 @@ fun Modifier.liquidPressEffect(
             scaleX = s
             scaleY = s
         }
-        .pointerInput(enabled, reduceMotion) {
-            if (!enabled) return@pointerInput
-            detectTapGestures(
-                onPress = {
-                    isPressed = true
-                    tryAwaitRelease()
-                    isPressed = false
-                },
-                onTap = {
-                    if (haptic != null) haptics.play(haptic)
-                    onClick()
-                }
-            )
+        .clickable(
+            enabled = enabled,
+            interactionSource = interactionSource,
+            indication = LocalIndication.current,
+            role = role
+        ) {
+            if (haptic != null) haptics.play(haptic)
+            onClick()
         }
 }
 
@@ -184,8 +180,8 @@ fun LiquidPlayPauseButton(
     val haptics = rememberHaptics()
     val currentIsPlaying by rememberUpdatedState(isPlaying)
     val currentOnClick by rememberUpdatedState(onClick)
-
-    var isPressed by remember { mutableStateOf(false) }
+    val interactionSource = remember { MutableInteractionSource() }
+    val isPressed by interactionSource.collectIsPressedAsState()
     val pressScale by animateFloatAsState(
         targetValue = if (isPressed && !reduceMotion) 0.88f else 1.0f,
         animationSpec = if (reduceMotion) snap() else spring(
@@ -251,22 +247,17 @@ fun LiquidPlayPauseButton(
             .clip(CircleShape)
             .background(backgroundBrush)
             .border(borderStroke, CircleShape)
-            .pointerInput(Unit) {
-                detectTapGestures(
-                    onPress = {
-                        isPressed = true
-                        tryAwaitRelease()
-                        isPressed = false
-                    },
-                    onTap = {
-                        if (currentIsPlaying) {
-                            haptics.play(Haptic.Pause)
-                        } else {
-                            haptics.play(Haptic.Resume)
-                        }
-                        currentOnClick()
-                    }
-                )
+            .clickable(
+                interactionSource = interactionSource,
+                indication = LocalIndication.current,
+                role = Role.Button
+            ) {
+                if (currentIsPlaying) {
+                    haptics.play(Haptic.Pause)
+                } else {
+                    haptics.play(Haptic.Resume)
+                }
+                currentOnClick()
             },
         contentAlignment = Alignment.Center
     ) {

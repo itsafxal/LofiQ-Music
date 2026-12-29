@@ -171,6 +171,9 @@ class AdaptiveNavigationController(
     var isImeVisible by mutableStateOf(false)
         private set
 
+    var isTvMode by mutableStateOf(false)
+        private set
+
     private val compactOverrideKeys = mutableStateListOf<String>()
 
     /** Incremented when compact Home button requests clearing inline secondary overlays and returning Home. */
@@ -200,7 +203,7 @@ class AdaptiveNavigationController(
     fun hasCompactLock(key: String): Boolean = compactOverrideKeys.contains(key)
 
     val isCompactLocked: Boolean
-        get() = !isPrimaryAdaptiveRoute(currentRoute) || hasCompactOverride
+        get() = isTvMode || !isPrimaryAdaptiveRoute(currentRoute) || hasCompactOverride
 
     val currentMode: AdaptiveNavMode
         get() = resolveEffectiveNavMode(
@@ -208,8 +211,17 @@ class AdaptiveNavigationController(
             isFullPlayerVisible = isFullPlayerVisible,
             isImeVisible = isImeVisible,
             hasCompactOverride = hasCompactOverride,
-            scrollPreferenceExpanded = scrollTracker.scrollPreferenceExpanded
+            scrollPreferenceExpanded = if (isTvMode) true else scrollTracker.scrollPreferenceExpanded
         )
+
+    fun updateTvMode(enabled: Boolean) {
+        if (isTvMode != enabled) {
+            isTvMode = enabled
+            if (enabled) {
+                scrollTracker.expand()
+            }
+        }
+    }
 
     fun updateEnvironment(
         route: String,

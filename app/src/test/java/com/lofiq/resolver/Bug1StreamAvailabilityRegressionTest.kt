@@ -230,4 +230,52 @@ class Bug1StreamAvailabilityRegressionTest {
 
         assertTrue("Exact title + artist video-to-audio fallback within 60s must be accepted", eval.isAccepted)
     }
+
+    @Test
+    fun `JioSaavnClient extracts primary artist from more_info artistMap when subtitle is blank`() = runTest(testDispatcher) {
+        val sampleJson = """
+            {
+              "results": [
+                {
+                  "id": "SP1Hxloz",
+                  "title": "Real Life",
+                  "subtitle": "",
+                  "language": "english",
+                  "more_info": {
+                    "music": "Stephan Moccio, Jason Quenneville, Abel Tesfaye",
+                    "album": "Beauty Behind The Madness",
+                    "320kbps": "true",
+                    "duration": "225",
+                    "encrypted_media_url": "ID2ieOjCrwfgWvL5sXl4B1ImC5QfbsDyUBk/HVMO8C5dEQ9ZJWWRVO9WtZvMsCYoecqiSNDzgycTmNO2gFu9zBw7tS9a8Gtq",
+                    "artistMap": {
+                      "primary_artists": [
+                        { "id": "615155", "name": "The Weeknd", "role": "primary_artists" }
+                      ],
+                      "featured_artists": []
+                    }
+                  }
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val client = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val req = chain.request()
+                Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .header("Content-Type", "application/json")
+                    .body(sampleJson.toResponseBody("application/json".toMediaType()))
+                    .build()
+            }
+            .build()
+
+        val jioClient = JioSaavnClient(client, Json { ignoreUnknownKeys = true }, dispatchers)
+        val parsed = jioClient.searchSongs("Real Life The Weeknd", limit = 5)
+        assertEquals(1, parsed.size)
+        assertTrue(parsed.first().artist.contains("The Weeknd"))
+    }
 }
