@@ -92,6 +92,13 @@ class Fix27AdvancedSearchTest {
     }
 
     @Test
+    fun `SearchRankingEngine strips Latin diacritics and Unicode punctuation safely across Android API levels`() {
+        assertEquals("cafe deja vu", SearchRankingEngine.normalizeQueryText("Café — Déjà vu…"))
+        assertEquals("a r rahman love", SearchRankingEngine.normalizeQueryText("A.R. Rahman • “Love”!"))
+        assertEquals("malayalam 2026 s hits", SearchRankingEngine.normalizeQueryText("Malayalam — 2026’s Hits?!"))
+    }
+
+    @Test
     fun `native script Malayalam, Tamil, Hindi and Romanized transliteration queries rank accurately`() {
         val normMal = SearchRankingEngine.normalizeQueryText("മഴത്തുള്ളികൾ  ")
         assertEquals("മഴത്തുള്ളികൾ", normMal)

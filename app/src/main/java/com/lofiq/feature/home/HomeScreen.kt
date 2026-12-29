@@ -859,8 +859,13 @@ fun HomeScreen(
                                     tint = AccentWhite.copy(alpha = 0.9f),
                                     modifier = Modifier.size(16.dp)
                                 )
+                                val hasSongShelves = uiState.shelves.any { it.songs.isNotEmpty() }
                                 Text(
-                                    text = "You're caught up • Tap for fresh mixes",
+                                    text = if (hasSongShelves) {
+                                        "You're caught up • Tap for fresh mixes"
+                                    } else {
+                                        "Couldn't load recommendations • Tap to retry"
+                                    },
                                     style = MaterialTheme.typography.labelMedium.copy(
                                         color = AccentWhite.copy(alpha = 0.88f),
                                         fontWeight = FontWeight.SemiBold,

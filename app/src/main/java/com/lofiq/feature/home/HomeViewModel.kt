@@ -2430,22 +2430,22 @@ class HomeViewModel @Inject constructor(
         viewModelScope.launch {
             try {
                 val name = artist.name
-                val portraitDef = if (!com.lofiq.data.artist.ArtistImageProvider.isValidPortraitUrl(artist.artworkUrl)) {
-                    async {
-                        val resolved = runCatching { artistImageProvider.resolveArtistProfile(name) }.getOrNull()
-                        if (resolved != null && com.lofiq.data.artist.ArtistImageProvider.isValidPortraitUrl(resolved.portraitUrl)) {
-                            _artistDetailArtworkUrl.value = resolved.portraitUrl
+                val (r1, r2, r3) = coroutineScope {
+                    val portraitDef = if (!com.lofiq.data.artist.ArtistImageProvider.isValidPortraitUrl(artist.artworkUrl)) {
+                        async {
+                            val resolved = runCatching { artistImageProvider.resolveArtistProfile(name) }.getOrNull()
+                            if (resolved != null && com.lofiq.data.artist.ArtistImageProvider.isValidPortraitUrl(resolved.portraitUrl)) {
+                                _artistDetailArtworkUrl.value = resolved.portraitUrl
+                            }
                         }
-                    }
-                } else null
-                val def1 = async { musicRepository.searchSongs("$name hits", limit = 25) }
-                val def2 = async { musicRepository.searchSongs("$name songs", limit = 25) }
-                val def3 = async { musicRepository.searchSongs("$name best tracks", limit = 20) }
+                    } else null
+                    val def1 = async { runCatching { musicRepository.searchSongs("$name hits", limit = 25) }.getOrDefault(emptyList()) }
+                    val def2 = async { runCatching { musicRepository.searchSongs("$name songs", limit = 25) }.getOrDefault(emptyList()) }
+                    val def3 = async { runCatching { musicRepository.searchSongs("$name best tracks", limit = 20) }.getOrDefault(emptyList()) }
 
-                portraitDef?.await()
-                val r1 = def1.await()
-                val r2 = def2.await()
-                val r3 = def3.await()
+                    portraitDef?.await()
+                    Triple(def1.await(), def2.await(), def3.await())
+                }
 
                 val targetKey = ArtistIdentityNormalizer.canonicalKey(name)
                 val combined = (artist.songs + r1 + r2 + r3)
@@ -2463,8 +2463,10 @@ class HomeViewModel @Inject constructor(
                 } else {
                     (artist.songs + r1 + r2).distinctBy { it.id }
                 }
-            } catch (e: Exception) {
-                LofiQLogger.w(LofiQLogger.Category.SEARCH, "Failed loading catalog for ${artist.name}: ${e.message}")
+            } catch (t: Throwable) {
+                if (t is kotlinx.coroutines.CancellationException) throw t
+                if (t is VirtualMachineError) throw t
+                LofiQLogger.w(LofiQLogger.Category.SEARCH, "Failed loading catalog for ${artist.name}: ${t.message}")
             } finally {
                 _isArtistDetailLoading.value = false
             }
@@ -2511,30 +2513,36 @@ class HomeViewModel @Inject constructor(
             }
         } else {
             viewModelScope.launch {
-                val rawSongs = musicRepository.searchSongs(artist.name, limit = 25)
-                val cleanSongs = rawSongs
-                    .filter { song ->
-                        MusicContentClassifier.classify(song).isMusicTrack &&
-                            !TrackIdentityMatcher.isKaraokeOrIncompatibleTrack(song.title, song.artist)
+                try {
+                    val rawSongs = musicRepository.searchSongs(artist.name, limit = 25)
+                    val cleanSongs = rawSongs
+                        .filter { song ->
+                            MusicContentClassifier.classify(song).isMusicTrack &&
+                                !TrackIdentityMatcher.isKaraokeOrIncompatibleTrack(song.title, song.artist)
+                        }
+                        .sortedByDescending { song ->
+                            val artistKeys = ArtistIdentityNormalizer.extractArtists(song.artist)
+                                .map { ArtistIdentityNormalizer.canonicalKey(it) }
+                            if (targetArtistKey.isNotBlank() && targetArtistKey in artistKeys) 1 else 0
+                        }
+                        .ifEmpty { artist.songs }
+                    if (cleanSongs.isNotEmpty()) {
+                        playbackEngine.playQueue(
+                            songs = cleanSongs,
+                            startIndex = 0,
+                            sourceType = com.lofiq.core.model.QueueSourceType.ARTIST_RADIO,
+                            seedArtistName = artist.name
+                        )
+                    } else if (!playbackEngine.isOnlineNow()) {
+                        playbackEngine.showOfflineFeaturePrompt(
+                            title = "No internet connection",
+                            message = "Connect to Wi-Fi or mobile data to load tracks for ${artist.name}."
+                        )
                     }
-                    .sortedByDescending { song ->
-                        val artistKeys = ArtistIdentityNormalizer.extractArtists(song.artist)
-                            .map { ArtistIdentityNormalizer.canonicalKey(it) }
-                        if (targetArtistKey.isNotBlank() && targetArtistKey in artistKeys) 1 else 0
-                    }
-                    .ifEmpty { artist.songs }
-                if (cleanSongs.isNotEmpty()) {
-                    playbackEngine.playQueue(
-                        songs = cleanSongs,
-                        startIndex = 0,
-                        sourceType = com.lofiq.core.model.QueueSourceType.ARTIST_RADIO,
-                        seedArtistName = artist.name
-                    )
-                } else if (!playbackEngine.isOnlineNow()) {
-                    playbackEngine.showOfflineFeaturePrompt(
-                        title = "No internet connection",
-                        message = "Connect to Wi-Fi or mobile data to load tracks for ${artist.name}."
-                    )
+                } catch (t: Throwable) {
+                    if (t is kotlinx.coroutines.CancellationException) throw t
+                    if (t is VirtualMachineError) throw t
+                    LofiQLogger.w(LofiQLogger.Category.SEARCH, "Failed playing artist ${artist.name}: ${t.message}")
                 }
             }
         }

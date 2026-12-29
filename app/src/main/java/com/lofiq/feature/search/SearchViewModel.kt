@@ -366,36 +366,37 @@ class SearchViewModel @Inject constructor(
                 val historyEntries = recentSearches.value
                 val historySongs = historyEntries.filterIsInstance<RecentSearchItem.SongEntry>().map { it.song }
 
-                val suggestionsDef = async {
-                    runCatching { musicRepository.getSearchSuggestions(trimmed) }.getOrElse { e ->
+                val (remoteSuggestions, rawSongs, rawMultiPage) = kotlinx.coroutines.coroutineScope {
+                    val suggestionsDef = async {
+                        runCatching { musicRepository.getSearchSuggestions(trimmed) }.getOrElse { e ->
+                            if (e is CancellationException) throw e
+                            emptyList()
+                        }
+                    }
+                    val songsDef = async {
+                        musicRepository.searchSongs(trimmed, limit = 30)
+                    }
+                    val multiDef = async {
+                        runCatching {
+                            musicRepository.searchMultiEntity(
+                                query = trimmed,
+                                category = activeCategory,
+                                limit = 30,
+                                localHistorySongs = historySongs,
+                                includeSongs = false
+                            )
+                        }.getOrElse { e ->
+                            if (e is CancellationException) throw e
+                            MultiEntitySearchPage(query = trimmed, category = activeCategory)
+                        }
+                    }
+
+                    val sugg = runCatching { suggestionsDef.await() }.getOrElse { e ->
                         if (e is CancellationException) throw e
                         emptyList()
                     }
+                    Triple(sugg, songsDef.await(), multiDef.await())
                 }
-                val songsDef = async {
-                    musicRepository.searchSongs(trimmed, limit = 30)
-                }
-                val multiDef = async {
-                    runCatching {
-                        musicRepository.searchMultiEntity(
-                            query = trimmed,
-                            category = activeCategory,
-                            limit = 30,
-                            localHistorySongs = historySongs,
-                            includeSongs = false
-                        )
-                    }.getOrElse { e ->
-                        if (e is CancellationException) throw e
-                        MultiEntitySearchPage(query = trimmed, category = activeCategory)
-                    }
-                }
-
-                val remoteSuggestions = runCatching { suggestionsDef.await() }.getOrElse { e ->
-                    if (e is CancellationException) throw e
-                    emptyList()
-                }
-                val rawSongs = songsDef.await()
-                val rawMultiPage = multiDef.await()
                 // Safely sanitize relaxed/mocked MultiEntitySearchPage in unit tests
                 val safeAlbums: List<Album> = runCatching { rawMultiPage.albums }.getOrDefault(null) ?: emptyList()
                 val safeArtists: List<Artist> = runCatching { rawMultiPage.artists }.getOrDefault(null) ?: emptyList()
@@ -505,11 +506,12 @@ class SearchViewModel @Inject constructor(
                     LofiQLogger.Category.SEARCH,
                     "Search completed for '$trimmed': songs=${rankedSongs.size}, albums=${safeAlbums.size}, artists=${safeArtists.size}, playlists=${safePlaylists.size}"
                 )
-            } catch (e: Exception) {
-                if (e is CancellationException) throw e
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                if (t is VirtualMachineError) throw t
                 if (generation != activeSearchGeneration.get()) return@launch
-                LofiQLogger.e(LofiQLogger.Category.SEARCH, "Search error: ${e.message}")
-                val isNetErr = !isOnlineNow() || com.lofiq.core.common.NetworkErrorClassifier.isLikelyNetworkFailure(e)
+                LofiQLogger.e(LofiQLogger.Category.SEARCH, "Search error: ${t.message}")
+                val isNetErr = !isOnlineNow() || com.lofiq.core.common.NetworkErrorClassifier.isLikelyNetworkFailure(t)
                 _uiState.update {
                     it.copy(
                         isSearching = false,
@@ -519,7 +521,7 @@ class SearchViewModel @Inject constructor(
                         errorMessage = if (isNetErr) {
                             "Connection unavailable. Check your internet to search online."
                         } else {
-                            "Failed to search: ${e.localizedMessage}"
+                            "Failed to search: ${t.localizedMessage ?: "Unexpected error"}"
                         }
                     )
                 }

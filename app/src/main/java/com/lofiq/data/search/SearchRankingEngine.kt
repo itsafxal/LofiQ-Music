@@ -25,8 +25,11 @@ import kotlin.math.min
  */
 object SearchRankingEngine {
 
-    private val DIACRITICS_REGEX = Regex("\\p{InCombiningDiacriticalMarks}+")
-    private val PUNCT_REGEX = Regex("[\\p{Punct}\\p{IsPunctuation}]+")
+    // Use standard Unicode category classes (\p{Mn}, \p{P}) instead of \p{In...} / \p{Is...}:
+    // Android 9 (API 28) and older ICU regex engines do not support \p{IsPunctuation} and throw
+    // PatternSyntaxException inside <clinit>, causing ExceptionInInitializerError / NoClassDefFoundError.
+    private val DIACRITICS_REGEX = Regex("\\p{Mn}+")
+    private val PUNCT_REGEX = Regex("[\\p{Punct}\\p{P}]+")
     private val MULTI_SPACE_REGEX = Regex("\\s+")
     private val NON_LATIN_SCRIPTS_REGEX = Regex("[\\u0900-\\u0DFF]")
 

@@ -9,7 +9,7 @@
 [![Firestore Rules](https://img.shields.io/badge/Firestore%20Rules-60%2F60%20Verified-a855f7?style=for-the-badge&logo=firebase&logoColor=white)](firestore.rules)
 [![Kotlin](https://img.shields.io/badge/Kotlin-2.1.0-7f52ff?style=for-the-badge&logo=kotlin&logoColor=white)](https://kotlinlang.org)
 [![Target SDK](https://img.shields.io/badge/Target%20SDK-35%20%28Android%2015%29-3ddc84?style=for-the-badge&logo=android&logoColor=white)](https://developer.android.com)
-[![License](https://img.shields.io/badge/License-Apache%202.0-blue?style=for-the-badge)](LICENSE)
+[![License](https://img.shields.io/badge/License-GPLv3-blue?style=for-the-badge)](LICENSE)
 
 <br/>
 
@@ -296,7 +296,7 @@ LofiQ-Music/
 ├── local.properties.example    # Local SDK & credentials template
 ├── CONTRIBUTING.md             # Developer contribution guidelines
 ├── SECURITY.md                 # Vulnerability disclosure policy
-└── LICENSE                     # Apache 2.0 Open Source License
+└── LICENSE                     # GNU GPL v3.0 Open Source License
 ```
 
 ---
@@ -470,7 +470,7 @@ We welcome community contributions! Please review [`CONTRIBUTING.md`](CONTRIBUTI
 
 ## 19. License Information
 
-This project is open-source software licensed under the **Apache License 2.0**. See the [LICENSE](LICENSE) file for complete terms.
+This project is open-source software licensed under the **GNU General Public License v3.0 (GPL-3.0)**. See the [LICENSE](LICENSE) file for complete terms.
 
 ---
 
