@@ -25,6 +25,7 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asComposeRenderEffect
@@ -642,17 +643,18 @@ fun MainScreen(
         // Subtle Remote-Config / Date-Driven Festive Atmosphere Layer across all tabs & refracted by Liquid Glass
         com.lofiq.ui.components.FestiveAtmosphereOverlay(
             festiveTheme = effectiveFestiveTheme,
-            isActive = !isFullPlayerVisible && isAppForegroundStarted
+            isActive = !isFullPlayerVisible && !isOnboardingVisible && isAppForegroundStarted
         )
 
-        // Fullscreen edge-to-edge content: screens scroll seamlessly behind floating controls
-        NavHost(
-            navController = navController,
-            startDestination = NavScreen.HOME.route,
-            modifier = Modifier
-                .fillMaxSize()
-                .nestedScroll(bufferingNestedScrollConnection)
-                .nestedScroll(adaptiveNavController.nestedScrollConnection),
+        val renderMainNavHost: @Composable (Modifier) -> Unit = { navHostModifier ->
+            // Fullscreen edge-to-edge content: screens scroll seamlessly behind floating controls on mobile,
+            // or dock inside the Desktop-style workspace beside the Sidebar & Bottom Bar on Android TV.
+            NavHost(
+                navController = navController,
+                startDestination = NavScreen.HOME.route,
+                modifier = navHostModifier
+                    .nestedScroll(bufferingNestedScrollConnection)
+                    .nestedScroll(adaptiveNavController.nestedScrollConnection),
             enterTransition = {
                 val fromRoute = initialState.destination.route
                 val toRoute = targetState.destination.route
@@ -850,10 +852,96 @@ fun MainScreen(
                 )
             }
         }
+        }
+
+        if (isTvDevice) {
+            val sidebarFocusRequester = remember { FocusRequester() }
+            val contentFocusRequester = remember { FocusRequester() }
+            val miniPlayerFocusRequester = remember { FocusRequester() }
+            val isTvCompleted = onboardingState.gateState == com.lofiq.feature.onboarding.OnboardingGateState.COMPLETED
+            val hasTvMiniPlayer = isTvCompleted && currentSong != null && !isFullPlayerVisible
+
+            Column(modifier = Modifier.fillMaxSize()) {
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                ) {
+                    if (isTvCompleted) {
+                        TvDesktopSidebar(
+                            currentRoute = currentRoute,
+                            sidebarFocusRequester = sidebarFocusRequester,
+                            contentFocusRequester = contentFocusRequester,
+                            miniPlayerFocusRequester = miniPlayerFocusRequester,
+                            hasMiniPlayer = hasTvMiniPlayer,
+                            onSelectRoute = { targetRoute ->
+                                if (targetRoute == NavScreen.HOME.route) {
+                                    val onHomeRoot = currentRoute == NavScreen.HOME.route &&
+                                        !adaptiveNavController.hasCompactLock("home_detail")
+                                    adaptiveNavController.onHomeButtonActivated(isCurrentlyOnHomeRoot = onHomeRoot)
+                                    if (currentRoute != NavScreen.HOME.route) {
+                                        navController.navigate(NavScreen.HOME.route) {
+                                            popUpTo(navController.graph.findStartDestination().id) {
+                                                inclusive = false
+                                                saveState = false
+                                            }
+                                            launchSingleTop = true
+                                            restoreState = false
+                                        }
+                                        navController.popBackStack(NavScreen.HOME.route, inclusive = false)
+                                    }
+                                } else if (currentRoute != targetRoute) {
+                                    navController.navigate(targetRoute) {
+                                        popUpTo(navController.graph.findStartDestination().id) {
+                                            saveState = true
+                                        }
+                                        launchSingleTop = true
+                                        restoreState = true
+                                    }
+                                }
+                            }
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                            .focusRequester(contentFocusRequester)
+                            .focusGroup()
+                            .focusProperties {
+                                if (isTvCompleted) {
+                                    left = sidebarFocusRequester
+                                }
+                            }
+                    ) {
+                        renderMainNavHost(Modifier.fillMaxSize())
+                    }
+                }
+
+                if (hasTvMiniPlayer) {
+                    TvDesktopBottomPlayerBar(
+                        playbackEngine = playbackEngine,
+                        contentFocusRequester = contentFocusRequester,
+                        sidebarFocusRequester = sidebarFocusRequester,
+                        miniPlayerFocusRequester = miniPlayerFocusRequester,
+                        onOpenFullPlayer = { isFullPlayerVisible = true },
+                        onDismissSession = {
+                            val isSyncConnected = activeSyncManager.syncState.value is com.lofiq.feature.sync.ListenTogetherState.Connected
+                            if (isSyncConnected) {
+                                activeSyncManager.leaveRoom()
+                            }
+                            playbackEngine.stop()
+                        }
+                    )
+                }
+            }
+        } else {
+            renderMainNavHost(Modifier.fillMaxSize())
+        }
         } // End Shared Level A Backdrop Source
 
-        // Shared Adaptive Liquid Glass Bottom Controls (isolated from MainScreen root recomposition)
-        if (onboardingState.gateState == com.lofiq.feature.onboarding.OnboardingGateState.COMPLETED) {
+        // Shared Adaptive Liquid Glass Bottom Controls (mobile phones/tablets only; TV uses TvDesktopShell)
+        if (!isTvDevice && onboardingState.gateState == com.lofiq.feature.onboarding.OnboardingGateState.COMPLETED) {
             AdaptiveBottomControlsOverlay(
                 adaptiveNavController = adaptiveNavController,
                 navController = navController,

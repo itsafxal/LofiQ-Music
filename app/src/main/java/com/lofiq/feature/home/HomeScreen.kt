@@ -42,6 +42,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.BlurredEdgeTreatment
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -397,7 +398,8 @@ fun HomeScreen(
             )
         }
     ) {
-        val bottomScrollPadding = if (currentSong != null) 220.dp else 155.dp
+        val isTvDevice = LocalIsTvDevice.current
+        val bottomScrollPadding = if (isTvDevice) 28.dp else if (currentSong != null) 220.dp else 155.dp
         LazyColumn(
             state = listState,
             modifier = Modifier.fillMaxSize(),
@@ -532,17 +534,27 @@ fun HomeScreen(
                                     )
                                 )
 
+                                var closeFocused by remember { mutableStateOf(false) }
                                 IconButton(
                                     onClick = {
                                         haptics.play(Haptic.Tap)
                                         showDismissDialog = true
                                     },
-                                    modifier = Modifier.size(28.dp)
+                                    modifier = Modifier
+                                        .size(28.dp)
+                                        .onFocusChanged { closeFocused = it.isFocused }
+                                        .then(
+                                            if (closeFocused) {
+                                                Modifier.border(2.dp, AccentWhite, CircleShape)
+                                            } else {
+                                                Modifier
+                                            }
+                                        )
                                 ) {
                                     Icon(
                                         imageVector = Icons.Rounded.Close,
                                         contentDescription = "Hide Card",
-                                        tint = Color.White.copy(alpha = 0.45f),
+                                        tint = if (closeFocused) AccentWhite else Color.White.copy(alpha = 0.45f),
                                         modifier = Modifier.size(16.dp)
                                     )
                                 }
@@ -568,6 +580,7 @@ fun HomeScreen(
                                         .padding(end = 16.dp)
                                 )
 
+                                var signInFocused by remember { mutableStateOf(false) }
                                 Surface(
                                     onClick = {
                                         haptics.play(Haptic.Select)
@@ -583,8 +596,16 @@ fun HomeScreen(
                                         }
                                     },
                                     shape = RoundedCornerShape(24.dp),
-                                    color = Color.White,
-                                    modifier = Modifier.height(38.dp)
+                                    color = if (signInFocused) Color(0xFFE6DDFF) else Color.White,
+                                    border = if (signInFocused) BorderStroke(3.dp, Color(0xFF7C4DFF)) else null,
+                                    modifier = Modifier
+                                        .height(38.dp)
+                                        .onFocusChanged { signInFocused = it.isFocused }
+                                        .graphicsLayer {
+                                            val s = if (signInFocused) 1.07f else 1f
+                                            scaleX = s
+                                            scaleY = s
+                                        }
                                 ) {
                                     Box(
                                         contentAlignment = Alignment.Center,

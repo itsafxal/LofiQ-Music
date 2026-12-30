@@ -306,6 +306,7 @@ fun FullPlayerSheet(
         }
     }
 
+    val isTvDevice = LocalIsTvDevice.current
     val isFullScreenArtwork = LocalFullScreenArtworkEnabled.current
     val isLiquidGlass = isLiquidGlassActive()
     val isPerfMode = LocalPerformanceModeEnabled.current
@@ -459,6 +460,23 @@ fun FullPlayerSheet(
                     if (capturePlayerMenuBackdrop) Modifier.layerBackdrop(playerMenuBackdrop) else Modifier
                 )
         ) {
+        if (isTvDevice) {
+            TvFullPlayerContent(
+                playbackEngine = playbackEngine,
+                playerState = playerState,
+                currentSong = currentSong,
+                optimalArtworkUrl = optimalArtworkUrl,
+                extractedPalette = extractedPalette,
+                isFavorite = isFavorite,
+                seekbarStyle = seekbarStyle,
+                effectsController = effectsController,
+                libraryRepository = libraryRepository,
+                onOpenActionsMenu = { showActionsSheet = true },
+                onOpenSeekbarStyle = { showSeekbarStyleSheet = true },
+                onDismiss = onDismiss,
+                modifier = Modifier.fillMaxSize()
+            )
+        } else {
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -1412,6 +1430,7 @@ fun FullPlayerSheet(
             }
         }
         } // End LocalAppBackdrop provider
+        }
         } // End blurred player background wrapper
 
         // Premium Blurred Liquid Glass Player Overflow Menu
@@ -1710,7 +1729,7 @@ private fun FullPlayerLyricLine(
 }
 
 @Composable
-private fun FullPlayerSeekbarSection(
+internal fun FullPlayerSeekbarSection(
     playbackEngine: PlaybackEngine,
     durationMs: Long,
     isPlaying: Boolean,

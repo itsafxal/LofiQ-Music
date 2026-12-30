@@ -323,7 +323,7 @@ fun ProfileScreen(
             MonoMenuItem(
                 icon = Icons.Rounded.Person,
                 title = "Developer",
-                subtitle = "Muhammed Afsal • itsafxal.vercel.app",
+                subtitle = "Muhammed Afsal • Instagram & Telegram",
                 onClick = {
                     haptics.play(Haptic.Tap)
                     onNavigateToDeveloper()

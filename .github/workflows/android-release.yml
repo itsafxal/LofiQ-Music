@@ -90,10 +90,10 @@ jobs:
       - name: Run Firestore Security Rules Unit Tests
         run: node test/firestore_rules_test.js
 
-      - name: Run Android Release Unit Tests
+      - name: Run Android Release Unit Tests (Mobile & Smart TV)
         run: |
           set -o pipefail
-          ./gradlew testReleaseUnitTest --no-daemon --stacktrace 2>&1 | tee gradle_test.log
+          ./gradlew testMobileReleaseUnitTest testTvReleaseUnitTest --no-daemon --stacktrace 2>&1 | tee gradle_test.log
 
       - name: Dump Failure Logs
         if: failure()
@@ -117,13 +117,13 @@ jobs:
             app/build/test-results/
           if-no-files-found: ignore
 
-      - name: Assemble Signed Production Release APK
+      - name: Assemble Signed Production Release APKs (Mobile & Smart TV)
         env:
           RELEASE_KEYSTORE_PATH: keystore/lofiq-release.jks
           RELEASE_KEYSTORE_PASSWORD: ${{ env.KEYSTORE_PASS }}
           RELEASE_KEY_ALIAS: ${{ env.KEY_ALIAS }}
           RELEASE_KEY_PASSWORD: ${{ env.KEY_PASS }}
-        run: ./gradlew assembleRelease --no-daemon --stacktrace
+        run: ./gradlew assembleMobileRelease assembleTvRelease --no-daemon --stacktrace
 
       - name: Find and Set Android Build-Tools Path
         id: build-tools
@@ -132,45 +132,48 @@ jobs:
           echo "Using Android Build-Tools: $BUILD_TOOLS_DIR"
           echo "path=$BUILD_TOOLS_DIR" >> $GITHUB_OUTPUT
 
-      - name: Cryptographically Verify APK Signatures (V1, V2, V3) & Metadata
+      - name: Cryptographically Verify Mobile & TV APK Signatures (V1, V2, V3) & Metadata
         run: |
-          APK_FILE="app/build/outputs/apk/release/app-release.apk"
+          MOBILE_APK="app/build/outputs/apk/mobile/release/app-mobile-release.apk"
+          TV_APK="app/build/outputs/apk/tv/release/app-tv-release.apk"
           APKSIGNER="${{ steps.build-tools.outputs.path }}/apksigner"
           AAPT="${{ steps.build-tools.outputs.path }}/aapt"
-
-          echo "Verifying APK with apksigner..."
-          $APKSIGNER verify --min-sdk-version 21 --verbose --print-certs "$APK_FILE" > apksigner_report.txt
-          cat apksigner_report.txt
-
-          grep -q "Verified using v1 scheme (JAR signing): true" apksigner_report.txt || {
-            echo "::error::APK failed V1 signature verification!"
-            exit 1
-          }
-          grep -q "Verified using v2 scheme (APK Signature Scheme v2): true" apksigner_report.txt || {
-            echo "::error::APK failed V2 signature verification!"
-            exit 1
-          }
-          grep -q "Verified using v3 scheme (APK Signature Scheme v3): true" apksigner_report.txt || {
-            echo "::error::APK failed V3 signature verification!"
-            exit 1
-          }
-          if grep -qi "CN=Android Debug" apksigner_report.txt; then
-            echo "::error::APK is signed with Android Debug certificate! Aborting production release."
-            exit 1
-          fi
-
           EXPECTED_SHA256="9b327e56f77912c15438c7087de424052098fe90142d01484056e446e2a941a8"
-          grep -qi "$EXPECTED_SHA256" apksigner_report.txt || {
-            echo "::error::APK certificate fingerprint does NOT match expected production certificate ($EXPECTED_SHA256)!"
-            exit 1
-          }
-          $AAPT dump badging "$APK_FILE" | head -n 5
-          echo "Cryptographic V1/V2/V3 signatures and production certificate match verified successfully."
 
-      - name: Sync Release Artifact & Run Pre-flight Integrity Validation
+          for APK_FILE in "$MOBILE_APK" "$TV_APK"; do
+            echo "Verifying $APK_FILE with apksigner..."
+            $APKSIGNER verify --min-sdk-version 21 --verbose --print-certs "$APK_FILE" > apksigner_report.txt
+            cat apksigner_report.txt
+
+            grep -q "Verified using v1 scheme (JAR signing): true" apksigner_report.txt || {
+              echo "::error::$APK_FILE failed V1 signature verification!"
+              exit 1
+            }
+            grep -q "Verified using v2 scheme (APK Signature Scheme v2): true" apksigner_report.txt || {
+              echo "::error::$APK_FILE failed V2 signature verification!"
+              exit 1
+            }
+            grep -q "Verified using v3 scheme (APK Signature Scheme v3): true" apksigner_report.txt || {
+              echo "::error::$APK_FILE failed V3 signature verification!"
+              exit 1
+            }
+            if grep -qi "CN=Android Debug" apksigner_report.txt; then
+              echo "::error::$APK_FILE is signed with Android Debug certificate! Aborting production release."
+              exit 1
+            fi
+            grep -qi "$EXPECTED_SHA256" apksigner_report.txt || {
+              echo "::error::$APK_FILE certificate fingerprint does NOT match expected production certificate ($EXPECTED_SHA256)!"
+              exit 1
+            }
+            $AAPT dump badging "$APK_FILE" | head -n 5
+          done
+          echo "Cryptographic V1/V2/V3 signatures and production certificate match verified for Mobile and TV APKs."
+
+      - name: Sync Release Artifacts & Run Pre-flight Integrity Validation
         run: |
           mkdir -p web/downloads
-          cp app/build/outputs/apk/release/app-release.apk web/downloads/LofiQ.apk
+          cp app/build/outputs/apk/mobile/release/app-mobile-release.apk web/downloads/LofiQ.apk
+          cp app/build/outputs/apk/tv/release/app-tv-release.apk web/downloads/LofiQ-TV.apk
           node scripts/sync_release_metadata.mjs
           EXPECT_PRODUCTION_KEY="true" node scripts/validate_release_artifacts.mjs
 
@@ -179,13 +182,17 @@ jobs:
         run: |
           VERSION_NAME=$(node -p 'require("./web/version.json").versionName')
           VERSION_CODE=$(node -p 'require("./web/version.json").versionCode')
+          TV_VERSION_NAME=$(node -p 'require("./web/version.json").tv?.versionName || "1.0.0"')
           TAG="v${VERSION_NAME}"
-          
-          echo "Preparing release artifacts for $TAG (versionCode: $VERSION_CODE)..."
-          cp app/build/outputs/apk/release/app-release.apk "LofiQ-${TAG}.apk"
-          cp app/build/outputs/apk/release/app-release.apk LofiQ.apk
+
+          echo "Preparing release artifacts for Mobile $TAG (code=$VERSION_CODE) & TV v${TV_VERSION_NAME}..."
+          cp app/build/outputs/apk/mobile/release/app-mobile-release.apk "LofiQ-${TAG}.apk"
+          cp app/build/outputs/apk/mobile/release/app-mobile-release.apk LofiQ.apk
+          cp app/build/outputs/apk/tv/release/app-tv-release.apk "LofiQ-TV-v${TV_VERSION_NAME}.apk"
+          cp app/build/outputs/apk/tv/release/app-tv-release.apk LofiQ-TV.apk
           sha256sum "LofiQ-${TAG}.apk" > "LofiQ-${TAG}.apk.sha256"
           sha256sum LofiQ.apk > LofiQ.apk.sha256
+          sha256sum LofiQ-TV.apk > LofiQ-TV.apk.sha256
 
           echo "tag_name=$TAG" >> $GITHUB_OUTPUT
           echo "version_name=$VERSION_NAME" >> $GITHUB_OUTPUT
@@ -197,6 +204,7 @@ jobs:
           path: |
             LofiQ-*.apk
             LofiQ.apk
+            LofiQ-TV*.apk
             *.sha256
             apksigner_report.txt
 
@@ -211,25 +219,25 @@ jobs:
           files: |
             LofiQ-*.apk
             LofiQ.apk
+            LofiQ-TV*.apk
             *.sha256
           body: |
-            ## LofiQ Android Production Release (${{ steps.artifacts.outputs.tag_name }})
+            ## LofiQ Android & Smart TV Production Release (${{ steps.artifacts.outputs.tag_name }})
             
-            Strictly signed production APK with verified cryptographic identity and APK Signature Scheme V1, V2, and V3.
+            Strictly signed production APKs with verified cryptographic identity and APK Signature Scheme V1, V2, and V3.
             
             ### Artifacts & Checksums
-            - **Package**: `LofiQ-${{ steps.artifacts.outputs.tag_name }}.apk`
-            - **Universal Download**: `LofiQ.apk`
+            - **Android Mobile Package**: `LofiQ-${{ steps.artifacts.outputs.tag_name }}.apk` (`LofiQ.apk`)
+            - **Smart TV Package**: `LofiQ-TV.apk`
             - **Certificate SHA-256**: `9B:32:7E:56:F7:79:12:C1:54:38:C7:08:7D:E4:24:05:20:98:FE:90:14:2D:01:48:40:56:E4:46:E2:A9:41:A8`
             - **Signature Schemes**: V1 (JAR), V2 (APK v2), V3 (APK v3)
-            - **Android TV / Leanback**: Supported
             - **Application ID**: `com.sargamify.app`
 
       - name: Commit and Push Synchronized Release Artifacts to Repository
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add web/downloads/LofiQ.apk web/downloads/SHA256SUMS.txt web/version.json
+          git add web/downloads/LofiQ.apk web/downloads/LofiQ-TV.apk web/downloads/SHA256SUMS.txt web/version.json
           git commit -m "chore(release): publish compiled ${{ steps.artifacts.outputs.tag_name }} production APK and update manifest [skip ci]" || echo "No changes to commit"
           git fetch origin main
           git rebase origin/main

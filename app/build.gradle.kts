@@ -39,6 +39,25 @@ android {
         }
     }
 
+    flavorDimensions += "platform"
+    productFlavors {
+        create("mobile") {
+            dimension = "platform"
+            isDefault = true
+            versionCode = 80
+            versionName = "2.0.5"
+            buildConfigField("boolean", "IS_TV_FLAVOR", "false")
+            buildConfigField("String", "UPDATE_CHANNEL", "\"android\"")
+        }
+        create("tv") {
+            dimension = "platform"
+            versionCode = 100
+            versionName = "1.0.0"
+            buildConfigField("boolean", "IS_TV_FLAVOR", "true")
+            buildConfigField("String", "UPDATE_CHANNEL", "\"tv\"")
+        }
+    }
+
     signingConfigs {
         create("release") {
             val keystorePath = System.getenv("RELEASE_KEYSTORE_PATH") ?: localProperties.getProperty("RELEASE_KEYSTORE_PATH")

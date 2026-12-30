@@ -98,27 +98,51 @@ if (manifest.android && typeof manifest.android === 'object') {
   success('Nested manifest.android block matches top-level Android release metadata');
 }
 
-// 3. Strict Gradle build configuration audit
+function parseFlavorVersion(gradleContent, flavorName) {
+  const regex = new RegExp(`create\\("${flavorName}"\\)\\s*\\{([\\s\\S]*?)\\n\\s*\\}`);
+  const blockMatch = gradleContent.match(regex);
+  const block = blockMatch ? blockMatch[1] : gradleContent;
+  const codeMatch = block.match(/versionCode\s*=\s*(\d+)/);
+  const nameMatch = block.match(/versionName\s*=\s*"([^"]+)"/);
+  return {
+    versionCode: codeMatch ? parseInt(codeMatch[1], 10) : undefined,
+    versionName: nameMatch ? nameMatch[1] : undefined
+  };
+}
+
+let gradleMobileVersion = {};
+let gradleTvVersion = {};
 if (fs.existsSync(GRADLE_PATH)) {
   const gradleContent = fs.readFileSync(GRADLE_PATH, 'utf8');
-  const codeMatch = gradleContent.match(/versionCode\s*=\s*(\d+)/);
-  const nameMatch = gradleContent.match(/versionName\s*=\s*"([^"]+)"/);
+  gradleMobileVersion = parseFlavorVersion(gradleContent, 'mobile');
+  gradleTvVersion = parseFlavorVersion(gradleContent, 'tv');
 
-  if (codeMatch) {
-    const gradleCode = parseInt(codeMatch[1], 10);
-    if (gradleCode !== versionCode) {
-      error(`versionCode mismatch: build.gradle.kts has ${gradleCode}, but version.json has ${versionCode}`);
+  if (gradleMobileVersion.versionCode !== undefined) {
+    if (gradleMobileVersion.versionCode !== versionCode) {
+      error(`Mobile versionCode mismatch: build.gradle.kts has ${gradleMobileVersion.versionCode}, but version.json has ${versionCode}`);
     } else {
-      success(`Gradle versionCode (${gradleCode}) matches manifest`);
+      success(`Gradle mobile versionCode (${gradleMobileVersion.versionCode}) matches manifest`);
     }
   }
 
-  if (nameMatch) {
-    const gradleName = nameMatch[1];
-    if (gradleName !== versionName) {
-      error(`versionName mismatch: build.gradle.kts has "${gradleName}", but version.json has "${versionName}"`);
+  if (gradleMobileVersion.versionName !== undefined) {
+    if (gradleMobileVersion.versionName !== versionName) {
+      error(`Mobile versionName mismatch: build.gradle.kts has "${gradleMobileVersion.versionName}", but version.json has "${versionName}"`);
     } else {
-      success(`Gradle versionName ("${gradleName}") matches manifest`);
+      success(`Gradle mobile versionName ("${gradleMobileVersion.versionName}") matches manifest`);
+    }
+  }
+
+  if (manifest.tv && typeof manifest.tv === 'object') {
+    if (gradleTvVersion.versionCode !== undefined && gradleTvVersion.versionCode !== manifest.tv.versionCode) {
+      error(`TV versionCode mismatch: build.gradle.kts has ${gradleTvVersion.versionCode}, but version.json tv.versionCode has ${manifest.tv.versionCode}`);
+    } else if (gradleTvVersion.versionCode !== undefined) {
+      success(`Gradle tv versionCode (${gradleTvVersion.versionCode}) matches manifest`);
+    }
+    if (gradleTvVersion.versionName !== undefined && gradleTvVersion.versionName !== manifest.tv.versionName) {
+      error(`TV versionName mismatch: build.gradle.kts has "${gradleTvVersion.versionName}", but version.json tv.versionName has "${manifest.tv.versionName}"`);
+    } else if (gradleTvVersion.versionName !== undefined) {
+      success(`Gradle tv versionName ("${gradleTvVersion.versionName}") matches manifest`);
     }
   }
 
@@ -367,7 +391,36 @@ if (!fs.existsSync(APK_PATH)) {
   }
 }
 
-// 7. Check web/index.html version alignment
+// 7. Validate Smart TV APK if present in manifest.tv
+const TV_APK_PATH = process.env.TV_APK_PATH || path.join(ROOT_DIR, 'web', 'downloads', 'LofiQ-TV.apk');
+if (manifest.tv && typeof manifest.tv === 'object') {
+  if (!fs.existsSync(TV_APK_PATH)) {
+    error(`Missing Smart TV APK at ${TV_APK_PATH}`);
+  } else {
+    const tvStats = fs.statSync(TV_APK_PATH);
+    const tvSizeMB = (tvStats.size / (1024 * 1024)).toFixed(2);
+    success(`Smart TV APK exists at web/downloads/LofiQ-TV.apk (${tvSizeMB} MB, ${tvStats.size} bytes)`);
+    const tvBuffer = fs.readFileSync(TV_APK_PATH);
+    const tvHash = crypto.createHash('sha256').update(tvBuffer).digest('hex').toLowerCase();
+    const expectedTvHash = (manifest.tv.checksum || '').trim().toLowerCase();
+    if (tvHash !== expectedTvHash) {
+      error(`Smart TV APK SHA-256 mismatch! Computed ${tvHash}, expected ${expectedTvHash}`);
+    } else {
+      success(`Smart TV APK SHA-256 confirmed: ${tvHash}`);
+    }
+    if (fs.existsSync(SHA256SUMS_PATH)) {
+      const sumsRaw = fs.readFileSync(SHA256SUMS_PATH, 'utf8');
+      const tvSumLine = sumsRaw.split(/\r?\n/).map(l => l.trim()).find(l => /^[a-fA-F0-9]{64}\s+\*?LofiQ-TV\.apk$/.test(l));
+      if (!tvSumLine || tvSumLine.split(/\s+/)[0].toLowerCase() !== tvHash) {
+        error(`SHA256SUMS.txt entry for *LofiQ-TV.apk missing or mismatched`);
+      } else {
+        success(`SHA256SUMS.txt matches LofiQ-TV.apk: ${tvHash}`);
+      }
+    }
+  }
+}
+
+// 8. Check web/index.html version alignment
 if (fs.existsSync(HTML_PATH)) {
   const html = fs.readFileSync(HTML_PATH, 'utf8');
   if (!html.includes(`v${versionName}`)) {

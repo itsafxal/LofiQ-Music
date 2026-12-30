@@ -59,7 +59,16 @@ class AppUpdateManagerTest {
             "apkUrl": "https://www.lofiq.in/downloads/LofiQ.apk",
             "apkSize": "25 MB",
             "checksum": "$sampleChecksum",
-            "releaseNotes": ["Test release notes primary"]
+            "releaseNotes": ["Test release notes primary"],
+            "tv": {
+                "versionCode": 65,
+                "versionName": "1.0.2",
+                "releaseDate": "2026-11-03",
+                "apkUrl": "https://www.lofiq.in/downloads/LofiQ-TV.apk",
+                "apkSize": "25 MB",
+                "checksum": "$sampleChecksum",
+                "releaseNotes": ["Test release notes primary"]
+            }
         }
     """.trimIndent()
 
@@ -71,7 +80,16 @@ class AppUpdateManagerTest {
             "apkUrl": "https://mybackuplofiq.netlify.app/downloads/LofiQ.apk",
             "apkSize": "25 MB",
             "checksum": "$sampleChecksum",
-            "releaseNotes": ["Test release notes secondary"]
+            "releaseNotes": ["Test release notes secondary"],
+            "tv": {
+                "versionCode": 65,
+                "versionName": "1.0.2",
+                "releaseDate": "2026-11-03",
+                "apkUrl": "https://mybackuplofiq.netlify.app/downloads/LofiQ-TV.apk",
+                "apkSize": "25 MB",
+                "checksum": "$sampleChecksum",
+                "releaseNotes": ["Test release notes secondary"]
+            }
         }
     """.trimIndent()
 
@@ -310,7 +328,16 @@ class AppUpdateManagerTest {
                 "apkUrl": "https://mybackuplofiq.netlify.app/downloads/LofiQ.apk",
                 "apkSize": "21.6 MB",
                 "checksum": "$sampleChecksum",
-                "releaseNotes": ["Stale backup release notes"]
+                "releaseNotes": ["Stale backup release notes"],
+                "tv": {
+                    "versionCode": 64,
+                    "versionName": "1.0.1",
+                    "releaseDate": "2026-11-03",
+                    "apkUrl": "https://mybackuplofiq.netlify.app/downloads/LofiQ-TV.apk",
+                    "apkSize": "21.6 MB",
+                    "checksum": "$sampleChecksum",
+                    "releaseNotes": ["Stale backup release notes"]
+                }
             }
         """.trimIndent()
 
@@ -353,7 +380,16 @@ class AppUpdateManagerTest {
                 "apkUrl": "https://mybackuplofiq.netlify.app/downloads/LofiQ.apk",
                 "apkSize": "22 MB",
                 "checksum": "$sampleChecksum",
-                "releaseNotes": ["Newer backup release notes"]
+                "releaseNotes": ["Newer backup release notes"],
+                "tv": {
+                    "versionCode": 66,
+                    "versionName": "1.0.3",
+                    "releaseDate": "2026-11-04",
+                    "apkUrl": "https://mybackuplofiq.netlify.app/downloads/LofiQ-TV.apk",
+                    "apkSize": "22 MB",
+                    "checksum": "$sampleChecksum",
+                    "releaseNotes": ["Newer backup release notes"]
+                }
             }
         """.trimIndent()
 
@@ -876,5 +912,51 @@ class AppUpdateManagerTest {
         assertEquals(expected, computed)
         assertTrue(manager.verifyChecksum(testFile, expected))
         assertFalse(manager.verifyChecksum(testFile, "0000000000000000000000000000000000000000000000000000000000000000"))
+    }
+
+    @Test
+    fun `tv channel parses dedicated tv block independently of mobile android version`() {
+        val manager = AppUpdateManager(OkHttpClient())
+        val dualManifest = """
+            {
+                "versionCode": 80,
+                "versionName": "2.0.5",
+                "apkUrl": "/downloads/LofiQ.apk",
+                "checksum": "$sampleChecksum",
+                "tv": {
+                    "versionCode": 101,
+                    "versionName": "1.0.1",
+                    "releaseDate": "2026-12-30",
+                    "apkUrl": "/downloads/LofiQ-TV.apk",
+                    "apkSize": "9.0 MB",
+                    "checksum": "$sampleChecksum",
+                    "releaseNotes": ["TV update notes"]
+                }
+            }
+        """.trimIndent()
+
+        val tvInfo = manager.parseAndValidateMetadata(
+            jsonString = dualManifest,
+            endpoint = AppUpdateManager.PRIMARY_ENDPOINT,
+            currentVersionCode = 100,
+            currentVersionName = "1.0.0",
+            channel = "tv"
+        )
+        assertEquals(101, tvInfo.versionCode)
+        assertEquals("1.0.1", tvInfo.versionName)
+        assertEquals("https://www.lofiq.in/downloads/LofiQ-TV.apk", tvInfo.apkUrl)
+        assertTrue(tvInfo.hasUpdate)
+
+        val mobileInfo = manager.parseAndValidateMetadata(
+            jsonString = dualManifest,
+            endpoint = AppUpdateManager.PRIMARY_ENDPOINT,
+            currentVersionCode = 80,
+            currentVersionName = "2.0.5",
+            channel = "android"
+        )
+        assertEquals(80, mobileInfo.versionCode)
+        assertEquals("2.0.5", mobileInfo.versionName)
+        assertEquals("https://www.lofiq.in/downloads/LofiQ.apk", mobileInfo.apkUrl)
+        assertFalse(mobileInfo.hasUpdate)
     }
 }

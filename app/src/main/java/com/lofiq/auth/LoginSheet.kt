@@ -265,9 +265,13 @@ fun LoginDialog(
                         .weight(1f)
                         .clip(RoundedCornerShape(topStart = 0.dp, topEnd = 0.dp))
                 ) {
+                    val isTvDevice = com.lofiq.ui.theme.LocalIsTvDevice.current
+                    val renderLoginWebView: @Composable () -> Unit = {
                     AndroidView(
                         factory = { ctx ->
                             WebView(ctx).apply {
+                                isFocusable = true
+                                isFocusableInTouchMode = true
                                 webViewInstance = this
                                 layoutParams = android.view.ViewGroup.LayoutParams(
                                     android.view.ViewGroup.LayoutParams.MATCH_PARENT,
@@ -358,6 +362,21 @@ fun LoginDialog(
                         },
                         modifier = Modifier.fillMaxSize()
                     )
+                    }
+                    if (isTvDevice) {
+                        com.lofiq.ui.components.TvWebViewCursorOverlay(
+                            webView = webViewInstance,
+                            onClose = {
+                                checkAndExtractCookies(currentUrl)
+                                if (!authCaptured) onDismiss()
+                            },
+                            modifier = Modifier.fillMaxSize()
+                        ) {
+                            renderLoginWebView()
+                        }
+                    } else {
+                        renderLoginWebView()
+                    }
 
                     // Authenticating Overlay
                     if (authCaptured) {

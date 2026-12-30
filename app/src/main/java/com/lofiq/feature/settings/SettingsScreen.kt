@@ -224,8 +224,9 @@ fun SettingsScreen(
 
     val isGlass = isLiquidGlassActive()
     val brandColor = LocalBrandColor.current
+    val isTvDevice = com.lofiq.ui.theme.LocalIsTvDevice.current
     val installedVersion = remember { AppVersionProvider.resolveVersion(context) }
-    val bottomScrollPadding = if (hasActiveSong) 244.dp else 160.dp
+    val bottomScrollPadding = if (isTvDevice) 28.dp else if (hasActiveSong) 244.dp else 160.dp
 
     LaunchedEffect(activeCategory) {
         if (activeCategory == SettingsCategory.STORAGE || activeCategory == null) {

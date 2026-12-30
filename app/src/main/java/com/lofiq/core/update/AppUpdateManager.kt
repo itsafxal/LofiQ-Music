@@ -133,6 +133,7 @@ class AppUpdateManager @Inject constructor(
         const val EXTRA_START_DOWNLOAD = "extra_start_download"
         const val WORK_NAME_PERIODIC_UPDATE = "lofiq_periodic_update_check"
         const val TOPIC_UPDATES = "lofiq_updates"
+        const val TOPIC_TV_UPDATES = "lofiq_tv_updates"
         const val TOPIC_ALL = "lofiq_all"
         private const val REQUEST_CODE_UPDATE = 4001
         private const val REQUEST_CODE_DOWNLOAD = 4002
@@ -141,22 +142,24 @@ class AppUpdateManager @Inject constructor(
         const val PRIMARY_BASE_URL = "https://www.lofiq.in"
         const val PRIMARY_UPDATE_ENDPOINT = "$PRIMARY_BASE_URL/version.json"
         const val PRIMARY_DEFAULT_APK_URL = "$PRIMARY_BASE_URL/downloads/LofiQ.apk"
+        const val PRIMARY_DEFAULT_TV_APK_URL = "$PRIMARY_BASE_URL/downloads/LofiQ-TV.apk"
 
         // Secondary: Netlify (Private operational fallback - NEVER exposed in user UI)
         const val SECONDARY_BASE_URL = "https://mybackuplofiq.netlify.app"
         const val SECONDARY_UPDATE_ENDPOINT = "$SECONDARY_BASE_URL/version.json"
         const val SECONDARY_DEFAULT_APK_URL = "$SECONDARY_BASE_URL/downloads/LofiQ.apk"
+        const val SECONDARY_DEFAULT_TV_APK_URL = "$SECONDARY_BASE_URL/downloads/LofiQ-TV.apk"
 
         val PRIMARY_ENDPOINT = UpdateEndpoint(
             type = EndpointType.PRIMARY,
             metadataUrl = PRIMARY_UPDATE_ENDPOINT,
-            defaultApkUrl = PRIMARY_DEFAULT_APK_URL
+            defaultApkUrl = if (BuildConfig.UPDATE_CHANNEL == "tv") PRIMARY_DEFAULT_TV_APK_URL else PRIMARY_DEFAULT_APK_URL
         )
 
         val SECONDARY_ENDPOINT = UpdateEndpoint(
             type = EndpointType.SECONDARY,
             metadataUrl = SECONDARY_UPDATE_ENDPOINT,
-            defaultApkUrl = SECONDARY_DEFAULT_APK_URL
+            defaultApkUrl = if (BuildConfig.UPDATE_CHANNEL == "tv") SECONDARY_DEFAULT_TV_APK_URL else SECONDARY_DEFAULT_APK_URL
         )
 
         // Pin production APK signing certificate SHA-256 (lowercase hex, no colons)
@@ -343,7 +346,7 @@ class AppUpdateManager @Inject constructor(
         } else if (endpointType == EndpointType.PRIMARY && initialUrl.contains("lofiq.in")) {
             initialUrl.replace("lofiq.in", "mybackuplofiq.netlify.app")
         } else if (endpointType == EndpointType.PRIMARY && !initialUrl.contains("mybackuplofiq.netlify.app")) {
-            SECONDARY_DEFAULT_APK_URL
+            if (BuildConfig.UPDATE_CHANNEL == "tv") SECONDARY_DEFAULT_TV_APK_URL else SECONDARY_DEFAULT_APK_URL
         } else {
             null
         }
@@ -640,12 +643,23 @@ class AppUpdateManager @Inject constructor(
         jsonString: String,
         endpoint: UpdateEndpoint,
         currentVersionCode: Int = BuildConfig.VERSION_CODE,
-        currentVersionName: String = BuildConfig.VERSION_NAME
+        currentVersionName: String = BuildConfig.VERSION_NAME,
+        channel: String = BuildConfig.UPDATE_CHANNEL
     ): UpdateInfo {
-        val json = try {
+        val rootJson = try {
             JSONObject(jsonString)
         } catch (e: Exception) {
             throw MetadataValidationException("Invalid JSON structure in release metadata")
+        }
+
+        val isTvChannel = channel.equals("tv", ignoreCase = true)
+        val json = if (isTvChannel) {
+            rootJson.optJSONObject("tv")
+                ?: throw MetadataValidationException("Missing 'tv' section in release metadata")
+        } else {
+            // Preserve root-level compatibility while supporting nested 'android' channel metadata
+            val androidObj = rootJson.optJSONObject("android")
+            if (androidObj != null && rootJson.optInt("versionCode", -1) <= 0) androidObj else rootJson
         }
 
         val versionCode = json.optInt("versionCode", -1)
@@ -670,7 +684,12 @@ class AppUpdateManager @Inject constructor(
             throw MetadataValidationException("Malformed SHA-256 checksum: must be a 64-character hex string")
         }
 
-        val fullApkUrl = resolveMetadataApkUrl(rawApkUrl, endpoint)
+        val defaultChannelApkUrl = if (isTvChannel) {
+            if (endpoint.type == EndpointType.SECONDARY) SECONDARY_DEFAULT_TV_APK_URL else PRIMARY_DEFAULT_TV_APK_URL
+        } else {
+            endpoint.defaultApkUrl
+        }
+        val fullApkUrl = resolveMetadataApkUrl(rawApkUrl, endpoint.copy(defaultApkUrl = defaultChannelApkUrl))
 
         if (!isTrustedApkUrl(fullApkUrl, endpoint)) {
             throw MetadataValidationException("Untrusted or non-HTTPS 'apkUrl' origin in release metadata")

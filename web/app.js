@@ -43,6 +43,27 @@ document.addEventListener('DOMContentLoaded', async () => {
       if (csEl) csEl.textContent = androidChecksum;
       document.querySelectorAll('.dynamic-checksum-text').forEach(el => el.textContent = androidChecksum);
 
+      // Extract & Update Dedicated Smart TV Metadata
+      if (data.tv) {
+        const tv = data.tv;
+        const tvVer = tv.versionName || '1.0.0';
+        const tvCode = tv.versionCode || 100;
+        const tvSize = tv.apkSize || androidSize;
+        const tvDate = tv.releaseDate || androidDate;
+        const tvApkUrl = tv.apkUrl || '/downloads/LofiQ-TV.apk';
+        const tvChecksum = tv.checksum || '';
+
+        document.querySelectorAll('.dynamic-tv-version').forEach(el => el.textContent = `v${tvVer}`);
+        document.querySelectorAll('.dynamic-tv-build').forEach(el => el.textContent = `Build ${tvCode}`);
+        document.querySelectorAll('.dynamic-tv-size').forEach(el => el.textContent = tvSize);
+        document.querySelectorAll('.dynamic-tv-date').forEach(el => el.textContent = tvDate);
+        document.querySelectorAll('.dynamic-tv-download-btn').forEach(btn => {
+          btn.setAttribute('href', tvApkUrl);
+          btn.setAttribute('download', `LofiQ-TV-v${tvVer}.apk`);
+        });
+        document.querySelectorAll('.dynamic-tv-checksum').forEach(el => el.textContent = tvChecksum);
+      }
+
       // Extract & Update Windows Metadata
       if (data.windows) {
         const win = data.windows;
@@ -100,6 +121,8 @@ document.addEventListener('DOMContentLoaded', async () => {
     let notes = [];
     if (platform === 'windows' && versionManifest.windows?.releaseNotes) {
       notes = versionManifest.windows.releaseNotes;
+    } else if (platform === 'tv' && versionManifest.tv?.releaseNotes) {
+      notes = versionManifest.tv.releaseNotes;
     } else {
       notes = versionManifest.android?.releaseNotes || versionManifest.releaseNotes || [];
     }
@@ -125,6 +148,14 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   const clTabAndroid = document.getElementById('cl-tab-android');
   const clTabWindows = document.getElementById('cl-tab-windows');
+  const clTabTv = document.getElementById('cl-tab-tv');
+
+  function setChangelogTab(platform) {
+    clTabAndroid?.classList.toggle('active', platform === 'android');
+    clTabWindows?.classList.toggle('active', platform === 'windows');
+    clTabTv?.classList.toggle('active', platform === 'tv');
+    renderChangelog(platform);
+  }
 
   function switchPlatform(platform) {
     // Reset all tabs
@@ -144,27 +175,18 @@ document.addEventListener('DOMContentLoaded', async () => {
       tabWindows?.classList.add('active');
       tabWindows?.setAttribute('aria-selected', 'true');
       deckWindows?.classList.add('is-active');
-
-      clTabWindows?.classList.add('active');
-      clTabAndroid?.classList.remove('active');
-      renderChangelog('windows');
+      setChangelogTab('windows');
     } else if (platform === 'tv') {
       tabTv?.classList.add('active');
       tabTv?.setAttribute('aria-selected', 'true');
       deckTv?.classList.add('is-active');
-
-      clTabAndroid?.classList.add('active');
-      clTabWindows?.classList.remove('active');
-      renderChangelog('android');
+      setChangelogTab('tv');
     } else {
       // Default to android
       tabAndroid?.classList.add('active');
       tabAndroid?.setAttribute('aria-selected', 'true');
       deckAndroid?.classList.add('is-active');
-
-      clTabAndroid?.classList.add('active');
-      clTabWindows?.classList.remove('active');
-      renderChangelog('android');
+      setChangelogTab('android');
     }
   }
 
@@ -172,17 +194,9 @@ document.addEventListener('DOMContentLoaded', async () => {
   tabWindows?.addEventListener('click', () => switchPlatform('windows'));
   tabTv?.addEventListener('click', () => switchPlatform('tv'));
 
-  clTabAndroid?.addEventListener('click', () => {
-    clTabAndroid.classList.add('active');
-    clTabWindows?.classList.remove('active');
-    renderChangelog('android');
-  });
-
-  clTabWindows?.addEventListener('click', () => {
-    clTabWindows.classList.add('active');
-    clTabAndroid?.classList.remove('active');
-    renderChangelog('windows');
-  });
+  clTabAndroid?.addEventListener('click', () => setChangelogTab('android'));
+  clTabWindows?.addEventListener('click', () => setChangelogTab('windows'));
+  clTabTv?.addEventListener('click', () => setChangelogTab('tv'));
 
   // Hero Jump buttons
   document.getElementById('hero-jump-android')?.addEventListener('click', (e) => {

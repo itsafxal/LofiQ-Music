@@ -103,13 +103,23 @@ class LofiQFirebaseMessagingService : FirebaseMessagingService() {
                     }
 
                     "app_update" -> {
-                        val expectedCode = data["version_code"]?.toIntOrNull() ?: -1
-                        val firstCheck = entryPoint.appUpdateManager().checkForUpdateAndNotify(applicationContext)
-                        val info = firstCheck.getOrNull()
-                        if (expectedCode > 0 && (info == null || !info.hasUpdate)) {
-                            // Allow brief edge-CDN propagation window if push arrived seconds after deploy
-                            delay(2_500L)
-                            entryPoint.appUpdateManager().checkForUpdateAndNotify(applicationContext)
+                        val targetPlatform = data["platform"]?.trim()?.lowercase().orEmpty()
+                        val matchesPlatform = when (targetPlatform) {
+                            "tv", "android_tv" -> com.lofiq.BuildConfig.IS_TV_FLAVOR
+                            "android", "mobile" -> !com.lofiq.BuildConfig.IS_TV_FLAVOR
+                            else -> true
+                        }
+                        if (!matchesPlatform) {
+                            LofiQLogger.d(LofiQLogger.Category.APP, "Ignoring app_update push for other platform=$targetPlatform")
+                        } else {
+                            val expectedCode = data["version_code"]?.toIntOrNull() ?: -1
+                            val firstCheck = entryPoint.appUpdateManager().checkForUpdateAndNotify(applicationContext)
+                            val info = firstCheck.getOrNull()
+                            if (expectedCode > 0 && (info == null || !info.hasUpdate)) {
+                                // Allow brief edge-CDN propagation window if push arrived seconds after deploy
+                                delay(2_500L)
+                                entryPoint.appUpdateManager().checkForUpdateAndNotify(applicationContext)
+                            }
                         }
                     }
 
@@ -148,9 +158,16 @@ class LofiQFirebaseMessagingService : FirebaseMessagingService() {
         fun subscribeToDefaultTopics() {
             runCatching {
                 val messaging = FirebaseMessaging.getInstance()
-                messaging.subscribeToTopic(AppUpdateManager.TOPIC_UPDATES)
+                val updateTopic = if (com.lofiq.BuildConfig.IS_TV_FLAVOR) {
+                    messaging.unsubscribeFromTopic(AppUpdateManager.TOPIC_UPDATES)
+                    AppUpdateManager.TOPIC_TV_UPDATES
+                } else {
+                    messaging.unsubscribeFromTopic(AppUpdateManager.TOPIC_TV_UPDATES)
+                    AppUpdateManager.TOPIC_UPDATES
+                }
+                messaging.subscribeToTopic(updateTopic)
                 messaging.subscribeToTopic(AppUpdateManager.TOPIC_ALL)
-                LofiQLogger.i(LofiQLogger.Category.APP, "Subscribed to FCM topics (${AppUpdateManager.TOPIC_UPDATES}, ${AppUpdateManager.TOPIC_ALL})")
+                LofiQLogger.i(LofiQLogger.Category.APP, "Subscribed to FCM topics ($updateTopic, ${AppUpdateManager.TOPIC_ALL})")
             }.onFailure { e ->
                 LofiQLogger.w(LofiQLogger.Category.APP, "Deferred FCM topic subscription: ${e.message}")
             }

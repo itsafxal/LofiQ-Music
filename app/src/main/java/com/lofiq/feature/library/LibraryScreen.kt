@@ -451,7 +451,7 @@ private fun LibraryHomeScreen(
     LazyColumn(
         state = listState,
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(top = 0.dp, bottom = if (hasActiveSong) 220.dp else 155.dp)
+        contentPadding = PaddingValues(top = 0.dp, bottom = if (LocalIsTvDevice.current) 28.dp else if (hasActiveSong) 220.dp else 155.dp)
     ) {
         // Top Bar & Title
         item {
@@ -1234,7 +1234,7 @@ private fun PlaylistsScreen(
         val hasActiveSong = currentSongId != null
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(top = 0.dp, bottom = if (hasActiveSong) 220.dp else 155.dp)
+            contentPadding = PaddingValues(top = 0.dp, bottom = if (LocalIsTvDevice.current) 28.dp else if (hasActiveSong) 220.dp else 155.dp)
         ) {
             // Playlists Main View
             item {

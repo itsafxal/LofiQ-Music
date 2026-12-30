@@ -171,14 +171,20 @@ class Fix29InfrastructureAndSecurityTest {
               "checksum": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
             }
         """.trimIndent()
-        val info = mgr.parseAndValidateMetadata(validPayload, AppUpdateManager.SECONDARY_ENDPOINT, currentVersionCode = 74)
+        val info = mgr.parseAndValidateMetadata(
+            validPayload,
+            AppUpdateManager.SECONDARY_ENDPOINT,
+            currentVersionCode = 74,
+            channel = "android"
+        )
         assertEquals("https://mybackuplofiq.netlify.app/downloads/LofiQ.apk", info.apkUrl)
         assertTrue(info.hasUpdate)
 
         assertThrows(MetadataValidationException::class.java) {
             mgr.parseAndValidateMetadata(
                 """{"versionCode":99,"versionName":"1.2.2","apkUrl":"http://www.lofiq.in/downloads/LofiQ.apk","checksum":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}""",
-                AppUpdateManager.PRIMARY_ENDPOINT
+                AppUpdateManager.PRIMARY_ENDPOINT,
+                channel = "android"
             )
         }
     }

@@ -41,6 +41,7 @@ val LocalBrandColor = compositionLocalOf { AccentWhite }
 val LocalIsTvDevice = compositionLocalOf { false }
 
 fun isTelevisionDevice(context: Context): Boolean {
+    if (com.lofiq.BuildConfig.IS_TV_FLAVOR) return true
     val uiMode = context.resources.configuration.uiMode and Configuration.UI_MODE_TYPE_MASK
     if (uiMode == Configuration.UI_MODE_TYPE_TELEVISION) return true
     val pm = context.packageManager

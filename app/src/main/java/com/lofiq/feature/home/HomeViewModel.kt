@@ -201,10 +201,14 @@ class HomeViewModel @Inject constructor(
     private val rehydratingCacheKeys = ConcurrentHashMap.newKeySet<String>()
     private val shelfPaginationStates = ConcurrentHashMap<String, ShelfPaginationHelper.ShelfPaginationState>()
     private val shelfPaginationJobs = ConcurrentHashMap<String, Job>()
-    private val shelfPaginationSemaphore = Semaphore(3)
+    private val shelfPaginationSemaphore = Semaphore(
+        if (com.lofiq.core.common.DevicePerformanceManager.isLowRamDevice(context)) 1 else 3
+    )
     private val artistCache = CopyOnWriteArrayList<ArtistCardData>()
     private val plannedSpecsByCategory = ConcurrentHashMap<String, MutableList<PlannedShelfSpec>>()
-    private val networkFetchSemaphore = Semaphore(MAX_CONCURRENT_PREFETCH)
+    private val networkFetchSemaphore = Semaphore(
+        if (com.lofiq.core.common.DevicePerformanceManager.isLowRamDevice(context)) 2 else MAX_CONCURRENT_PREFETCH
+    )
 
     // Session seed tracking so endless discovery never repeats identical artists/tracks
     private val sessionDiscoveredArtists = CopyOnWriteArrayList<String>()
@@ -2313,6 +2317,9 @@ class HomeViewModel @Inject constructor(
     }
 
     private fun prefetchShelfArtworks(shelves: List<HomeShelf>) {
+        val isLowRam = com.lofiq.core.common.DevicePerformanceManager.isLowRamDevice(context)
+        val maxShelves = if (isLowRam) 3 else 10
+        val maxPrefetchTargets = if (isLowRam) 12 else 64
         val dm = context.resources.displayMetrics
         val density = dm.density
         val screenWidthDp = dm.widthPixels / density.coerceAtLeast(1f)
@@ -2325,10 +2332,10 @@ class HomeViewModel @Inject constructor(
         val artistPx = kotlin.math.round(104f * density).toInt()
 
         // Build exact (resolvedUrl, targetPx) cache-key matches aligned with UI Composables
-        val priorityTargets = LinkedHashMap<Pair<String, Int>, Unit>(36)
-        val trickleTargets = LinkedHashMap<Pair<String, Int>, Unit>(36)
-        for ((shelfIdx, shelf) in shelves.take(10).withIndex()) {
-            val bucket = if (shelfIdx <= 4) priorityTargets else trickleTargets
+        val priorityTargets = LinkedHashMap<Pair<String, Int>, Unit>(if (isLowRam) 14 else 36)
+        val trickleTargets = LinkedHashMap<Pair<String, Int>, Unit>(if (isLowRam) 4 else 36)
+        for ((shelfIdx, shelf) in shelves.take(maxShelves).withIndex()) {
+            val bucket = if (isLowRam || shelfIdx <= 4) priorityTargets else trickleTargets
             when {
                 shelf.id == "shelf_recently_played" -> {
                     shelf.songs.take(10).forEach { song ->
@@ -2372,7 +2379,7 @@ class HomeViewModel @Inject constructor(
                     }
                 }
             }
-            if (priorityTargets.size + trickleTargets.size >= 64) break
+            if (priorityTargets.size + trickleTargets.size >= maxPrefetchTargets) break
         }
 
         val signature = priorityTargets.keys.hashCode() * 31 + trickleTargets.keys.hashCode()
@@ -2413,9 +2420,9 @@ class HomeViewModel @Inject constructor(
                 }
             }
 
-            // Warm top 5 visible/above-the-fold shelves cleanly, then trickle deeper shelves gently
-            enqueueBatch(priorityTargets.keys, batchSize = 8, delayMs = 8L)
-            if (isActive && trickleTargets.isNotEmpty()) {
+            // Warm top visible/above-the-fold shelves cleanly, then trickle deeper shelves gently on higher-RAM devices
+            enqueueBatch(priorityTargets.keys, batchSize = if (isLowRam) 4 else 8, delayMs = if (isLowRam) 16L else 8L)
+            if (isActive && !isLowRam && trickleTargets.isNotEmpty()) {
                 delay(24L)
                 enqueueBatch(trickleTargets.keys, batchSize = 6, delayMs = 14L)
             }

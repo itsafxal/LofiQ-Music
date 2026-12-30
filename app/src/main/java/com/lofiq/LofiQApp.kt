@@ -159,13 +159,15 @@ class LofiQApp : Application(), ImageLoaderFactory {
                 com.lofiq.data.sync.BackgroundSyncWorker.schedulePeriodicSync(this@LofiQApp)
             }
 
-            // Initialize Home Screen Music Widgets
-            runCatching {
-                com.lofiq.widget.MusicWidgetManager.init(
-                    context = this@LofiQApp,
-                    playbackEngine = playbackEngine,
-                    libraryRepository = libraryRepository
-                )
+            // Initialize Home Screen Music Widgets (phones/tablets only; TVs do not host launcher widgets)
+            if (!com.lofiq.ui.theme.isTelevisionDevice(this@LofiQApp)) {
+                runCatching {
+                    com.lofiq.widget.MusicWidgetManager.init(
+                        context = this@LofiQApp,
+                        playbackEngine = playbackEngine,
+                        libraryRepository = libraryRepository
+                    )
+                }
             }
 
             // Pre-initialize shared OkHttpClient, DNS resolution & ResolutionCache RAM warm-up off main thread
@@ -181,8 +183,9 @@ class LofiQApp : Application(), ImageLoaderFactory {
                     runCatching { java.net.InetAddress.getByName(host) }
                 }
             }
+            val prewarmLimit = if (DevicePerformanceManager.isLowRamDevice(this@LofiQApp)) 16 else 40
             runCatching {
-                resolutionCache.get().prewarmMemoryFromDisk(limit = 40)
+                resolutionCache.get().prewarmMemoryFromDisk(limit = prewarmLimit)
             }
         }
 
@@ -194,20 +197,20 @@ class LofiQApp : Application(), ImageLoaderFactory {
         val isLowRam = DevicePerformanceManager.isLowRamDevice(this)
         return ImageLoader.Builder(this)
             .okHttpClient { okHttpClient.get() }
-            .fetcherDispatcher(Dispatchers.IO.limitedParallelism(4))
-            .decoderDispatcher(Dispatchers.IO.limitedParallelism(2))
+            .fetcherDispatcher(Dispatchers.IO.limitedParallelism(if (isLowRam) 2 else 4))
+            .decoderDispatcher(Dispatchers.IO.limitedParallelism(if (isLowRam) 1 else 2))
             .components {
                 add(LocalAudioArtworkFetcher.Factory(this@LofiQApp))
             }
             .memoryCache {
                 MemoryCache.Builder(this)
-                    .maxSizePercent(if (isLowRam) 0.10 else 0.14)
+                    .maxSizePercent(if (isLowRam) 0.08 else 0.14)
                     .build()
             }
             .diskCache {
                 DiskCache.Builder()
                     .directory(cacheDir.resolve("image_cache"))
-                    .maxSizeBytes((if (isLowRam) 50L else 200L) * 1024 * 1024)
+                    .maxSizeBytes((if (isLowRam) 36L else 200L) * 1024 * 1024)
                     .build()
             }
             .allowHardware(true)

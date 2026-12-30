@@ -119,7 +119,8 @@ fun SearchScreen(
     val isLiquidGlass = isLiquidGlassActive()
     val isPerfMode = LocalPerformanceModeEnabled.current
     val brandColor = LocalBrandColor.current
-    val bottomScrollPadding = if (currentSong != null) 220.dp else 155.dp
+    val isTvDevice = LocalIsTvDevice.current
+    val bottomScrollPadding = if (isTvDevice) 28.dp else if (currentSong != null) 220.dp else 155.dp
 
     val focusRequester = remember { FocusRequester() }
     val keyboardController = LocalSoftwareKeyboardController.current
@@ -203,7 +204,6 @@ fun SearchScreen(
         }
     }
 
-    val isTvDevice = LocalIsTvDevice.current
     LaunchedEffect(Unit) {
         if (!isTvDevice && initialQuery.isNullOrBlank()) {
             delay(280L)
@@ -690,22 +690,15 @@ fun SearchScreen(
                             }
                         }
 
-                        // Top Result Card
+                        // Top Result Card (+ Desktop-style Popular Matches split row on Android TV)
                         val topEntity = uiState.topMatchEntity ?: uiState.topResult?.let { SearchTopResult.SongMatch(it) }
+                        val tvHeroSongs = if (isTvDevice && uiState.selectedCategory == SearchFilterCategory.ALL && topEntity != null) {
+                            uiState.searchResults.take(4)
+                        } else {
+                            emptyList()
+                        }
                         if (topEntity != null && uiState.selectedCategory == SearchFilterCategory.ALL) {
-                            item(key = "top_result_header") {
-                                Text(
-                                    text = "Top Result",
-                                    style = MaterialTheme.typography.titleSmall.copy(
-                                        fontWeight = FontWeight.Bold,
-                                        color = TextSecondary,
-                                        fontSize = 13.5.sp
-                                    ),
-                                    modifier = Modifier.padding(start = 20.dp, end = 20.dp, top = 4.dp, bottom = 8.dp)
-                                )
-                            }
-
-                            item(key = "top_result_card") {
+                            val renderTopResultEntity: @Composable () -> Unit = {
                                 when (topEntity) {
                                     is SearchTopResult.SongMatch -> {
                                         val isCurrentTop = currentSong?.id == topEntity.song.id
@@ -752,7 +745,74 @@ fun SearchScreen(
                                         )
                                     }
                                 }
+                            }
+
+                            if (isTvDevice && tvHeroSongs.isNotEmpty()) {
+                                item(key = "tv_desktop_search_hero_row") {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 20.dp, vertical = 4.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(20.dp),
+                                        verticalAlignment = Alignment.Top
+                                    ) {
+                                        Column(modifier = Modifier.weight(0.42f)) {
+                                            Text(
+                                                text = "Top Result",
+                                                style = MaterialTheme.typography.titleSmall.copy(
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = TextSecondary,
+                                                    fontSize = 13.5.sp
+                                                ),
+                                                modifier = Modifier.padding(bottom = 8.dp)
+                                            )
+                                            renderTopResultEntity()
+                                        }
+
+                                        Column(modifier = Modifier.weight(0.58f)) {
+                                            Text(
+                                                text = "Popular Matches",
+                                                style = MaterialTheme.typography.titleSmall.copy(
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = TextSecondary,
+                                                    fontSize = 13.5.sp
+                                                ),
+                                                modifier = Modifier.padding(bottom = 8.dp)
+                                            )
+                                            tvHeroSongs.forEach { song ->
+                                                SongRow(
+                                                    song = song,
+                                                    isPlaying = isPlaying,
+                                                    isCurrent = currentSong?.id == song.id,
+                                                    onClick = {
+                                                        haptics.play(Haptic.Select)
+                                                        viewModel.playSong(song)
+                                                        onSongPlay?.invoke()
+                                                    },
+                                                    onFavoriteClick = { viewModel.toggleFavorite(song) }
+                                                )
+                                            }
+                                        }
+                                    }
+                                    Spacer(modifier = Modifier.height(14.dp))
+                                }
+                            } else {
+                            item(key = "top_result_header") {
+                                Text(
+                                    text = "Top Result",
+                                    style = MaterialTheme.typography.titleSmall.copy(
+                                        fontWeight = FontWeight.Bold,
+                                        color = TextSecondary,
+                                        fontSize = 13.5.sp
+                                    ),
+                                    modifier = Modifier.padding(start = 20.dp, end = 20.dp, top = 4.dp, bottom = 8.dp)
+                                )
+                            }
+
+                            item(key = "top_result_card") {
+                                renderTopResultEntity()
                                 Spacer(modifier = Modifier.height(14.dp))
+                            }
                             }
                         }
 
@@ -886,10 +946,16 @@ fun SearchScreen(
                         }
 
                         // Songs Section
-                        val visibleSongs = if (uiState.selectedCategory == SearchFilterCategory.SONGS) {
-                            listOfNotNull(uiState.topResult) + uiState.searchResults
-                        } else {
-                            uiState.searchResults
+                        val visibleSongs = when {
+                            uiState.selectedCategory == SearchFilterCategory.SONGS -> {
+                                listOfNotNull(uiState.topResult) + uiState.searchResults
+                            }
+                            tvHeroSongs.isNotEmpty() -> {
+                                uiState.searchResults.drop(tvHeroSongs.size)
+                            }
+                            else -> {
+                                uiState.searchResults
+                            }
                         }
 
                         if (visibleSongs.isNotEmpty() &&
@@ -897,7 +963,7 @@ fun SearchScreen(
                         ) {
                             item(key = "songs_header") {
                                 Text(
-                                    text = "Songs",
+                                    text = if (tvHeroSongs.isNotEmpty()) "More Songs" else "Songs",
                                     style = MaterialTheme.typography.titleSmall.copy(
                                         fontWeight = FontWeight.Bold,
                                         color = TextSecondary,

@@ -88,7 +88,7 @@ fun DeveloperScreen(
 
     val openInstagram = {
         haptics.play(Haptic.Tap)
-        val handle = "its.afxal"
+        val handle = "afzeleyy"
         try {
             val intent = Intent(Intent.ACTION_VIEW, Uri.parse("http://instagram.com/_u/$handle")).apply {
                 setPackage("com.instagram.android")
@@ -110,21 +110,6 @@ fun DeveloperScreen(
             context.startActivity(intent)
         } catch (e: Exception) {
             openUrl("https://t.me/$handle")
-        }
-    }
-
-    val openEmail = {
-        haptics.play(Haptic.Tap)
-        val email = "itsafsu@gmail.com"
-        try {
-            val intent = Intent(Intent.ACTION_SENDTO).apply {
-                data = Uri.parse("mailto:$email")
-                putExtra(Intent.EXTRA_SUBJECT, "LofiQ App Feedback & Connect")
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            context.startActivity(Intent.createChooser(intent, "Send Email via..."))
-        } catch (e: Exception) {
-            openUrl("mailto:$email")
         }
     }
 
@@ -318,27 +303,7 @@ fun DeveloperScreen(
                 modifier = Modifier.padding(start = 4.dp, bottom = 12.dp)
             )
 
-            // 1. Portfolio Website Card
-            DeveloperContactCard(
-                icon = {
-                    Icon(
-                        imageVector = Icons.Rounded.Language,
-                        contentDescription = "Portfolio",
-                        tint = AccentWhite,
-                        modifier = Modifier.size(22.dp)
-                    )
-                },
-                title = "Portfolio",
-                handle = "itsafxal.vercel.app",
-                subtitle = "Personal projects & showcase",
-                isLiquidGlass = isLiquidGlass,
-                onClick = { openUrl("https://itsafxal.vercel.app/") },
-                onCopy = { copyToClipboard("Portfolio URL", "https://itsafxal.vercel.app/") }
-            )
-
-            Spacer(modifier = Modifier.height(10.dp))
-
-            // 2. Instagram Card
+            // 1. Instagram Card
             DeveloperContactCard(
                 icon = {
                     Icon(
@@ -349,16 +314,16 @@ fun DeveloperScreen(
                     )
                 },
                 title = "Instagram",
-                handle = "@its.afxal",
-                subtitle = "instagram.com/its.afxal",
+                handle = "@afzeleyy",
+                subtitle = "instagram.com/afzeleyy",
                 isLiquidGlass = isLiquidGlass,
                 onClick = openInstagram,
-                onCopy = { copyToClipboard("Instagram Profile", "https://www.instagram.com/its.afxal") }
+                onCopy = { copyToClipboard("Instagram Profile", "https://www.instagram.com/afzeleyy") }
             )
 
             Spacer(modifier = Modifier.height(10.dp))
 
-            // 3. Telegram Card
+            // 2. Telegram Card
             DeveloperContactCard(
                 icon = {
                     Icon(
@@ -374,26 +339,6 @@ fun DeveloperScreen(
                 isLiquidGlass = isLiquidGlass,
                 onClick = openTelegram,
                 onCopy = { copyToClipboard("Telegram Handle", "https://t.me/CyberTGz") }
-            )
-
-            Spacer(modifier = Modifier.height(10.dp))
-
-            // 4. Email Card
-            DeveloperContactCard(
-                icon = {
-                    Icon(
-                        imageVector = Icons.Rounded.Mail,
-                        contentDescription = "Email",
-                        tint = AccentWhite,
-                        modifier = Modifier.size(22.dp)
-                    )
-                },
-                title = "Email",
-                handle = "itsafsu@gmail.com",
-                subtitle = "Direct contact & feedback",
-                isLiquidGlass = isLiquidGlass,
-                onClick = openEmail,
-                onCopy = { copyToClipboard("Email Address", "itsafsu@gmail.com") }
             )
 
             Spacer(modifier = Modifier.height(26.dp))

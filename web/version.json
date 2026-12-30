@@ -5,7 +5,7 @@
   "releaseDate": "2026-12-29",
   "apkUrl": "/downloads/LofiQ.apk",
   "apkSize": "8.9 MB",
-  "checksum": "3e674395b6dae140836042f3325fb149bf49a35c42bd692f4947b9d3e1f8fce0",
+  "checksum": "dd95b5d5ce54ada4b1e7629afd521b2f29a8733bc6c73cefefb1a1452c523ba5",
   "releaseNotes": [
     "Major Bug Fix & Stability Release (v2.0.5 - Build 80)",
     "Major Mobile Playback Fix: Resolved the YouTube 1 MB mid-song HTTP 403 cutoff, eliminated endless buffering/loading and 'Connection unstable' retry loops, and fixed JioSaavn 320kbps artist matching (artistMap) for uninterrupted playback.",
@@ -19,14 +19,31 @@
     "releaseDate": "2026-12-29",
     "apkUrl": "/downloads/LofiQ.apk",
     "apkSize": "8.9 MB",
-    "checksum": "3e674395b6dae140836042f3325fb149bf49a35c42bd692f4947b9d3e1f8fce0",
+    "checksum": "dd95b5d5ce54ada4b1e7629afd521b2f29a8733bc6c73cefefb1a1452c523ba5",
     "releaseNotes": [
       "Major Bug Fix & Stability Release (v2.0.5 - Build 80)",
       "Major Mobile Playback Fix: Resolved the YouTube 1 MB mid-song HTTP 403 cutoff, eliminated endless buffering/loading and 'Connection unstable' retry loops, and fixed JioSaavn 320kbps artist matching (artistMap) for uninterrupted playback.",
       "Zero AudioFocus Stalls: Removed background WebView audio-focus theft so playback continues smoothly without unexpected pauses or 10-second freezes.",
       "Major Android TV Remote & Playback Fix: Added full D-pad remote navigation, high-contrast luminous TV focus highlights across cards/tabs/player controls, clickable TV Play/Pause/Next controls, and horizontal carousel remote scrolling."
     ],
-    "apkSizeBytes": 9291005
+    "apkSizeBytes": 9323776
+  },
+  "tv": {
+    "versionCode": 100,
+    "versionName": "1.0.0",
+    "minSupportedVersion": 1,
+    "releaseDate": "2026-12-30",
+    "apkUrl": "/downloads/LofiQ-TV.apk",
+    "apkSize": "8.9 MB",
+    "apkSizeBytes": 9323788,
+    "checksum": "25b006b4fca5a412f133108daf8028ce5cd10f5e7a621fda4bd6b77c9d686b8f",
+    "releaseNotes": [
+      "Official LofiQ Smart TV Debut Release (v1.0.0 - Build 100)",
+      "Dedicated Smart TV Workspace: Desktop-inspired Obsidian left navigation sidebar (Home, Search, Library, On-Device, Equalizer, Settings) with zero D-pad focus traps and unmistakable bright white remote highlights.",
+      "Widescreen Smart TV Full Screen Player: Immersive layout with pure white LofiQ brand header, centered artwork, LofiQ Wave seekbar, animated right-edge Lyrics & Play Next Queue glass panels, inline Equalizer & DSP, and TV Volume Up/Down controls.",
+      "Smart TV OAuth Remote Cursor: Built-in virtual mouse pointer lets TV remotes navigate and sign in effortlessly inside official Spotify and YouTube Music WebView logins.",
+      "Android 9 & Low-RAM Optimization: Fixed API 28 ICU regex crashes across Home, Artist Detail & Search and tuned Coil memory/prefetch limits for smooth 512MB–1GB Smart TV performance."
+    ]
   },
   "windows": {
     "versionName": "1.0.5",
@@ -61,5 +78,5 @@
       "⌨️ Windows System Media Transport Controls (SMTC), Hardware Media Keys & LRCLIB Lyrics"
     ]
   },
-  "apkSizeBytes": 9291005
+  "apkSizeBytes": 9323776
 }
